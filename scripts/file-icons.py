@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw Cockpit's file icons into assets/files/.
+"""Draw Filespace's file icons into assets/files/.
 
 They follow assets/folder.svg: two pieces with a gap between them, the back one darker, both
 fading to a darker shade of their own color on the right. src/ui/file_icon.rs decides which
@@ -22,7 +22,7 @@ from fontTools.pens.transformPen import TransformPen
 from fontTools.ttLib import TTFont
 from fontTools.varLib import instancer
 
-args = argparse.ArgumentParser(description="Draw Cockpit's file icons into assets/files/.")
+args = argparse.ArgumentParser(description="Draw Filespace's file icons into assets/files/.")
 args.add_argument("--letters", default="/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf")
 args = args.parse_args()
 phosphor = sorted(pathlib.Path.home().glob(".cargo/registry/src/*/egui-phosphor-0.14*"))

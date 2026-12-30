@@ -1,4 +1,4 @@
-// Modified from xattr 0.2.3 by the Cockpit authors: on Linux and Android the
+// Modified from xattr 0.2.3 by the Filespace authors: on Linux and Android the
 // removed libc `ENOATTR` alias is replaced by `ENODATA`. Other source files are unchanged.
 
 macro_rules! platforms {

@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Upper bound of cached icon textures (LRU).
 const MAX_TEXTURES: usize = 160;
-/// Beyond this many pixels (4 MiB), those of Cockpit's own icons that were not on screen for
+/// Beyond this many pixels (4 MiB), those of Filespace's own icons that were not on screen for
 /// longest are dropped.
 const MAX_OWN_PIXELS: u32 = 1 << 20;
 /// Own icons to draw in one frame if others can stand in, in pixels: about 3 ms.
@@ -804,7 +804,7 @@ fn bucket_for(phys: f32) -> u32 {
 
 // ---------------------------------------------------------------------------- service
 
-/// An icon of Cockpit itself.
+/// An icon of Filespace itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OwnIcon {
     Folder(Colors),
@@ -897,7 +897,7 @@ pub struct SystemIcons {
     tick: u64,
     palette: Option<Palette>,
     palette_ver: u64,
-    /// Cockpit's own icons by physical size, with the tick of their last use.
+    /// Filespace's own icons by physical size, with the tick of their last use.
     own: HashMap<(OwnIcon, u32), (egui::TextureHandle, u64)>,
     /// Pixels of own icons drawn since the last frame.
     own_drawn: u32,
@@ -926,7 +926,7 @@ impl SystemIcons {
             let tx = done_tx.clone();
             let c = ctx.clone();
             let _ = std::thread::Builder::new()
-                .name(format!("cockpit-icons-{i}"))
+                .name(format!("filespace-icons-{i}"))
                 .spawn(move || worker(q, tx, c));
         }
         let (loaded_tx, loaded_rx) = crossbeam_channel::unbounded();
@@ -965,7 +965,7 @@ impl SystemIcons {
     fn load(&self, job: impl FnOnce() -> Loaded + Send + 'static) {
         let (tx, ctx) = (self.loaded_tx.clone(), self.ctx.clone());
         let _ = std::thread::Builder::new()
-            .name("cockpit-icon-index".into())
+            .name("filespace-icon-index".into())
             .spawn(move || {
                 let loaded = job();
                 crate::ui::trim_heap();
@@ -1043,7 +1043,7 @@ impl SystemIcons {
         self.resolve_and_load(&key, px, |db| names_for_key(&key, db))
     }
 
-    /// One of Cockpit's own icons. Drawn at once: each is one small SVG. Only when many large
+    /// One of Filespace's own icons. Drawn at once: each is one small SVG. Only when many large
     /// ones change size together, as while zooming, some are stretched for a few frames.
     pub fn own(&mut self, icon: OwnIcon, px: f32) -> Option<&egui::TextureHandle> {
         let mut px = bucket_for(px * self.ppp);
@@ -1060,7 +1060,7 @@ impl SystemIcons {
                 let image = icon.render(px).ok()?;
                 self.own_drawn += px * px;
                 let linear = egui::TextureOptions::LINEAR;
-                let tex = self.ctx.load_texture("cockpit-icon", image, linear);
+                let tex = self.ctx.load_texture("filespace-icon", image, linear);
                 e.insert((tex, 0))
             }
         };
@@ -1306,7 +1306,7 @@ mod tests {
 
     fn tmp(name: &str) -> PathBuf {
         let d =
-            std::env::temp_dir().join(format!("cockpit-sysicons-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("filespace-sysicons-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -1359,7 +1359,7 @@ mod tests {
         touch(&legacy.join("32x32/mimetypes/text-x-rust.png"));
         let hi = sys.join("hicolor");
         std::fs::write(hi.join("index.theme").tap_dir(), "[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n[scalable/apps]\nSize=64\nMinSize=1\nMaxSize=256\nType=Scalable\n").unwrap();
-        touch(&hi.join("scalable/apps/cockpit.svg"));
+        touch(&hi.join("scalable/apps/filespace.svg"));
         // a user-local addition to the system theme's directory is found too
         touch(&user.join("Adw/scalable/places/folder-music.svg"));
         let pix = root.join("pixmaps");
@@ -1400,8 +1400,8 @@ mod tests {
             "Legacy/48x48/apps/editor.png"
         );
         assert_eq!(
-            file(&idx.lookup("cockpit", 32, 1)),
-            "hicolor/scalable/apps/cockpit.svg"
+            file(&idx.lookup("filespace", 32, 1)),
+            "hicolor/scalable/apps/filespace.svg"
         );
         assert!(
             idx.lookup("oldapp", 32, 1)

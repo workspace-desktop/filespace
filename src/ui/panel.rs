@@ -294,7 +294,7 @@ fn body_font(ui: &Ui) -> FontId {
 // ================================================================================== tab strip
 
 #[allow(clippy::too_many_arguments)]
-/// A tab chip `r` showing `t` as a drop target. Files dragged inside Cockpit drop into its
+/// A tab chip `r` showing `t` as a drop target. Files dragged inside Filespace drop into its
 /// folder (same handling as the sidebar: a Trash tab trashes restorably); every visible chip
 /// is also recorded for drops from other apps ([`crate::ui::drop_tab_id`]). Returns whether a
 /// drag is over the chip.

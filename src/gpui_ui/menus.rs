@@ -1,13 +1,13 @@
 use super::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
-pub(super) fn command_item(view: WeakEntity<Cockpit>, command: CommandId) -> PopupMenuItem {
+pub(super) fn command_item(view: WeakEntity<Filespace>, command: CommandId) -> PopupMenuItem {
     PopupMenuItem::new(command.label()).on_click(move |_, window, cx| {
         let _ = view.update(cx, |this, cx| this.command(command, window, cx));
     })
 }
 pub(super) fn file_menu(
     mut menu: PopupMenu,
-    view: WeakEntity<Cockpit>,
+    view: WeakEntity<Filespace>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
@@ -55,7 +55,7 @@ pub(super) fn file_menu(
 }
 fn script_menu(
     mut menu: PopupMenu,
-    view: WeakEntity<Cockpit>,
+    view: WeakEntity<Filespace>,
     scripts: &[crate::fs::scripts::ScriptNode],
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
@@ -80,7 +80,7 @@ fn script_menu(
     }
     menu
 }
-pub(super) fn background_menu(mut menu: PopupMenu, view: WeakEntity<Cockpit>) -> PopupMenu {
+pub(super) fn background_menu(mut menu: PopupMenu, view: WeakEntity<Filespace>) -> PopupMenu {
     use CommandId::*;
     for command in [
         NewFolder,

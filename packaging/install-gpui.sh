@@ -2,16 +2,16 @@
 # Install the experimental GPUI edition alongside the primary egui edition.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release --features gpui-ui --bin cockpit-gpui
+cargo build --release --features gpui-ui --bin filespace-gpui
 PREFIX="${PREFIX:-$HOME/.local}"
-install -Dm755 target/release/cockpit-gpui "$PREFIX/bin/cockpit-gpui"
-install -Dm644 packaging/cockpit-gpui.desktop "$PREFIX/share/applications/cockpit-gpui.desktop"
+install -Dm755 target/release/filespace-gpui "$PREFIX/bin/filespace-gpui"
+install -Dm644 packaging/filespace-gpui.desktop "$PREFIX/share/applications/filespace-gpui.desktop"
 case "$PREFIX" in
     /usr|/usr/local) ;;
     *)
-        ./packaging/install-launcher.sh packaging/cockpit-gpui.desktop cockpit-gpui \
-            "$PREFIX/bin/cockpit-gpui" "$PREFIX/share/applications/cockpit-gpui.desktop"
+        ./packaging/install-launcher.sh packaging/filespace-gpui.desktop filespace-gpui \
+            "$PREFIX/bin/filespace-gpui" "$PREFIX/share/applications/filespace-gpui.desktop"
         ;;
 esac
 command -v update-desktop-database >/dev/null && update-desktop-database "$PREFIX/share/applications" || true
-echo "Installed experimental GPUI edition to $PREFIX/bin/cockpit-gpui"
+echo "Installed experimental GPUI edition to $PREFIX/bin/filespace-gpui"

@@ -590,7 +590,7 @@ impl Default for PaletteState {
 
 /// Session-wide most-recently-run commands (kept in egui memory so it survives reopening).
 fn mru_id() -> Id {
-    Id::new("cockpit_palette_mru")
+    Id::new("filespace_palette_mru")
 }
 
 pub fn recent_commands(ctx: &egui::Context) -> Vec<CommandId> {
@@ -750,7 +750,7 @@ pub fn show(
 
     let just_opened = std::mem::replace(&mut state.just_opened, false);
     let scroll = std::mem::replace(&mut state.scroll, false);
-    let id = Id::new("cockpit_palette");
+    let id = Id::new("filespace_palette");
     let ((), outside) = popup_shell(ctx, id, &theme, POPUP_WIDTH, |ui| {
         let r = search_field_with_icon(
             ui,
@@ -942,7 +942,7 @@ pub(super) mod smoke {
                 ctx,
                 cfg: Config::default(),
                 user: UserData::default(),
-                theme: Theme::cockpit_dark(),
+                theme: Theme::filespace_dark(),
                 clip: FileClipboard::default(),
                 actions: Vec::new(),
                 open_popup: None,
@@ -1016,7 +1016,7 @@ pub(super) mod smoke {
     }
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cockpit-smoke-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("filespace-smoke-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("Alpha/inner")).unwrap();
         std::fs::write(d.join("beta.txt"), "x").unwrap();
@@ -1115,7 +1115,7 @@ pub(super) mod smoke {
         env.actions.clear();
         let mut st = goto::GoToState::new(d.clone());
         env.frame(vec![], |c, sh, ws| goto::show(c, &mut st, sh, ws));
-        env.frame(vec![text("/no/such/cockpit/dir/")], |c, sh, ws| {
+        env.frame(vec![text("/no/such/filespace/dir/")], |c, sh, ws| {
             goto::show(c, &mut st, sh, ws)
         });
         env.frame(vec![], |c, sh, ws| goto::show(c, &mut st, sh, ws));
@@ -1427,10 +1427,10 @@ pub(super) mod smoke {
             let area = egui::AreaState::load(&env.ctx, egui::Id::new(id));
             area.unwrap().size.unwrap().y
         };
-        for id in ["cockpit_confirm", "cockpit_message", "cockpit_run"] {
+        for id in ["filespace_confirm", "filespace_message", "filespace_run"] {
             let dialog = |text: &str| match id {
-                "cockpit_confirm" => confirm(text),
-                "cockpit_message" => message(text),
+                "filespace_confirm" => confirm(text),
+                "filespace_message" => message(text),
                 _ => run(text),
             };
             let alone = height(&mut Env::new(&d), id, dialog("short"));

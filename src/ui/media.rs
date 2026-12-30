@@ -1,6 +1,6 @@
 //! Embedded libmpv player. In normal runs the engine, libmpv, libopenmpt, and software
-//! video renderer live in a dedicated `cockpit-media` helper process so media libraries and
-//! decoder buffers never bloat the main `cockpit` process in system monitors and are fully
+//! video renderer live in a dedicated `filespace-media` helper process so media libraries and
+//! decoder buffers never bloat the main `filespace` process in system monitors and are fully
 //! reclaimed by the OS when playback stops. libmpv is loaded at runtime so machines without
 //! it retain all other inspector functionality.
 use std::collections::{HashMap, HashSet};
@@ -15,12 +15,12 @@ use crate::fs::playlist::{self, Playlist};
 use crate::fs::web::Address;
 use crate::fs::{midi, tracker};
 
-/// First argument that turns the `cockpit` binary into the `cockpit-media` playback helper.
-pub const HELPER_ARG: &str = "--cockpit-media-helper";
+/// First argument that turns the `filespace` binary into the `filespace-media` playback helper.
+pub const HELPER_ARG: &str = "--filespace-media-helper";
 
 static ACTIVE_MEDIA_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// PIDs of currently active `cockpit-media` helper processes (for the Diagnostics overlay).
+/// PIDs of currently active `filespace-media` helper processes (for the Diagnostics overlay).
 pub fn helper_pids() -> Vec<u32> {
     ACTIVE_MEDIA_PIDS
         .lock()
@@ -41,10 +41,10 @@ fn unregister_helper_pid(pid: u32) {
 }
 
 fn use_helper_process() -> bool {
-    if std::env::var_os("COCKPIT_MEDIA_IN_PROCESS").is_some() {
+    if std::env::var_os("FILESPACE_MEDIA_IN_PROCESS").is_some() {
         return false;
     }
-    if std::env::var_os("COCKPIT_MEDIA_HELPER").is_some() {
+    if std::env::var_os("FILESPACE_MEDIA_HELPER").is_some() {
         return true;
     }
     !cfg!(test)
@@ -254,7 +254,7 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Not left to the thread, which may not get to it when Cockpit closes.
+        // Not left to the thread, which may not get to it when Filespace closes.
         self.copy.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
@@ -632,8 +632,8 @@ impl Engine {
                 unsafe { (engine.api.option)(handle, name.as_ptr(), value.as_ptr()) };
             }
         }
-        // headless tests and automation: COCKPIT_MPV_AO=null plays silently on a running clock
-        if let Some(ao) = std::env::var("COCKPIT_MPV_AO")
+        // headless tests and automation: FILESPACE_MPV_AO=null plays silently on a running clock
+        if let Some(ao) = std::env::var("FILESPACE_MPV_AO")
             .ok()
             .filter(|v| !v.is_empty())
             && let Ok(ao) = CString::new(ao)
@@ -862,12 +862,12 @@ fn read_json_msg<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> std::io::
     Ok(Some(val))
 }
 
-/// Entry point of the `cockpit-media` child process.
+/// Entry point of the `filespace-media` child process.
 pub fn helper_main() -> i32 {
     use std::os::fd::FromRawFd;
     #[cfg(target_os = "linux")]
     unsafe {
-        libc::prctl(libc::PR_SET_NAME, c"cockpit-media".as_ptr(), 0, 0, 0);
+        libc::prctl(libc::PR_SET_NAME, c"filespace-media".as_ptr(), 0, 0, 0);
     }
     // Move our IPC output off fd 1 and point stdout at /dev/null so stray logs from
     // libmpv / libopenmpt / PipeWire can never corrupt the binary protocol.
@@ -1003,7 +1003,7 @@ fn run_via_helper(
     let parent_pid = unsafe { libc::getpid() };
     let network = needs_network(&options);
     let mut cmd = ProcCommand::new("/proc/self/exe");
-    cmd.arg0("cockpit-media")
+    cmd.arg0("filespace-media")
         .arg(HELPER_ARG)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1322,7 +1322,7 @@ fn run_engine(
         let added = unsafe {
             (engine.api.stream_add)(
                 engine.handle,
-                c"cockpit-pcm".as_ptr(),
+                c"filespace-pcm".as_ptr(),
                 std::ptr::from_ref(stream.as_ref()).cast_mut().cast(),
                 stream_open,
             )
@@ -1330,7 +1330,7 @@ fn run_engine(
         if added < 0 {
             return Err("Could not connect the PCM stream".into());
         }
-        engine.command(&[c"loadfile", c"cockpit-pcm://song"])?;
+        engine.command(&[c"loadfile", c"filespace-pcm://song"])?;
     } else {
         let input = match (&address, &file) {
             (Some(address), _) => address.as_str().as_bytes().to_vec(),
@@ -1861,11 +1861,11 @@ mod tests {
         }
     }
 
-    /// COCKPIT_PLAYER_TEST=/path/to/video.mp4 cargo test real_embedded_player -- --ignored
+    /// FILESPACE_PLAYER_TEST=/path/to/video.mp4 cargo test real_embedded_player -- --ignored
     #[test]
     #[ignore]
     fn real_embedded_player() {
-        let path = PathBuf::from(std::env::var("COCKPIT_PLAYER_TEST").unwrap());
+        let path = PathBuf::from(std::env::var("FILESPACE_PLAYER_TEST").unwrap());
         let ctx = egui::Context::default();
         let player = Player::new(&ctx, path.clone(), false, 0.0);
         wait(&player, |s| s.loaded && s.texture.is_some());
@@ -1901,13 +1901,13 @@ mod tests {
         wait(&next, |s| s.position > 0.2 && s.texture.is_some());
     }
     /// Check the bounded decoder still produces frames fast enough on a chosen fixture.
-    /// COCKPIT_PLAYER_TEST=/path/to/60fps.mp4 COCKPIT_MIN_VIDEO_FPS=50 cargo test --release
+    /// FILESPACE_PLAYER_TEST=/path/to/60fps.mp4 FILESPACE_MIN_VIDEO_FPS=50 cargo test --release
     /// real_video_frame_cadence -- --ignored --nocapture
     #[test]
     #[ignore]
     fn real_video_frame_cadence() {
-        let path = PathBuf::from(std::env::var("COCKPIT_PLAYER_TEST").unwrap());
-        let minimum: f64 = std::env::var("COCKPIT_MIN_VIDEO_FPS")
+        let path = PathBuf::from(std::env::var("FILESPACE_PLAYER_TEST").unwrap());
+        let minimum: f64 = std::env::var("FILESPACE_MIN_VIDEO_FPS")
             .unwrap()
             .parse()
             .unwrap();
@@ -2075,7 +2075,8 @@ mod tests {
     #[test]
     #[ignore]
     fn real_module_player() {
-        let dir = std::env::temp_dir().join(format!("cockpit-module-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("filespace-module-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.mod");
         std::fs::write(&path, tracker::test_module("player test", 4)).unwrap();
@@ -2115,7 +2116,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_audio_player() {
-        let path = PathBuf::from(std::env::var("COCKPIT_AUDIO_TEST").unwrap());
+        let path = PathBuf::from(std::env::var("FILESPACE_AUDIO_TEST").unwrap());
         let player = Player::new(&egui::Context::default(), path, false, 0.0);
         wait(&player, |s| s.loaded && s.duration > 0.0);
         assert!(player.status().position < 0.1);

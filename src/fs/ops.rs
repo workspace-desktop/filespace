@@ -510,7 +510,7 @@ impl OpService {
         let (etx, erx) = unbounded::<OpEvent>();
         let sh = shared.clone();
         std::thread::Builder::new()
-            .name("cockpit-ops".into())
+            .name("filespace-ops".into())
             .spawn(move || {
                 for job in rx {
                     let id = job.id;
@@ -3928,7 +3928,7 @@ fn got_name(from: &Path, to: &Path) {
     }
 }
 
-/// The paths that [`temp_name`] has made up, until what is there gets another name. (Another Cockpit can
+/// The paths that [`temp_name`] has made up, until what is there gets another name. (Another Filespace can
 /// use names of the same form, also with the number of this process if it is on another computer.)
 fn made_up_names() -> MutexGuard<'static, HashSet<PathBuf>> {
     static NAMES: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
@@ -4626,7 +4626,7 @@ pub(super) fn passing_name(dir: &Path, like: &Path) -> PathBuf {
         .collect();
     loop {
         let n = first_number() + TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let p = dir.join(format!(".{base}.cockpit-{}-{n}", std::process::id()));
+        let p = dir.join(format!(".{base}.filespace-{}-{n}", std::process::id()));
         if !exists_nofollow(&p) {
             return p;
         }
@@ -4636,12 +4636,12 @@ pub(super) fn passing_name(dir: &Path, like: &Path) -> PathBuf {
 /// The number of the process that gave something this name and that of the name, if it is one of
 /// [`temp_name`].
 pub(crate) fn temp_name_owner(name: &str) -> Option<(u32, u64)> {
-    let (_, numbers) = name.rsplit_once(".cockpit-")?;
+    let (_, numbers) = name.rsplit_once(".filespace-")?;
     let (pid, n) = numbers.split_once('-')?;
     Some((pid.parse().ok()?, n.parse().ok()?))
 }
 
-/// Whether `name` is a temporary one that was never changed back, because Cockpit crashed or the
+/// Whether `name` is a temporary one that was never changed back, because Filespace crashed or the
 /// computer did. It can be all there is of a file that was being replaced.
 pub(crate) fn is_leftover(name: &str, meta: &fs::Metadata) -> bool {
     let Some((pid, n)) = temp_name_owner(name) else {
@@ -4924,8 +4924,10 @@ pub mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let p = std::env::temp_dir()
-                .join(format!("cockpit-ops-{tag}-{}-{n}-{t}", std::process::id()));
+            let p = std::env::temp_dir().join(format!(
+                "filespace-ops-{tag}-{}-{n}-{t}",
+                std::process::id()
+            ));
             fs::create_dir(&p).unwrap();
             TempDir(fs::canonicalize(&p).unwrap())
         }
@@ -5231,7 +5233,7 @@ pub mod tests {
         );
     }
 
-    /// Cockpit could crash at any moment, and an unfinished copy must not look like a whole one.
+    /// Filespace could crash at any moment, and an unfinished copy must not look like a whole one.
     #[test]
     fn a_copy_gets_its_name_when_it_is_whole() {
         let t = TempDir::new("whole");
@@ -5724,7 +5726,7 @@ pub mod tests {
             assert_eq!(d.status.errors.len(), 1 + usize::from(stays));
             assert_eq!(read(&phone.join("old")), "old");
             let names = contents(&phone).into_iter().map(|(name, _)| name);
-            let hidden = names.filter(|name| name.contains(".cockpit-")).count();
+            let hidden = names.filter(|name| name.contains(".filespace-")).count();
             assert_eq!(hidden, usize::from(stays), "{:?}", d.status.errors);
         }
     }
@@ -5922,7 +5924,7 @@ pub mod tests {
             return; // no second filesystem available
         }
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let other = shm.join(format!("cockpit-ops-xdev-{}-{n}", std::process::id()));
+        let other = shm.join(format!("filespace-ops-xdev-{}-{n}", std::process::id()));
         fs::create_dir_all(&other).unwrap();
         let _guard = TempDir(other.clone());
         write(&t.p("tree/a.txt"), "A");
@@ -6438,11 +6440,11 @@ pub mod tests {
         fn root(p: &Path) -> PathBuf {
             match p.ancestors().find(|a| {
                 a.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("cockpit-ops-"))
+                    .is_some_and(|n| n.to_string_lossy().starts_with("filespace-ops-"))
             }) {
                 Some(t) => t.join(".faketrash"),
                 None => std::env::temp_dir()
-                    .join(format!("cockpit-ops-faketrash-{}", std::process::id())),
+                    .join(format!("filespace-ops-faketrash-{}", std::process::id())),
             }
         }
 
@@ -6842,7 +6844,7 @@ pub mod tests {
         assert_eq!(in_trash(&t), [["file", "folder", "next"]; 2]);
         assert_eq!(files_in(&folder), 1);
 
-        // Cockpit itself refuses it, but not for the next one
+        // Filespace itself refuses it, but not for the next one
         let (t, items) = full_trash("empty-trash-restore");
         let [_, folder, next] = items.clone().try_into().unwrap();
         let (said, says) = unbounded();
@@ -8051,7 +8053,7 @@ pub mod tests {
             }
             assert_eq!(read(&dir.join("g")) + &read(&dir.join("c")), "EC");
             // What somebody else saves under the old name meanwhile stays, also if that only looks like a hidden one.
-            let old = dir.join("i.cockpit-1-2");
+            let old = dir.join("i.filespace-1-2");
             write(&old, "I");
             MEANWHILE.lock().unwrap().push((old.clone(), "new".into()));
             rename_noreplace_fallback(&old, &dir.join("i")).unwrap();
@@ -8188,7 +8190,7 @@ pub mod tests {
             .unwrap()
             .push((from.clone(), libc::EIO, UNSEEN));
         let e = io_msg(&rename_noreplace_fallback(&from, &to).unwrap_err());
-        assert!(e.contains("may have the hidden name “.m.cockpit-"), "{e}");
+        assert!(e.contains("may have the hidden name “.m.filespace-"), "{e}");
         // (a refusal says that nothing was renamed)
         write(&from, "M");
         ANSWERS
@@ -8261,13 +8263,13 @@ pub mod tests {
         // (numbers that this run could have given, but hasn't)
         let pid = std::process::id();
         let not_given = [first_number() + (1 << 30), u64::MAX];
-        let [later, last] = not_given.map(|n| format!(".a.cockpit-{pid}-{n}"));
+        let [later, last] = not_given.map(|n| format!(".a.filespace-{pid}-{n}"));
         for (from, old, new, seen) in [
             // what is there by then gets the new name
             (&*format!("nfs/{later}"), None, "new", ""),
             (&format!("nfs/{elsewhere}"), None, "new", ""),
             ("nfs/a", None, "new", ""),
-            ("nfs/.a.cockpit-1-2", None, "new", ""),
+            ("nfs/.a.filespace-1-2", None, "new", ""),
             (&format!("nfs/{set_aside}"), None, "new", ""),
             (&format!("nfs/{lost}"), None, "new", ""),
             ("sshfs/link", None, "new", ""),
@@ -8278,7 +8280,7 @@ pub mod tests {
             // or it stays, as it isn't the same file any more
             ("sshfs/a", Some("newer"), "old", "old"),
             ("a", Some("new"), "old", "old"),
-            (".a.cockpit-1-2", Some("new"), "old", "old"),
+            (".a.filespace-1-2", Some("new"), "old", "old"),
             (&*later, Some("new"), "old", "old"),
             (&*last, Some("new"), "old", "old"),
             ("link", Some("new"), "old", "old"),
@@ -8310,8 +8312,8 @@ pub mod tests {
         got_name(&aside, &t.p("nfs/b"));
         assert!(!is_known());
         // so is what a crash has left under such a name, once it is set aside
-        write(&t.p("nfs/.a.cockpit-1-2"), "old");
-        rename_noreplace(&t.p("nfs/.a.cockpit-1-2"), &aside).unwrap();
+        write(&t.p("nfs/.a.filespace-1-2"), "old");
+        rename_noreplace(&t.p("nfs/.a.filespace-1-2"), &aside).unwrap();
         assert!(is_known());
         // but a name of our own is no longer that once the copy has another one
         let is_ours = || made_up_names().contains(&own_name);
@@ -8420,7 +8422,7 @@ pub mod tests {
                 assert_eq!(read(&deleted), "new", "{kind}");
             }
 
-            // (saved while Cockpit finds out that there is no Trash)
+            // (saved while Filespace finds out that there is no Trash)
             let taken = t.p("notrash");
             write(&taken, "old");
             let [seen, old] = [t.p("notrash.old"), taken.clone()];
@@ -8682,14 +8684,14 @@ pub mod tests {
                 libc::EIO,
                 CHANGED,
                 None,
-                &["may be called “.notrash.cockpit-", IO],
+                &["may be called “.notrash.filespace-", IO],
             ),
             (
                 "kept, no such",
                 libc::EIO,
                 CHANGED,
                 None,
-                &["may be called “.notrash.cockpit-", IO],
+                &["may be called “.notrash.filespace-", IO],
             ),
         ] {
             for act in ["replace", "move", "delete"] {
@@ -8912,19 +8914,19 @@ pub mod tests {
         // An earlier run can have had the same number, which only an older item can be from. (The copy
         // of an old file can look old as well.)
         let pid = std::process::id();
-        let earlier = format!(".a-1.txt.cockpit-{pid}-7");
+        let earlier = format!(".a-1.txt.filespace-{pid}-7");
         let old = fs::metadata("/usr").unwrap();
         assert!(is_leftover(&earlier, &old) && !is_leftover(&own, &old));
         for (name, hidden) in [
-            (format!(".a-1.txt.cockpit-{}-7", child.id()), false),
+            (format!(".a-1.txt.filespace-{}-7", child.id()), false),
             // (another program has this number now)
-            (format!(".a-1.txt.cockpit-{}-7", parent_id()), false),
+            (format!(".a-1.txt.filespace-{}-7", parent_id()), false),
             (earlier, true),
             (own, true),
-            (".a-1.txt.cockpit-7".into(), true),
-            (".a-1.txt.cockpit-x-7".into(), true),
+            (".a-1.txt.filespace-7".into(), true),
+            (".a-1.txt.filespace-x-7".into(), true),
             (".a-1.txt".into(), true),
-            ("a.cockpit-x".into(), false),
+            ("a.filespace-x".into(), false),
         ] {
             write(&t.p(&name), "x");
             let entry = crate::model::Entry::from_path(&t.p(&name)).unwrap();
@@ -9117,7 +9119,7 @@ pub mod tests {
                 Phone::NoGio,
                 "folder",
                 "x",
-                Some("To rename this on a phone, Cockpit needs the program “gio”"),
+                Some("To rename this on a phone, Filespace needs the program “gio”"),
             ),
             (
                 Phone::Changes,
@@ -9160,7 +9162,7 @@ pub mod tests {
                 if new != "x" {
                     // (the phone could take that for the name that it has)
                     let hidden = renamed[0].1.clone();
-                    assert!(hidden.contains(".cockpit-"), "{hidden}");
+                    assert!(hidden.contains(".filespace-"), "{hidden}");
                     renamed = vec![(renamed.remove(0).0, renamed.remove(0).1)];
                 }
                 assert_eq!(renamed, texts([(old, new)]));
@@ -9442,7 +9444,7 @@ pub mod tests {
         let errors: Vec<_> = d.status.errors.iter().map(|(_, e)| e.clone()).collect();
         assert_eq!(errors, [why]);
         let mut there = contents(&other);
-        there.retain(|(name, _)| !name.starts_with('.') || !name.contains(".cockpit-"));
+        there.retain(|(name, _)| !name.starts_with('.') || !name.contains(".filespace-"));
         assert_eq!(there, texts([("dir", "/"), ("notrash", "new")]));
         let texts: Vec<_> = contents(&other).into_iter().map(|(_, text)| text).collect();
         assert!(texts.contains(&"theirs".to_owned()), "{texts:?}");
@@ -9917,8 +9919,8 @@ pub mod tests {
     fn copy_preserves_user_xattrs() {
         let t = TempDir::new("xattr");
         write(&t.p("src/f"), "x");
-        if ident::set_xattr_for_test(&t.p("src/f"), "user.cockpit.test", b"file").is_err()
-            || ident::set_xattr_for_test(&t.p("src"), "user.cockpit.test", b"dir").is_err()
+        if ident::set_xattr_for_test(&t.p("src/f"), "user.filespace.test", b"file").is_err()
+            || ident::set_xattr_for_test(&t.p("src"), "user.filespace.test", b"dir").is_err()
         {
             return; // the temp file system has no user xattrs
         }
@@ -9933,11 +9935,11 @@ pub mod tests {
         );
         assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
         assert_eq!(
-            ident::get_xattr_for_test(&t.p("dst/src/f"), "user.cockpit.test").unwrap(),
+            ident::get_xattr_for_test(&t.p("dst/src/f"), "user.filespace.test").unwrap(),
             b"file"
         );
         assert_eq!(
-            ident::get_xattr_for_test(&t.p("dst/src"), "user.cockpit.test").unwrap(),
+            ident::get_xattr_for_test(&t.p("dst/src"), "user.filespace.test").unwrap(),
             b"dir"
         );
     }
@@ -10369,7 +10371,7 @@ pub mod tests {
             }
             assert!(!own(Path::new("/")) && !own(Path::new("/tmp")));
         }
-        let probe = format!(".owner.cockpit-{}-", std::process::id());
+        let probe = format!(".owner.filespace-{}-", std::process::id());
         for dir in [&t.p(""), Path::new("/tmp")] {
             let mut left = fs::read_dir(dir).unwrap().flatten();
             assert!(!left.any(|e| e.file_name().to_string_lossy().starts_with(&probe)));
@@ -11081,7 +11083,7 @@ pub mod tests {
     /// Runs again inside a private mount namespace, where the test may mount things.
     #[test]
     fn delete_refuses_bind_mounts_of_the_same_drive() {
-        const DIR: &str = "COCKPIT_TEST_BIND_DIR";
+        const DIR: &str = "FILESPACE_TEST_BIND_DIR";
         if let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) {
             let (d, kept) = (dir.join("d"), dir.join("kept"));
             let dev = |p: &Path| fs::metadata(p).unwrap().dev();
@@ -11146,11 +11148,11 @@ exec "$2" --exact fs::ops::tests::delete_refuses_bind_mounts_of_the_same_drive"#
         assert!(remove_tree(&t.p("d"), None, false).is_ok());
     }
 
-    /// Undo of a merge brings back more folders than Cockpit may have open files, in any order: next to each
+    /// Undo of a merge brings back more folders than Filespace may have open files, in any order: next to each
     /// other, within each other, and with files between them.
     #[test]
     fn many_empty_folders_come_back() {
-        const DIR: &str = "COCKPIT_TEST_MANY_FOLDERS";
+        const DIR: &str = "FILESPACE_TEST_MANY_FOLDERS";
         let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
             let t = TempDir::new("many-folders");
             let status = std::process::Command::new(std::env::current_exe().unwrap())

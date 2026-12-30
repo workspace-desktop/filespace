@@ -40,7 +40,7 @@ impl Properties {
         }
     }
 }
-impl Cockpit {
+impl Filespace {
     pub(super) fn properties_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = div()
             .id("properties-scroll")

@@ -938,7 +938,7 @@ mod tests {
         let mut pcm = vec![0u8; tracker::BYTES_PER_SECOND as usize];
         stream.read(&mut pcm);
         let status = status(&stream, tracker::BYTES_PER_SECOND / 2);
-        let theme = Theme::cockpit_dark();
+        let theme = Theme::filespace_dark();
         for (width, compact, fit) in [
             (260.0, false, false),
             (900.0, false, false),

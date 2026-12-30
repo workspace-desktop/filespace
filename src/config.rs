@@ -1,6 +1,6 @@
 //! Persistence service (design doc 7.7): configuration, durable user data, and session
-//! state live in separate JSON files under `$XDG_CONFIG_HOME/cockpit/`. Saves run on a
-//! background thread, merge with what other Cockpit windows saved meanwhile, and go
+//! state live in separate JSON files under `$XDG_CONFIG_HOME/filespace/`. Saves run on a
+//! background thread, merge with what other Filespace windows saved meanwhile, and go
 //! through a temp file + atomic rename keeping a `.bak` of the previous version. Files that
 //! fail to parse are copied to `*.invalid-<timestamp>` and the `.bak` or defaults loaded.
 
@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -62,7 +63,7 @@ impl NewFolderView {
     }
 }
 
-/// What a plain drag-and-drop of files inside Cockpit does (Ctrl, Shift and Alt still copy,
+/// What a plain drag-and-drop of files inside Filespace does (Ctrl, Shift and Alt still copy,
 /// move and link directly).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DropChoice {
@@ -177,7 +178,7 @@ pub struct Config {
     /// Which folder icon the file views draw.
     #[serde(deserialize_with = "known_or_default")]
     pub folder_icons: crate::ui::folder_icon::FolderIcons,
-    /// Draw files with Cockpit's own icons instead of the desktop's icon theme.
+    /// Draw files with Filespace's own icons instead of the desktop's icon theme.
     pub own_file_icons: bool,
     /// UI text size in points. While `ui_font_follow_system` is on, the app keeps this equal
     /// to the desktop font size, so readers can always use it as the effective size.
@@ -239,7 +240,7 @@ pub struct Config {
     pub track_recents: bool,
     /// Show the recently visited folders as a sidebar section (they always feed GoTo).
     pub show_recent_locations: bool,
-    /// Plain drops inside Cockpit: ask, move or copy.
+    /// Plain drops inside Filespace: ask, move or copy.
     pub drop_action: DropChoice,
     /// Asset (thumbnail/preview/audio visual) content RAM budget in megabytes.
     pub asset_cache_mb: u32,
@@ -391,13 +392,21 @@ impl Config {
     /// schemes become "System" and the old default font size (13) follows the desktop.
     /// Returns true if anything changed.
     pub fn migrate_appearance(&mut self) -> bool {
-        if self.appearance_version >= APPEARANCE_VERSION {
-            return false;
+        let mut renamed = false;
+        for scheme in [&mut self.dark_scheme, &mut self.light_scheme] {
+            // (from before Filespace had its name)
+            if ["Cockpit Dark", "Cockpit Light"].contains(&scheme.as_str()) {
+                *scheme = scheme.replace("Cockpit", "Filespace");
+                renamed = true;
+            }
         }
-        if self.dark_scheme == "Cockpit Dark" {
+        if self.appearance_version >= APPEARANCE_VERSION {
+            return renamed;
+        }
+        if self.dark_scheme == "Filespace Dark" {
             self.dark_scheme = "System".into();
         }
-        if self.light_scheme == "Cockpit Light" {
+        if self.light_scheme == "Filespace Light" {
             self.light_scheme = "System".into();
         }
         self.ui_font_follow_system = self.ui_font_size == 13.0;
@@ -442,7 +451,7 @@ pub struct UserData {
     pub layouts: BTreeMap<String, Layout>,
     #[serde(with = "path_text::keys")]
     pub folder_rules: BTreeMap<PathBuf, FolderRule>,
-    /// Programs the user confirmed running from Cockpit (asked once per file).
+    /// Programs the user confirmed running from Filespace (asked once per file).
     #[serde(default)]
     pub approved_programs: crate::fs::launch::ApprovedPrograms,
 }
@@ -512,15 +521,44 @@ pub struct Session {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("COCKPIT_CONFIG_DIR") {
+    if let Some(path) = std::env::var_os("FILESPACE_CONFIG_DIR") {
         return PathBuf::from(path);
     }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("cockpit")
+        .join("filespace")
 }
 
-/// Three-way merge for files several Cockpit processes (Ctrl+N windows) write: `base` is
+/// Filespace was called Cockpit before its first release. When it starts for the first time, it takes over
+/// what it has saved under that name.
+pub fn take_over_from_cockpit() {
+    if std::env::var_os("FILESPACE_CONFIG_DIR").is_none() {
+        for dir in [dirs::config_dir(), dirs::data_dir()].into_iter().flatten() {
+            take_over(&dir.join("cockpit"), &dir.join("filespace"));
+        }
+    }
+}
+
+/// Copy the folder `old` to `new`, unless that is there already. The old one stays.
+fn take_over(old: &Path, new: &Path) {
+    if new.exists() || !old.is_dir() {
+        return;
+    }
+    // (under another name first: a part of it would look like all of it)
+    let part = new.with_extension(std::process::id().to_string());
+    let copy = Command::new("cp").arg("-aT").args([old, &part]).status();
+    let done = match copy {
+        Ok(status) if status.success() => std::fs::rename(&part, new),
+        Ok(status) => Err(std::io::Error::other(status.to_string())),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = done {
+        let _ = std::fs::remove_dir_all(&part);
+        eprintln!("filespace: could not take over {}: {e}", old.display());
+    }
+}
+
+/// Three-way merge for files several Filespace processes (Ctrl+N windows) write: `base` is
 /// the version this process last read or wrote, `ours` its current state, `theirs` what is
 /// on disk now. Changes made on either side since `base` survive.
 pub trait Merge {
@@ -818,7 +856,7 @@ impl<T: Storable> Left<T> {
 }
 
 /// One persisted JSON file. Writes run on the [`Writer`] thread and merge with changes
-/// other Cockpit processes saved meanwhile (see [`Merge`]).
+/// other Filespace processes saved meanwhile (see [`Merge`]).
 pub struct Store<T> {
     path: PathBuf,
     /// What this process last read or saved, without what others changed since it started.
@@ -890,7 +928,7 @@ impl<T: Storable> Store<T> {
                     let value = backup.unwrap_or_default();
                     if writable {
                         match keep_aside(&path) {
-                            // restored now, and in one step: if Cockpit stopped with no file in
+                            // restored now, and in one step: if Filespace stopped with no file in
                             // place, the next start would load defaults
                             Ok(aside) => {
                                 problems.push(format!(
@@ -1042,7 +1080,7 @@ fn locked(
     let open = |path: &Path| {
         let mut options = File::options();
         match options.create(true).truncate(false).write(true).open(path) {
-            // reading is enough, e.g. for a file that Cockpit made as root
+            // reading is enough, e.g. for a file that Filespace made as root
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => File::open(path),
             file => file,
         }
@@ -1051,7 +1089,7 @@ fn locked(
     match take(&file) {
         Err(e) if locking_unsupported(&e) => {
             let m = file.metadata()?;
-            let name = format!("cockpit-{:x}-{:x}.lock", m.dev(), m.ino());
+            let name = format!("filespace-{:x}-{:x}.lock", m.dev(), m.ino());
             let Some(file) = local.and_then(|dir| open(&dir.join(name)).ok()) else {
                 return Ok(None);
             };
@@ -1069,7 +1107,7 @@ fn locking_unsupported(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::Unsupported || e.raw_os_error() == Some(libc::ENOLCK)
 }
 
-/// The three store files of one Cockpit process.
+/// The three store files of one Filespace process.
 pub struct Stores {
     pub config: Store<Config>,
     pub user: Store<UserData>,
@@ -1079,7 +1117,7 @@ pub struct Stores {
 }
 
 impl Stores {
-    /// Open the stores in `dir`. Only the first running Cockpit process owns the session:
+    /// Open the stores in `dir`. Only the first running Filespace process owns the session:
     /// windows opened later (Ctrl+N) never overwrite the main window's layout.
     pub fn open(dir: &Path) -> (Stores, Loaded<Config>, Loaded<UserData>, Loaded<Session>) {
         let writer = Writer::spawn();
@@ -1324,6 +1362,39 @@ mod tests {
         big.migrate_appearance();
         assert!(!big.ui_font_follow_system);
         assert!(!Config::default().migrate_appearance());
+        // the name of a scheme changes also later
+        c.light_scheme = "Cockpit Light".into();
+        assert!(c.migrate_appearance() && !c.migrate_appearance());
+        assert_eq!(c.light_scheme, "Filespace Light");
+    }
+
+    #[test]
+    fn what_was_saved_under_the_old_name_is_taken_over_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let [old, new] = ["cockpit", "filespace"].map(|name| dir.path().join(name));
+        let names = || {
+            let names = std::fs::read_dir(dir.path()).unwrap().flatten();
+            let mut names: Vec<_> = names.map(|e| e.file_name()).collect();
+            names.sort();
+            names
+        };
+        take_over(&old, &new);
+        assert!(names().is_empty());
+        std::fs::create_dir_all(old.join("scripts")).unwrap();
+        std::fs::write(old.join("scripts/a.sh"), "a").unwrap();
+        std::os::unix::fs::symlink("a.sh", old.join("scripts/b.sh")).unwrap();
+        take_over(&old, &new);
+        assert_eq!(std::fs::read(new.join("scripts/a.sh")).unwrap(), b"a");
+        assert!(new.join("scripts/b.sh").is_symlink());
+        assert_eq!(names(), ["cockpit", "filespace"]);
+        // what has been changed since stays
+        std::fs::write(new.join("scripts/a.sh"), "new").unwrap();
+        take_over(&old, &new);
+        assert_eq!(std::fs::read(new.join("scripts/a.sh")).unwrap(), b"new");
+        // nothing is left of a copy that fails
+        let blocked = dir.path().join("missing/filespace");
+        take_over(&old, &blocked);
+        assert_eq!(names(), ["cockpit", "filespace"]);
     }
 
     #[test]
@@ -1359,7 +1430,7 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cockpit-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1679,7 +1750,7 @@ mod tests {
         };
         save_json(&p, &u).unwrap();
         let (mut store, loaded) = Store::<UserData>::open(p.clone(), &Writer::spawn(), true);
-        // another (newer) Cockpit writes a starred value this version cannot read
+        // another (newer) Filespace writes a starred value this version cannot read
         std::fs::write(&p, r#"{"starred": 123, "recents": ["/theirs"]}"#).unwrap();
         let mut ours = loaded.value;
         ours.push_recent(Path::new("/ours"));
@@ -1736,7 +1807,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The file is damaged while Cockpit runs and the save fails as well: the damaged file has
+    /// The file is damaged while Filespace runs and the save fails as well: the damaged file has
     /// to be there for the next start, which then restores the backup.
     #[test]
     fn a_failed_save_leaves_a_damaged_file_for_the_next_start() {
@@ -1860,7 +1931,7 @@ mod tests {
         assert!(locked(&path, missing, take).unwrap().is_none());
     }
 
-    /// E.g. one that belongs to root since Cockpit ran as root.
+    /// E.g. one that belongs to root since Filespace ran as root.
     #[test]
     fn a_lock_file_that_can_only_be_read_is_enough() {
         use std::os::unix::fs::PermissionsExt;

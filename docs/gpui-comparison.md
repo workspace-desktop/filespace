@@ -1,6 +1,6 @@
 # GPUI comparison
 
-Status: egui is the primary Cockpit edition. GPUI remains an optional experimental
+Status: egui is the primary Filespace edition. GPUI remains an optional experimental
 build for comparison; ongoing feature parity is not a release requirement. The
 measurements below describe the builds at the time of testing.
 
@@ -37,10 +37,10 @@ Reproduce with:
 
 ```sh
 cargo build --release --features gpui-ui --bins
-python3 scripts/gen-testdata.py /tmp/cockpit-compare --flat 10000 --deep 1000
-python3 scripts/compare-memory.py /tmp/cockpit-compare/flat \
+python3 scripts/gen-testdata.py /tmp/filespace-compare --flat 10000 --deep 1000
+python3 scripts/compare-memory.py /tmp/filespace-compare/flat \
   --commands ViewDetails --warmup 8 --seconds 6 --trials 3
-python3 scripts/compare-memory.py /tmp/cockpit-compare/mixed \
+python3 scripts/compare-memory.py /tmp/filespace-compare/mixed \
   --commands 'ViewGrid,select:image0.png,ToggleInspector' \
   --warmup 8 --seconds 6 --trials 3
 ```
@@ -57,5 +57,5 @@ python3 scripts/compare-memory.py /tmp/cockpit-compare/mixed \
   testing every desktop integration against every installed external application.
 
 Install the second launcher with `./packaging/install-gpui.sh`, or launch
-`./target/release/cockpit-gpui`. Its independent profile is
-`~/.config/cockpit-gpui`; the default egui profile remains `~/.config/cockpit`.
+`./target/release/filespace-gpui`. Its independent profile is
+`~/.config/filespace-gpui`; the default egui profile remains `~/.config/filespace`.

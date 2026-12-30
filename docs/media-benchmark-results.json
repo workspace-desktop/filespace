@@ -1,5 +1,5 @@
 {
-  "raw_results": "/tmp/cockpit-benchmark-controlled",
+  "raw_results": "/tmp/filespace-benchmark-controlled",
   "settings": {
     "cycles": 2,
     "dwell_ms": 1200,
@@ -300,12 +300,12 @@
     "gpui": "Restore automatic decoder threads: candidate reduced video peak but increased median recovery memory."
   },
   "final_binaries": {
-    "cockpit": {
-      "path": "target/release/cockpit",
+    "filespace": {
+      "path": "target/release/filespace",
       "sha256": "6af4676eda2b2433a910739d849e7fcb63c14d0739ad16cb43830aa8ae99c054"
     },
-    "cockpit-gpui": {
-      "path": "target/release/cockpit-gpui",
+    "filespace-gpui": {
+      "path": "target/release/filespace-gpui",
       "sha256": "806f914dbdf03b943113ebbb9d4dfe587fdd9c09e842e699f1bcbfe0dde1a7ba"
     }
   },

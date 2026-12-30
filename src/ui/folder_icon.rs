@@ -1,4 +1,4 @@
-//! Cockpit's own folder icon in the accent color, or in a fixed one of the nine desktop
+//! Filespace's own folder icon in the accent color, or in a fixed one of the nine desktop
 //! accents. The desktop icon theme's folder stays available as an option.
 use egui::Color32;
 
@@ -27,7 +27,7 @@ const ACCENTS: [(&str, [u32; 4]); 9] = [
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FolderIcons {
-    /// Cockpit's folder in the accent color.
+    /// Filespace's folder in the accent color.
     #[default]
     Accent,
     Blue,

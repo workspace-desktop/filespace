@@ -213,7 +213,7 @@ fn confirm(
     }
     let mut result: Option<bool> = None;
     let (_, outside) =
-        palette::dialog_shell(ctx, Id::new("cockpit_confirm"), &theme, 420.0, |ui| {
+        palette::dialog_shell(ctx, Id::new("filespace_confirm"), &theme, 420.0, |ui| {
             let (icon, color) = if destructive {
                 (ph::WARNING, theme.error)
             } else {
@@ -294,7 +294,7 @@ pub fn run_warning(file: &launch::Runnable) -> String {
     let name = plain(&name.to_string_lossy());
     let (what, many) = match &file.kind {
         launch::Kind::Program if file.enable => (
-            "is a program, but not marked as executable yet. Cockpit marks it if you run it.",
+            "is a program, but not marked as executable yet. Filespace marks it if you run it.",
             "programs",
         ),
         launch::Kind::Program => ("is a program.", "programs"),
@@ -342,7 +342,7 @@ fn run_or_open(
     }
     let mut chosen = None;
     let mut cancel = false;
-    let (_, outside) = palette::dialog_shell(ctx, Id::new("cockpit_run"), &theme, 420.0, |ui| {
+    let (_, outside) = palette::dialog_shell(ctx, Id::new("filespace_run"), &theme, 420.0, |ui| {
         title_row(ui, &theme, ph::WARNING, RUN_OR_OPEN, theme.error);
         ui.scope(|ui| {
             // (a command can be long; the bar shows that there is more)
@@ -399,7 +399,7 @@ fn message_box(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str)
     }
     let mut close = false;
     let (_, outside) =
-        palette::dialog_shell(ctx, Id::new("cockpit_message"), &theme, 420.0, |ui| {
+        palette::dialog_shell(ctx, Id::new("filespace_message"), &theme, 420.0, |ui| {
             title_row(ui, &theme, ph::INFO, title, theme.accent);
             ui.label(RichText::new(message).color(theme.text));
             ui.add_space(14.0);
@@ -483,7 +483,7 @@ fn prompt(
         return false;
     }
     let mut submit = !palette::take_key(ctx, Key::Enter).is_empty();
-    let id = Id::new("cockpit_prompt");
+    let id = Id::new("filespace_prompt");
     let edit_id = id.with("edit");
     let first = std::mem::replace(just_opened, false);
     if first {
@@ -624,7 +624,7 @@ fn compress(
         return false;
     }
     let mut submit = !palette::take_key(ctx, Key::Enter).is_empty();
-    let id = Id::new("cockpit_compress");
+    let id = Id::new("filespace_compress");
     let edit_id = id.with("edit");
     let first = std::mem::replace(just_opened, false);
     if first {
@@ -873,7 +873,7 @@ pub fn fmt_time(t: Option<std::time::SystemTime>, fmt: &str) -> String {
 
 fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
     let theme = sh.theme.clone();
-    let id = Id::new("cockpit_properties");
+    let id = Id::new("filespace_properties");
     // keyed by the paths too, so a different selection never reuses another dialog's data
     let owned = paths.to_vec();
     let sess = session(ctx, id.with(paths), || PropsSession {
@@ -1204,7 +1204,7 @@ fn open_with(
     filter: &mut String,
 ) -> bool {
     let theme = sh.theme.clone();
-    let id = Id::new("cockpit_open_with");
+    let id = Id::new("filespace_open_with");
     // MIME sniffing and the desktop-entry database load happen off the UI thread
     let first_path = paths.first().cloned();
     let sess = session(ctx, id.with(paths), || OpenWithSession {
@@ -1433,7 +1433,7 @@ fn search_tabs(
     just_opened: &mut bool,
 ) -> bool {
     let theme = sh.theme.clone();
-    let id = Id::new("cockpit_search_tabs");
+    let id = Id::new("filespace_search_tabs");
     let sess = fuzzy_session(ctx, id);
     let mut s = sess.lock();
     let q = text.trim().to_string();
@@ -1614,7 +1614,7 @@ fn search_tabs(
 
 fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
     let theme = sh.theme.clone();
-    let id = Id::new("cockpit_layouts");
+    let id = Id::new("filespace_layouts");
     let sess = fuzzy_session(ctx, id);
     let mut s = sess.lock();
     let q = s.filter.trim().to_string();
@@ -1788,7 +1788,7 @@ pub fn flatten_templates(nodes: &[TemplateNode]) -> Vec<(String, PathBuf)> {
 
 fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
     let theme = sh.theme.clone();
-    let id = Id::new("cockpit_new_document");
+    let id = Id::new("filespace_new_document");
     let sess = fuzzy_session(ctx, id);
     let mut s = sess.lock();
     let all = flatten_templates(sh.templates);
@@ -1962,7 +1962,7 @@ mod tests {
         assert!(validate_prompt(&k, "a/b", &[]).is_err());
         assert!(validate_prompt(&k, "..", &[]).is_err());
         assert!(
-            validate_prompt(&k, "cockpit-surely-free-name-☃", &[])
+            validate_prompt(&k, "filespace-surely-free-name-☃", &[])
                 .unwrap()
                 .is_none()
         );
@@ -1980,7 +1980,7 @@ mod tests {
         assert!(validate_compress(&dir, "a/b", ArchiveFormat::Zip).is_err());
         assert!(validate_compress(&dir, "..", ArchiveFormat::Zip).is_err());
         assert!(validate_compress(&dir, &"x".repeat(252), ArchiveFormat::Zip).is_err());
-        let name = "cockpit-surely-free-archive-☃";
+        let name = "filespace-surely-free-archive-☃";
         assert_eq!(
             validate_compress(&dir, name, ArchiveFormat::TarGz).unwrap(),
             dir.join(format!("{name}.tar.gz"))
@@ -1992,7 +1992,10 @@ mod tests {
         );
         assert_eq!(archive_file_name(".zip", ArchiveFormat::Zip), ".zip.zip");
         // an existing target blocks
-        let taken = dir.join(format!("cockpit-compress-taken-{}.zip", std::process::id()));
+        let taken = dir.join(format!(
+            "filespace-compress-taken-{}.zip",
+            std::process::id()
+        ));
         std::fs::write(&taken, "").unwrap();
         let stem = taken.file_stem().unwrap().to_string_lossy().into_owned();
         assert!(validate_compress(&dir, &stem, ArchiveFormat::Zip).is_err());
@@ -2024,7 +2027,7 @@ mod tests {
     #[test]
     fn background_loaders() {
         let ctx = egui::Context::default();
-        let d = std::env::temp_dir().join(format!("cockpit-dlg-load-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("filespace-dlg-load-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("a.txt"), "hello").unwrap();

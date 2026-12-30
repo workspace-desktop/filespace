@@ -129,7 +129,7 @@ mod tests {
     #[ignore]
     fn real_preview_helpers() {
         let dir = std::path::PathBuf::from(
-            std::env::var("COCKPIT_PREVIEW_TEST").expect("fixture directory"),
+            std::env::var("FILESPACE_PREVIEW_TEST").expect("fixture directory"),
         );
         let cancel = AtomicBool::new(false);
         assert!(

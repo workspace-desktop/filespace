@@ -1,4 +1,4 @@
 {
-  "prompt": "Origin: real screenshot of the Cockpit egui app (release build), captured with the built-in COCKPIT_SCREENSHOT automation over a synthetic demo home (/home/demo) of generated images, audio, mesh and text files. Not AI-generated; contains no user files.",
+  "prompt": "Origin: real screenshot of the Filespace egui app (release build), captured with the built-in FILESPACE_SCREENSHOT automation over a synthetic demo home (/home/demo) of generated images, audio, mesh and text files. Not AI-generated; contains no user files.",
   "createdAt": "2026-10-17T13:15:55.266Z"
 }

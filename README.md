@@ -1,11 +1,11 @@
-# Cockpit
+# Filespace
 
 A fast, keyboard- and mouse-friendly file manager for Linux, written in Rust with
 [egui](https://github.com/emilk/egui). Its workspace model is built around split
 panels with tabs, GoTo, a command palette, flattened search, an Inspector, batch
 rename, and a searchable options window.
 
-**The egui edition is the primary Cockpit application.** New features, polish and
+**The egui edition is the primary Filespace application.** New features, polish and
 performance work target this edition first. `cargo run`, `cargo build --release`
 and `./packaging/install.sh` select it by default.
 
@@ -62,12 +62,12 @@ a release requirement.
   toggles.
 - **Starred** files and folders: right-click → Add to Starred; open the Starred
   collection below Recent in the sidebar. Stars persist between launches and follow
-  renames/moves performed in Cockpit. External renames are path-based and require starring the item again.
+  renames/moves performed in Filespace. External renames are path-based and require starring the item again.
 - **Folder icons** in your accent color, or in a fixed color or your desktop theme's own
   folders (Options → Appearance → Folder icons).
 - **File icons** in the same style, with their own for about forty languages and formats,
   3D models, books, playlists and more. Files with a thumbnail show that instead. Options →
-  Appearance → Cockpit's file icons switches back to your desktop theme's.
+  Appearance → Filespace's file icons switches back to your desktop theme's.
 - **Inspector** (Space): image preview with fit, 1:1, zoom, pan, and EXIF orientation.
   Also text, hex, and folder previews, plus a properties table.
   SVG/SVGZ images rasterize again as you zoom (up to a 4096-pixel preview). Embedded images
@@ -103,11 +103,11 @@ a release requirement.
   in a menu at the pointer; hold Ctrl to copy, Shift to move or Alt to link directly, or
   pick a fixed default under Options → Files → When dropping files. Files dropped from other
   apps get the same menu, which shows where they come from: the other app names the paths,
-  so Cockpit only copies them without asking when that option is set to Copy, and never
+  so Filespace only copies them without asking when that option is set to Copy, and never
   moves them without asking.
 - **New Document ▸** templates from `~/Templates`, as in Nautilus. Each subfolder becomes
   a submenu.
-- **Scripts ▸** (Nautilus-compatible): executables in `~/.local/share/cockpit/scripts` or
+- **Scripts ▸** (Nautilus-compatible): executables in `~/.local/share/filespace/scripts` or
   `~/.local/share/nautilus/scripts` run on the selection with the `NAUTILUS_SCRIPT_*`
   environment. Subfolders become submenus.
 - **Archives**: Extract Here (smart: a single top-level item is extracted as-is, otherwise
@@ -145,20 +145,20 @@ a release requirement.
   remote are reported as unavailable instead.
 - **Quick Access** sidebar: places, bookmarks, drives with usage bars and eject, and
   (optionally, **Options → Files → Show recent locations in sidebar**) recently visited folders.
-- Themes (dark and light, plus custom JSON schemes in `~/.config/cockpit/themes`),
+- Themes (dark and light, plus custom JSON schemes in `~/.config/filespace/themes`),
   density, fonts, and an animation toggle. On the Workspace desktop, the default System
   scheme reads the Workspace theme itself, also one you wrote: colors, gradients, borders,
   light and corners of its windows, cards, menus and buttons. It follows the theme as soon as
   you switch, and is light with a light theme in dark mode too, like Workspace's own windows
-  (Options → Appearance). Where a theme would hide text, Cockpit takes its own colors. It also
+  (Options → Appearance). Where a theme would hide text, Filespace takes its own colors. It also
   tries to keep the cursor and what is selected visible, but on some gradients no color is.
 
 Enable **Performance overlay** in the main menu or **Options → Cache & Preloading** to see
-separate resident RAM (RSS) for `cockpit`, `cockpit-preload`, and `cockpit-media`, plus
+separate resident RAM (RSS) for `filespace`, `filespace-preload`, and `filespace-media`, plus
 estimated content/cache memory and rendered FPS. Decoding, thumbnailing, and audio visual
-preloading run in the dedicated `cockpit-preload` helper process bounded by **Keep max
+preloading run in the dedicated `filespace-preload` helper process bounded by **Keep max
 content in RAM** (16–4096 MB), while active media playback runs in an on-demand
-`cockpit-media` process that exits when playback stops. Individual toggles under **Options
+`filespace-media` process that exits when playback stops. Individual toggles under **Options
 → Cache & Preloading** control preloading alternate audio views, neighboring audio files,
 hover previews, cursor-adjacent items, and folder preview collages. FPS measures actual
 redraws, so it is deliberately low while idle.
@@ -172,7 +172,7 @@ the Details Name column and each Finder-style column use their available width.
 length** to **8** graphemes. The command palette can toggle shortening, switch modes
 or open the two minimum settings.
 
-Cockpit uses the longest beginning shared by the minimum number of visible names. It
+Filespace uses the longest beginning shared by the minimum number of visible names. It
 prefers a break after whitespace, `-`, `_`, `.`, `]` or `)`, or between letters and digits.
 A partially shared number stays with the title, including leading zeroes. Short prefixes
 like `IMG_` and `Track ` fall below the default minimum. Alternate extensions of the
@@ -199,14 +199,14 @@ inspector; it does not embed an egui window.
 
 ```sh
 cargo build --release --features gpui-ui --bins
-./target/release/cockpit ~/Downloads       # egui
-./target/release/cockpit --select ~/Downloads/a.pdf  # its folder, with the file selected
-./target/release/cockpit-gpui ~/Downloads  # experimental GPUI
+./target/release/filespace ~/Downloads       # egui
+./target/release/filespace --select ~/Downloads/a.pdf  # its folder, with the file selected
+./target/release/filespace-gpui ~/Downloads  # experimental GPUI
 ./packaging/install-gpui.sh               # optional separate launcher
 ```
 
-GPUI uses `~/.config/cockpit-gpui`, seeded from the egui profile on first launch.
-After that, settings and sessions are independent. `COCKPIT_CONFIG_DIR` overrides
+GPUI uses `~/.config/filespace-gpui`, seeded from the egui profile on first launch.
+After that, settings and sessions are independent. `FILESPACE_CONFIG_DIR` overrides
 this location for either edition. The original installer and default `cargo run`
 still select egui.
 
@@ -225,9 +225,9 @@ are why changing the UI toolkit can still change how text looks.
 For repeatable checks in a graphical desktop session:
 
 ```sh
-cargo test --bin cockpit
-cargo test --features gpui-ui --bin cockpit-gpui
-python3 scripts/gpui-smoke.py --binary target/release/cockpit-gpui
+cargo test --bin filespace
+cargo test --features gpui-ui --bin filespace-gpui
+python3 scripts/gpui-smoke.py --binary target/release/filespace-gpui
 python3 scripts/compare-memory.py ~/Pictures --commands ViewGrid --trials 3
 ```
 
@@ -281,7 +281,7 @@ cargo run --locked --release -- ~/Downloads        # run from the source tree
 ./packaging/install.sh --default          # also make it the default handler for folders
 ```
 
-Configuration lives in `~/.config/cockpit/`:
+Configuration lives in `~/.config/filespace/`:
 
 | File | Contents |
 | --- | --- |
@@ -290,33 +290,33 @@ Configuration lives in `~/.config/cockpit/`:
 | `session.json` | Last workspace |
 
 Saves are atomic, and a `.bak` copy of the previous version is kept. If a file or an entry in it
-is damaged, Cockpit copies the file to `<file>.invalid-<time>` and takes what can't be read from
+is damaged, Filespace copies the file to `<file>.invalid-<time>` and takes what can't be read from
 the `.bak` copy.
 
 Several windows can change options and bookmarks at the same time: a save keeps what the
 other windows changed. Only the window opened first saves its tabs for the next start. The
 `.lock` files keep windows from saving at the same moment.
 
-Folder arrangements live in `$XDG_DATA_HOME/cockpit/arrangements.json` (normally
-`~/.local/share/cockpit/arrangements.json`). Cockpit remembers up to 2,000 folders with
+Folder arrangements live in `$XDG_DATA_HOME/filespace/arrangements.json` (normally
+`~/.local/share/filespace/arrangements.json`). Filespace remembers up to 2,000 folders with
 up to 20,000 items each. The oldest arrangements expire first under the overall budget
 of 200,000 name records and 24 MiB of encoded names and folder paths.
 
 ## Safety
 
 - Operations re-check each item's identity (device and inode) before changing it. If
-  another program replaced a file after you selected it, Cockpit skips it.
+  another program replaced a file after you selected it, Filespace skips it.
 - Moving across filesystems syncs the copies to disk before removing anything. A source
   that changed during the copy is kept.
 - A copy gets its name once it is whole. Until then it is hidden, under a name that starts
-  like `.photo.jpg.cockpit-`. If Cockpit or the computer crashes meanwhile, what is left
+  like `.photo.jpg.filespace-`. If Filespace or the computer crashes meanwhile, what is left
   under such a name is shown like any other file. On a network drive it can also belong to a
   copy that another computer is still making. Where things can't be renamed, on phones for
   example, a copy has its name from the start.
 - Phones and cameras take `photo.jpg` and `Photo.jpg` for the same name, and replace the first with
-  the second without a word. Cockpit asks before that. It knows them if GNOME's gvfs shows their
+  the second without a word. Filespace asks before that. It knows them if GNOME's gvfs shows their
   files, and renames things there with `gio`.
-- Overwritten items go to the trash, so Undo can bring them back. Where there is none, Cockpit asks
+- Overwritten items go to the trash, so Undo can bring them back. Where there is none, Filespace asks
   whether to delete them for good.
 - Undo checks the identity, size and modification time captured when a file was
   created and skips changed files.
@@ -341,15 +341,15 @@ For a single file, the egui Inspector’s scissors button opens **Trim or conver
 **Fast, no quality loss** copies the selected range into the source container. It cuts
 at packet boundaries, so video can begin at the preceding keyframe. **Exact, re-encode**
 cuts at the requested time and offers the same format, quality, resolution and audio
-controls as Convert / Compress. Cockpit selects Exact when Fast cannot retain the
+controls as Convert / Compress. Filespace selects Exact when Fast cannot retain the
 source streams. Both modes require `ffmpeg` and `ffprobe`.
 
 Conversions run one at a time in the file-operations panel. Cancel stops the active
-encoder and skips the remaining files. Each completed file is synced before Cockpit
+encoder and skips the remaining files. Each completed file is synced before Filespace
 publishes it beside its source. New copies use numbered names when needed.
 **Replace the original** rechecks the original file's identity, size and modification
 time and moves it to the Trash. If the source changed, the new extension would
-collide, or the Trash is unavailable, Cockpit keeps the original and saves a separate
+collide, or the Trash is unavailable, Filespace keeps the original and saves a separate
 copy. Undo trashes unchanged outputs and restores the original from its recorded
 Trash entry.
 
@@ -404,13 +404,13 @@ closing the inspector stops playback and resets it. The setting persists across 
 restarts, but playback always starts paused in a new session.
 
 To choose MIDI instruments, enter an SF2 file path in **Options → Layout → MIDI
-SoundFont**. Otherwise Cockpit tries an SF2 with the same stem beside the song,
+SoundFont**. Otherwise Filespace tries an SF2 with the same stem beside the song,
 then the only SF2 in that folder, then installed banks in `soundfonts`, `sounds/sf2`,
 and `sf2` under the XDG data directories and `/usr/share`. If none loads, the
 built-in synth supplies simple melodic sounds and percussion. MIDI playback
 accepts scores up to 16 MiB and 60 minutes, plus a two-second release tail.
 The player keeps up to 220 MiB of the opening audio (about ten minutes) in an
-anonymous file under `$XDG_CACHE_HOME/cockpit`, using sparse storage for rests.
+anonymous file under `$XDG_CACHE_HOME/filespace`, using sparse storage for rests.
 Later audio streams directly. Rewinding beyond the cached prefix re-renders from
 the start. If disk caching is unavailable, playback and seeking still work.
 Closing the stream releases its cache.
@@ -439,12 +439,12 @@ seconds, and limit output to 512 KB.
 ### Media from the web
 
 Type an `http://` or `https://` address in the location bar (Ctrl+L), or start
-`cockpit https://…`, to show it in the Inspector: live and recorded HLS streams, internet
+`filespace https://…`, to show it in the Inspector: live and recorded HLS streams, internet
 radio, video, audio, playlists, pictures, text and Markdown. Cameras and live senders work
 as well, with `rtsp://`, `rtsps://`, `rtmp://`, `rtmps://`, `srt://`, `udp://` and `rtp://`
 addresses. There is no browser engine; a web page gets an **Open in browser** button instead.
 
-Cockpit asks before it connects, and names the server. The same question appears when you
+Filespace asks before it connects, and names the server. The same question appears when you
 play an entry of a playlist file that points to the web, and when an address turns out to lead
 to another server. Once something plays, though, its server can send the player on to others
 without another question. Tick **Never ask again** or change
@@ -489,15 +489,15 @@ You can rebind everything under Options → Key Bindings.
 
 ```sh
 cargo test                                          # unit + headless UI tests
-python3 scripts/gen-testdata.py /tmp/cockpit-testdata  # 100k-file synthetic tree
-COCKPIT_TIMING=1 cargo run --release -- /tmp/cockpit-testdata/flat   # startup + slow-frame log
+python3 scripts/gen-testdata.py /tmp/filespace-testdata  # 100k-file synthetic tree
+FILESPACE_TIMING=1 cargo run --release -- /tmp/filespace-testdata/flat   # startup + slow-frame log
 ```
 
 For visual checks, the app can drive itself and save a screenshot (see `src/automation.rs`):
 
 ```sh
-XDG_CONFIG_HOME=/tmp/cfg COCKPIT_COMMANDS="ViewGrid,select:photo.png,ToggleInspector,wait:30" \
-  COCKPIT_SCREENSHOT=/tmp/shot.png COCKPIT_EXIT=1 cargo run --release -- ~/Pictures
+XDG_CONFIG_HOME=/tmp/cfg FILESPACE_COMMANDS="ViewGrid,select:photo.png,ToggleInspector,wait:30" \
+  FILESPACE_SCREENSHOT=/tmp/shot.png FILESPACE_EXIT=1 cargo run --release -- ~/Pictures
 ```
 
 Steps include command ids, `wait:N`, `select:NAME`, `filter:TEXT`, `key:ctrl+C`,
@@ -541,7 +541,7 @@ This does not delete folders or change bookmarks.
 
 ## License
 
-Cockpit is released under the [Apache License 2.0](LICENSE). `vendor/xattr` keeps its
+Filespace is released under the [Apache License 2.0](LICENSE). `vendor/xattr` keeps its
 upstream MIT/Apache-2.0 licenses, and `vendor/pulldown-cmark` its MIT license.
 
 ## Contributing and security

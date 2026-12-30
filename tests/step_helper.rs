@@ -1,10 +1,10 @@
-//! The STEP preview helper is the `cockpit` binary itself; run it the way the Inspector does.
+//! The STEP preview helper is the `filespace` binary itself; run it the way the Inspector does.
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn helper(input: &[u8]) -> Vec<u8> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cockpit"))
-        .arg("--cockpit-step-mesh-helper")
+    let mut child = Command::new(env!("CARGO_BIN_EXE_filespace"))
+        .arg("--filespace-step-mesh-helper")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

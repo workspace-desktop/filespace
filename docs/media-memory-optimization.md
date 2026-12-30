@@ -1,6 +1,6 @@
 # Real-media memory comparison — 2026-10-11
 
-Measured the two Cockpit implementations on this machine, then optimized the higher-memory egui edition. This is an implementation comparison, not a general ranking of egui and GPUI.
+Measured the two Filespace implementations on this machine, then optimized the higher-memory egui edition. This is an implementation comparison, not a general ranking of egui and GPUI.
 
 ## Controlled workload
 
@@ -48,6 +48,6 @@ See [benchmark instructions](media-benchmark.md) and [machine-readable medians a
 
 Both release binaries built successfully. The unit suites passed (241 egui and 244 GPUI tests), and all four Python benchmark tests passed. The real embedded-player control test passed. An additional optimized-build test with `~/sample.mp4` delivered 300 preview frames in five seconds (59.9 FPS) using four decoder threads; the playback clock stayed current. This measures player texture production, not the complete UI presentation pipeline. An initial debug-build cadence run was slow, so cadence must be tested with `cargo test --release`.
 
-The built applications are `target/release/cockpit` and `target/release/cockpit-gpui`. This benchmark task does not replace the installed launchers automatically; use the packaging install scripts to update those.
+The built applications are `target/release/filespace` and `target/release/filespace-gpui`. This benchmark task does not replace the installed launchers automatically; use the packaging install scripts to update those.
 
 A final GPUI confirmation run with automatic decoder threading completed both video cycles: peak PSS 557.8 MiB, final recovery 263.3 MiB, and cycle-to-cycle recovery growth 6.3 MiB. This single run is a functional/configuration confirmation, not a replacement for the two-trial comparison; the variation reinforces the need for repeated retention measurements. See [final validation](benchmarks/final-gpui-validation.json).

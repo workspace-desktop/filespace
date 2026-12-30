@@ -1,6 +1,6 @@
 //! Developer automation for visual checks (no effect unless the env vars are set):
 //!
-//! - `COCKPIT_COMMANDS="ViewGrid,ToggleInspector"` runs command ids (comma separated) once the
+//! - `FILESPACE_COMMANDS="ViewGrid,ToggleInspector"` runs command ids (comma separated) once the
 //!   first listing has loaded; `wait:N` pauses N frames between steps, `select:NAME` puts
 //!   the cursor on an item of the focused tab, `filter:TEXT` types into the filter box,
 //!   `click:X:Y` / `rclick:X:Y` / `dclick:X:Y` / `move:X:Y` / `drag:X1:Y1:X2:Y2` inject
@@ -9,8 +9,8 @@
 //!   After `ToggleInspectorTrim`, use `trim_range:START:END` (seconds), `trim_exact`,
 //!   `trim_replace` and `trim_save` to operate the editor independently of window size.
 //!   `capture:PATH` saves an intermediate PNG before continuing the sequence.
-//! - `COCKPIT_SCREENSHOT=/tmp/shot.png` saves a screenshot of the window after the commands
-//!   ran and the UI settled; `COCKPIT_EXIT=1` quits afterwards.
+//! - `FILESPACE_SCREENSHOT=/tmp/shot.png` saves a screenshot of the window after the commands
+//!   ran and the UI settled; `FILESPACE_EXIT=1` quits afterwards.
 
 use crate::commands::CommandId;
 
@@ -57,8 +57,8 @@ pub enum AutoAction {
 
 impl Automation {
     pub fn from_env() -> Option<Automation> {
-        let cmds = std::env::var("COCKPIT_COMMANDS").ok();
-        let shot = std::env::var("COCKPIT_SCREENSHOT").ok();
+        let cmds = std::env::var("FILESPACE_COMMANDS").ok();
+        let shot = std::env::var("FILESPACE_SCREENSHOT").ok();
         if cmds.is_none() && shot.is_none() {
             return None;
         }
@@ -115,7 +115,7 @@ impl Automation {
                         steps.push(Step::Do(AutoAction::Run(id)));
                         steps.push(Step::Wait(3));
                     }
-                    Err(_) => eprintln!("cockpit: unknown command in COCKPIT_COMMANDS: {part}"),
+                    Err(_) => eprintln!("filespace: unknown command in FILESPACE_COMMANDS: {part}"),
                 }
             }
         }
@@ -124,7 +124,7 @@ impl Automation {
             raw: Default::default(),
             screenshot: shot.map(Into::into),
             intermediate: None,
-            exit: std::env::var("COCKPIT_EXIT").is_ok_and(|v| v == "1"),
+            exit: std::env::var("FILESPACE_EXIT").is_ok_and(|v| v == "1"),
             frame: 0,
             wait_until: 20,
             wall_wait: None,
@@ -203,9 +203,9 @@ impl Automation {
             let [w, h] = img.size;
             let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
             match image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|b| b.save(path)) {
-                Some(Ok(())) => eprintln!("cockpit: screenshot saved to {}", path.display()),
-                Some(Err(e)) => eprintln!("cockpit: screenshot failed: {e}"),
-                None => eprintln!("cockpit: screenshot buffer size mismatch"),
+                Some(Ok(())) => eprintln!("filespace: screenshot saved to {}", path.display()),
+                Some(Err(e)) => eprintln!("filespace: screenshot failed: {e}"),
+                None => eprintln!("filespace: screenshot buffer size mismatch"),
             }
             if self.intermediate.take().is_none() {
                 self.finish(ctx);
@@ -223,10 +223,10 @@ impl Automation {
 
 /// JSON avoids interpreting commas in real filenames as command separators.
 pub fn command_steps() -> Vec<String> {
-    if let Ok(value) = std::env::var("COCKPIT_COMMANDS_JSON") {
-        serde_json::from_str(&value).expect("COCKPIT_COMMANDS_JSON must be a string array")
+    if let Ok(value) = std::env::var("FILESPACE_COMMANDS_JSON") {
+        serde_json::from_str(&value).expect("FILESPACE_COMMANDS_JSON must be a string array")
     } else {
-        std::env::var("COCKPIT_COMMANDS")
+        std::env::var("FILESPACE_COMMANDS")
             .unwrap_or_default()
             .split(',')
             .map(str::to_owned)

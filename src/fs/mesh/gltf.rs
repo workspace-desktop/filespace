@@ -519,7 +519,7 @@ mod tests {
         let binary = parse(&glb(&json(None, false), &quad_buffer()), None, &cancel).unwrap();
         assert_eq!(embedded.triangles, binary.triangles);
 
-        let d = std::env::temp_dir().join(format!("cockpit-gltf-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("filespace-gltf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("bin")).unwrap();
         std::fs::write(d.join("bin/quad data.bin"), quad_buffer()).unwrap();
@@ -582,7 +582,7 @@ mod tests {
         assert!(parse(text.as_bytes(), None, &cancel).is_err());
         // a symlink inside the folder that points out of it is refused
         let outside =
-            std::env::temp_dir().join(format!("cockpit-gltf-out-{}.bin", std::process::id()));
+            std::env::temp_dir().join(format!("filespace-gltf-out-{}.bin", std::process::id()));
         std::fs::write(&outside, quad_buffer()).unwrap();
         std::os::unix::fs::symlink(&outside, d.join("link.bin")).unwrap();
         let linked = parse(

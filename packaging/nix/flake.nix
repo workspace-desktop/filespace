@@ -1,5 +1,5 @@
 {
-  description = "Cockpit: a fast, keyboard- and mouse-friendly file manager for Linux";
+  description = "Filespace: a fast, keyboard- and mouse-friendly file manager for Linux";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -31,13 +31,13 @@
           ];
         in
         {
-          cockpit-file-manager = pkgs.rustPlatform.buildRustPackage {
-            pname = "cockpit-file-manager";
+          filespace = pkgs.rustPlatform.buildRustPackage {
+            pname = "filespace";
             version = "0.1.0";
             src = ../..;
             cargoLock.lockFile = ../../Cargo.lock;
-            cargoBuildFlags = [ "--bin" "cockpit" ];
-            cargoTestFlags = [ "--bin" "cockpit" ];
+            cargoBuildFlags = [ "--bin" "filespace" ];
+            cargoTestFlags = [ "--bin" "filespace" ];
 
             nativeBuildInputs = with pkgs; [
               makeWrapper
@@ -48,26 +48,26 @@
             ];
 
             postInstall = ''
-              install -Dm644 packaging/cockpit.desktop $out/share/applications/cockpit.desktop
-              install -Dm644 packaging/cockpit.svg $out/share/icons/hicolor/scalable/apps/cockpit.svg
+              install -Dm644 packaging/filespace.desktop $out/share/applications/filespace.desktop
+              install -Dm644 packaging/filespace.svg $out/share/icons/hicolor/scalable/apps/filespace.svg
               install -m644 packaging/icons/*.svg $out/share/icons/hicolor/scalable/apps/
-              install -Dm644 packaging/cockpit.metainfo.xml \
-                $out/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml
-              wrapProgram $out/bin/cockpit \
+              install -Dm644 packaging/filespace.metainfo.xml \
+                $out/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml
+              wrapProgram $out/bin/filespace \
                 --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
                 --prefix PATH : "${pkgs.lib.makeBinPath runtimeBins}"
             '';
 
             meta = with pkgs.lib; {
               description = "Fast, keyboard- and mouse-friendly file manager for Linux";
-              homepage = "https://github.com/Silas-Vogt-Softwaresystem/Cockpit";
+              homepage = "https://github.com/workspace-desktop/filespace";
               license = licenses.asl20;
-              mainProgram = "cockpit";
+              mainProgram = "filespace";
               platforms = platforms.linux;
             };
           };
 
-          default = self.packages.${pkgs.system}.cockpit-file-manager;
+          default = self.packages.${pkgs.system}.filespace;
         });
     };
 }

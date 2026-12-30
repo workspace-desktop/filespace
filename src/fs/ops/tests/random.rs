@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 
 /// Marks the folder the drives are in; nothing is touched without it.
-const MARKER: &str = ".cockpit-file-safety-test";
+const MARKER: &str = ".filespace-file-safety-test";
 
 #[derive(Clone)]
 struct Rng(u64);
@@ -44,7 +44,7 @@ fn content(n: u64) -> Vec<u8> {
         1 => 0,
         _ => rng.below(3000),
     };
-    let mut v = format!("cockpit test content {n}\n").into_bytes();
+    let mut v = format!("filespace test content {n}\n").into_bytes();
     while v.len() < len {
         v.extend(rng.next().to_le_bytes());
     }
@@ -80,7 +80,7 @@ fn read_item(p: &Path) -> Option<Item> {
         .split(|b| *b == b'\n')
         .next()
         .and_then(|l| std::str::from_utf8(l).ok())
-        .and_then(|l| l.strip_prefix("cockpit test content "))
+        .and_then(|l| l.strip_prefix("filespace test content "))
         .and_then(|n| n.parse().ok());
     Some(match number {
         Some(n) if bytes == content(n) => Item::File(n),
@@ -487,11 +487,11 @@ struct Counts {
 #[ignore = "needs scripts/file-safety-test.sh"]
 fn random_operations_lose_nothing() {
     let env = |k: &str| std::env::var(k).ok();
-    let root = PathBuf::from(env("COCKPIT_FILE_TEST").expect("COCKPIT_FILE_TEST"));
+    let root = PathBuf::from(env("FILESPACE_FILE_TEST").expect("FILESPACE_FILE_TEST"));
     let number = |k: &str, or: u64| env(k).and_then(|v| v.parse().ok()).unwrap_or(or);
-    let first_seed = number("COCKPIT_FILE_TEST_SEED", 1);
-    let end = Instant::now() + Duration::from_secs(number("COCKPIT_FILE_TEST_SECONDS", 20));
-    let killed = env("COCKPIT_FILE_TEST_KILL").is_some();
+    let first_seed = number("FILESPACE_FILE_TEST_SEED", 1);
+    let end = Instant::now() + Duration::from_secs(number("FILESPACE_FILE_TEST_SECONDS", 20));
+    let killed = env("FILESPACE_FILE_TEST_KILL").is_some();
     assert_eq!(
         dirs::data_dir(),
         Some(root.join("home/.local/share")),
@@ -509,7 +509,7 @@ fn random_operations_lose_nothing() {
         let found = numbers(tree.values());
         let lost: Vec<_> = expected.difference(&found).collect();
         assert!(lost.is_empty(), "seed {seed}: lost when killed: {lost:?}");
-        let temporary = |p: &Path| p.to_string_lossy().contains(".cockpit-");
+        let temporary = |p: &Path| p.to_string_lossy().contains(".filespace-");
         let visible = numbers(tree.iter().filter(|(p, _)| !temporary(p)).map(|(_, i)| i));
         let hidden: Vec<_> = tree
             .iter()
@@ -721,7 +721,7 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
             }
             // (what an earlier run left when it was killed is an item like any other)
             let (name, own) = (p.to_string_lossy(), format!("-{}-", std::process::id()));
-            let temporary = name.contains(".cockpit-") && name.contains(&own);
+            let temporary = name.contains(".filespace-") && name.contains(&own);
             // (On sshfs, the other program's renames take several steps as well. If the folder gets
             // another name in between, a second name of its file stays there, or the folder in which links
             // were tried. That can be moved along or copied later, also as "… (copy)".)
@@ -738,8 +738,8 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
             };
             let names = [
                 "/.other program ",
-                "/.links.cockpit-",
-                "/first of .links.cockpit-",
+                "/.links.filespace-",
+                "/first of .links.filespace-",
             ];
             let others = names.iter().any(|own| name.contains(own)) && (disturbed || was_there());
             assert!(!temporary || others, "{log}\n  LEFT BEHIND {p:?}");

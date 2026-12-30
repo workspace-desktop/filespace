@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-root = Path(tempfile.mkdtemp(prefix='cockpit-source-control-'))
+root = Path(tempfile.mkdtemp(prefix='filespace-source-control-'))
 repo = root / 'example-repo'
 repo.mkdir()
 def git(*args):
@@ -24,12 +24,12 @@ for enabled in [True, False]:
     (profile / 'config.json').write_text(json.dumps({
         'vcs_git': enabled, 'show_inspector': True, 'show_sidebar': True,
     }))
-    env = dict(os.environ, COCKPIT_CONFIG_DIR=str(profile),
-               COCKPIT_COMMANDS_JSON=json.dumps(['select:notes.txt', 'wait_ms:2000']),
-               COCKPIT_COMMANDS='', COCKPIT_SCREENSHOT=str(profile / 'window.png'),
-               COCKPIT_EXIT='1', WINIT_UNIX_BACKEND='x11')
+    env = dict(os.environ, FILESPACE_CONFIG_DIR=str(profile),
+               FILESPACE_COMMANDS_JSON=json.dumps(['select:notes.txt', 'wait_ms:2000']),
+               FILESPACE_COMMANDS='', FILESPACE_SCREENSHOT=str(profile / 'window.png'),
+               FILESPACE_EXIT='1', WINIT_UNIX_BACKEND='x11')
     env.pop('WAYLAND_DISPLAY', None)
     with (profile / 'app.log').open('w') as log:
-        subprocess.run(['target/release/cockpit', str(repo)], env=env,
+        subprocess.run(['target/release/filespace', str(repo)], env=env,
                        stdout=log, stderr=log, check=True, timeout=30)
 print(root)

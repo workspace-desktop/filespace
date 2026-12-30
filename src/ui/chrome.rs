@@ -7,8 +7,8 @@
 //! rounded window corners (Wayland: the viewport is transparent and every surface touching a
 //! window corner is painted with [`corners`]).
 //!
-//! Environment overrides: `COCKPIT_SYSTEM_DECORATIONS=1` gives the window back to the window
-//! manager (server-side decorations, no custom buttons); `COCKPIT_ROUNDED=0|1` forces square /
+//! Environment overrides: `FILESPACE_SYSTEM_DECORATIONS=1` gives the window back to the window
+//! manager (server-side decorations, no custom buttons); `FILESPACE_ROUNDED=0|1` forces square /
 //! rounded corners (default: rounded on Wayland, square on X11 where a compositor isn't
 //! guaranteed).
 
@@ -44,10 +44,10 @@ fn env_flag(name: &str) -> Option<bool> {
     Some(!matches!(v.trim(), "" | "0" | "false" | "no" | "off"))
 }
 
-/// Whether Cockpit draws its own decorations.
+/// Whether Filespace draws its own decorations.
 pub fn csd() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| !env_flag("COCKPIT_SYSTEM_DECORATIONS").unwrap_or(false))
+    *V.get_or_init(|| !env_flag("FILESPACE_SYSTEM_DECORATIONS").unwrap_or(false))
 }
 
 /// Whether the window is transparent with rounded corners (only meaningful with CSD).
@@ -55,7 +55,7 @@ pub fn rounded_supported() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| {
         csd()
-            && env_flag("COCKPIT_ROUNDED").unwrap_or_else(|| {
+            && env_flag("FILESPACE_ROUNDED").unwrap_or_else(|| {
                 std::env::var_os("WAYLAND_DISPLAY").is_some()
                     || std::env::var_os("WAYLAND_SOCKET").is_some()
             })
@@ -224,7 +224,7 @@ pub fn handle_window_drag(ui: &Ui, resp: &Response) {
 }
 
 fn grab_id() -> Id {
-    Id::new("cockpit-compositor-grab")
+    Id::new("filespace-compositor-grab")
 }
 
 /// Hand a drag of `resp` to the compositor.
@@ -306,7 +306,7 @@ pub fn window_controls(ui: &Ui, theme: &Theme, names: &[String], x: f32, cy: f32
         let hit =
             Rect::from_center_size(pos2(x + CONTROL_STEP / 2.0, cy), vec2(CONTROL_STEP, BUTTON));
         x += CONTROL_STEP;
-        let id = Id::new(("cockpit-window-control", c as u8));
+        let id = Id::new(("filespace-window-control", c as u8));
         let resp = ui.interact(hit, id, Sense::click());
         let circle = Rect::from_center_size(hit.center(), vec2(CONTROL_D, CONTROL_D));
         let pressed = resp.is_pointer_button_down_on();
@@ -448,7 +448,7 @@ pub fn app_buttons(ui: &Ui, sh: &mut Shared, x: f32, cy: f32, with_toggle: bool)
         let b = header_button(
             ui,
             r,
-            Id::new("cockpit-sidebar-toggle"),
+            Id::new("filespace-sidebar-toggle"),
             ph::SIDEBAR_SIMPLE,
             true,
             false,
@@ -477,7 +477,7 @@ pub fn main_menu_button(ui: &Ui, sh: &mut Shared, rect: Rect) {
     let b = header_button(
         ui,
         rect,
-        Id::new(("cockpit-main-menu", rect.min.x as i32)),
+        Id::new(("filespace-main-menu", rect.min.x as i32)),
         ph::LIST,
         true,
         false,
@@ -505,7 +505,7 @@ pub fn main_menu_button(ui: &Ui, sh: &mut Shared, rect: Rect) {
         );
         menu::command(ui, sh, None, "Command Palette", CommandId::CommandPalette);
         menu::command(ui, sh, None, "Preferences", CommandId::Options);
-        menu::command(ui, sh, None, "About Cockpit", CommandId::About);
+        menu::command(ui, sh, None, "About Filespace", CommandId::About);
         menu::separator(ui);
         menu::command(ui, sh, None, "Quit", CommandId::Quit);
     });
@@ -532,7 +532,7 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
     let drag = drag_region(
         ui,
         rect,
-        Id::new(("cockpit-side-header", side == Side::Sidebar)),
+        Id::new(("filespace-side-header", side == Side::Sidebar)),
     );
     drop(drag);
     let cy = rect.center().y;
@@ -545,7 +545,7 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
             let b = header_button(
                 ui,
                 r,
-                Id::new("cockpit-sidebar-toggle"),
+                Id::new("filespace-sidebar-toggle"),
                 ph::SIDEBAR_SIMPLE,
                 true,
                 false,
@@ -742,7 +742,11 @@ fn resize_borders(ui: &Ui, win: Rect) {
         ),
     ];
     for (dir, rect, cursor) in zones {
-        let resp = ui.interact(rect, Id::new(("cockpit-resize", dir as u8)), Sense::drag());
+        let resp = ui.interact(
+            rect,
+            Id::new(("filespace-resize", dir as u8)),
+            Sense::drag(),
+        );
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(cursor);
         }

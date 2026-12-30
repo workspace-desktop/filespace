@@ -64,7 +64,7 @@ fn special_folder_badge(entry: &Entry, sh: &Shared) -> Option<&'static str> {
 /// `size`×`size` square (logical px, aspect kept, pixel-snapped) centered in `rect`. While the
 /// theme icon is loading — or if the theme has none — the Phosphor glyph is drawn instead.
 /// Symlinks get an arrow badge; network mount points get `folder-remote`. No file I/O: lookups
-/// and rasterization run in the background. By default folders and files have Cockpit's own icons
+/// and rasterization run in the background. By default folders and files have Filespace's own icons
 /// instead, the folders with a badge for XDG and network folders.
 pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut Shared, size: f32) {
     let (drawn, front) = paint_entry_shape(painter, rect, entry, sh, size);
@@ -119,7 +119,7 @@ pub fn paint_entry_shape(
     }
 }
 
-/// The badge on Cockpit's own folder icon and the link badge, over what
+/// The badge on Filespace's own folder icon and the link badge, over what
 /// [`paint_entry_shape`] has drawn.
 pub fn paint_entry_marks(
     painter: &Painter,

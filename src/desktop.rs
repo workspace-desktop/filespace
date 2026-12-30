@@ -1,4 +1,4 @@
-//! Desktop integration: read the user's appearance settings so Cockpit looks native.
+//! Desktop integration: read the user's appearance settings so Filespace looks native.
 //!
 //! The desktop is detected from `XDG_CURRENT_DESKTOP` / `DESKTOP_SESSION`; each source is
 //! layered over the previous one (later wins):

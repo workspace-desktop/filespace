@@ -216,7 +216,7 @@ impl ListView {
         };
         let mut about = match playable {
             true => String::new(),
-            false => "Cockpit cannot open this kind of address".to_owned(),
+            false => "Filespace cannot open this kind of address".to_owned(),
         };
         let dim = if chosen { color } else { t.text_dim };
         paint(left, text(icon, 20.0), dim);
@@ -240,7 +240,7 @@ fn read_hosts(ctx: &egui::Context, path: &Path, target: &Arc<OnceLock<Target>>) 
     let (path, ctx) = (path.to_path_buf(), ctx.clone());
     let (file, answer) = (path.clone(), target.clone());
     let started = std::thread::Builder::new()
-        .name("cockpit-playlist".into())
+        .name("filespace-playlist".into())
         .spawn(move || {
             let hosts = match playlist::read(&path) {
                 Some(Playlist::Stream(hosts)) => hosts,

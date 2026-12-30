@@ -1,7 +1,7 @@
 //! The theme of the Workspace desktop, `~/.config/theshell/theme.css`.
 //!
 //! It is written for the parts of Workspace's own windows, by a contract that [`contract`]
-//! reads. Cockpit's parts take the look of those in Workspace's Settings, its menus and its
+//! reads. Filespace's parts take the look of those in Workspace's Settings, its menus and its
 //! launcher. What a theme leaves out has the colors that Workspace gives GTK and Qt apps
 //! (`appPalette` in its `app-styles.js`).
 mod contract;
@@ -16,7 +16,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-/// The parts of the contract that Cockpit's take after.
+/// The parts of the contract that Filespace's take after.
 const WINDOW: &str = "window.theshell-settings";
 const TITLE: &str = "window.theshell-settings > headerbar.titlebar";
 const SIDEBAR: &str = "window.theshell-settings > box.settings-sidebar";
@@ -48,12 +48,12 @@ const FAINTEST: u8 = 2;
 const SEEN: f32 = 1.05;
 
 /// How those look before a theme changes them, like the style sheets of Workspace's programs.
-/// Cockpit gives the names with `--cockpit` their values.
+/// Filespace gives the names with `--filespace` their values.
 static STOCK: LazyLock<Sheet> = LazyLock::new(|| {
     Sheet::parse(
         "
-.theshell-settings { background: var(--cockpit-view); color: var(--cockpit-text); }
-.titlebar, .settings-sidebar { background: var(--cockpit-surface); }
+.theshell-settings { background: var(--filespace-view); color: var(--filespace-text); }
+.titlebar, .settings-sidebar { background: var(--filespace-surface); }
 .titlebar { border-bottom: 1px solid alpha(currentColor, 0.08); }
 .settings-sidebar row:hover { background: alpha(currentColor, 0.06); }
 .settings-sidebar row:selected { background: alpha(currentColor, 0.18); }
@@ -92,14 +92,14 @@ static STOCK: LazyLock<Sheet> = LazyLock::new(|| {
 .switch-thumb, .scale-thumb { background: #ffffff; }
 .scale-fill { background: var(--theshell-accent); }
 .theshell-menu {
-  background: var(--cockpit-popup);
-  color: var(--cockpit-text);
+  background: var(--filespace-popup);
+  color: var(--filespace-text);
   border: 1px solid alpha(currentColor, 0.12);
   border-radius: 12px;
 }
 .theshell-menu button:hover { background: alpha(currentColor, 0.12); }
 .theshell-menu separator { background: alpha(currentColor, 0.12); }
-.theshell-launcher { color: var(--cockpit-text); }
+.theshell-launcher { color: var(--filespace-text); }
 .theshell-launcher row:hover { background: alpha(currentColor, 0.06); }
 ",
     )
@@ -108,7 +108,7 @@ static STOCK: LazyLock<Sheet> = LazyLock::new(|| {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellTheme(Arc<Sheet>);
 
-/// One part of Cockpit's windows as the theme has it.
+/// One part of Filespace's windows as the theme has it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
     /// The color that widgets draw it in, which no other part has. [`crate::ui::glass`] finds
@@ -268,14 +268,14 @@ impl ShellTheme {
             )
         };
 
-        // What Workspace itself defines below a theme. Nothing is blurred behind Cockpit, so its
+        // What Workspace itself defines below a theme. Nothing is blurred behind Filespace, so its
         // panels have their full color.
         let mut below = Sheet::default();
         for (name, color) in [
-            ("--cockpit-view", view),
-            ("--cockpit-surface", surface),
-            ("--cockpit-popup", popup),
-            ("--cockpit-text", text),
+            ("--filespace-view", view),
+            ("--filespace-surface", surface),
+            ("--filespace-popup", popup),
+            ("--filespace-text", text),
             ("--theshell-surface-tint", base),
             ("--theshell-panel-tint", base),
             ("--theshell-backdrop-tint", base),
@@ -334,7 +334,7 @@ impl ShellTheme {
         let text = on(window.color, back);
         let hard = hardest(text, &window, view);
 
-        // Cockpit has one color of text for all, so a part that hides it stays as it was. If that
+        // Filespace has one color of text for all, so a part that hides it stays as it was. If that
         // hides it too, the part gets the color of the window.
         let surface = |theme: &Contract, part: &str, fits: &dyn Fn(&Look) -> bool| {
             let mut looks = [theme, &stock].into_iter().map(|theme| theme.look(part));
@@ -886,7 +886,7 @@ mod tests {
                 // Its other colors stay those for the mode that is set.
                 let accent = if scheme { "#5080d0" } else { "#d05050" };
                 assert_eq!(hex(followed.accent), accent);
-                // Unless Cockpit itself is set to one of them.
+                // Unless Filespace itself is set to one of them.
                 assert_eq!(theme.theme_in(scheme, BLUE).dark, scheme);
             }
         }

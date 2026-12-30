@@ -1,11 +1,11 @@
-//! Out-of-process content preloader, decoder, and bounded RAM cache (`cockpit-preload`).
+//! Out-of-process content preloader, decoder, and bounded RAM cache (`filespace-preload`).
 //!
 //! Image/SVG/Blender decoding, freedesktop external thumbnailers, embedded audio cover
 //! extraction, and ffmpeg/tracker waveform & spectrogram rendering all run inside a single
-//! dedicated `cockpit-preload` child process. Its bounded LRU cache holds preloaded content
+//! dedicated `filespace-preload` child process. Its bounded LRU cache holds preloaded content
 //! up to the user's "Keep max content in RAM" setting, keeping transient decode buffers,
 //! system font databases (for SVGs), and preloaded audio/image caches completely out of the
-//! main `cockpit` process's RSS.
+//! main `filespace` process's RSS.
 
 use crate::fs::thumbnailer::ThumbCache;
 use crate::ui::assets::{self, HelperContext, HelperLoad};
@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// First argument that turns the `cockpit` binary into the `cockpit-preload` helper.
-pub const HELPER_ARG: &str = "--cockpit-preload-helper";
+/// First argument that turns the `filespace` binary into the `filespace-preload` helper.
+pub const HELPER_ARG: &str = "--filespace-preload-helper";
 
 const DECODE_WORKERS: usize = 2;
 const EXTERNAL_WORKERS: usize = 2;
@@ -48,29 +48,29 @@ static HELPER_PID: AtomicU32 = AtomicU32::new(0);
 static CACHED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SHARED: OnceLock<Arc<PreloadClient>> = OnceLock::new();
 
-/// PID of the active `cockpit-preload` process, if running (for the Diagnostics overlay).
+/// PID of the active `filespace-preload` process, if running (for the Diagnostics overlay).
 pub fn helper_pid() -> Option<u32> {
     let pid = HELPER_PID.load(Ordering::Relaxed);
     (pid != 0).then_some(pid)
 }
 
-/// Bytes of decoded/preloaded content currently held in `cockpit-preload`'s RAM cache.
+/// Bytes of decoded/preloaded content currently held in `filespace-preload`'s RAM cache.
 pub fn cached_bytes() -> u64 {
     CACHED_BYTES.load(Ordering::Relaxed)
 }
 
 fn use_helper_process() -> bool {
-    if std::env::var_os("COCKPIT_PRELOAD_IN_PROCESS").is_some() {
+    if std::env::var_os("FILESPACE_PRELOAD_IN_PROCESS").is_some() {
         return false;
     }
-    if std::env::var_os("COCKPIT_PRELOAD_HELPER").is_some() {
+    if std::env::var_os("FILESPACE_PRELOAD_HELPER").is_some() {
         return true;
     }
     !cfg!(test)
 }
 
-/// Shared client connected to the `cockpit-preload` child process (`None` under unit tests
-/// or when disabled via `COCKPIT_PRELOAD_IN_PROCESS`).
+/// Shared client connected to the `filespace-preload` child process (`None` under unit tests
+/// or when disabled via `FILESPACE_PRELOAD_IN_PROCESS`).
 pub fn shared() -> Option<Arc<PreloadClient>> {
     if !use_helper_process() {
         return None;
@@ -433,7 +433,7 @@ impl PreloadClient {
         let pending_sup = pending.clone();
         let budget_sup = budget_mb.clone();
         let _ = std::thread::Builder::new()
-            .name("cockpit-preload-link".into())
+            .name("filespace-preload-link".into())
             .spawn(move || supervisor_loop(rx, pending_sup, budget_sup));
         let client = Arc::new(Self {
             next_id: AtomicU64::new(1),
@@ -592,7 +592,7 @@ fn spawn_helper() -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
     let parent_pid = unsafe { libc::getpid() };
     let mut cmd = Command::new("/proc/self/exe");
-    cmd.arg0("cockpit-preload")
+    cmd.arg0("filespace-preload")
         .arg(HELPER_ARG)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -692,7 +692,7 @@ fn supervisor_loop(
         let dead_reader = dead.clone();
         let pending_reader = pending.clone();
         let reader_handle = std::thread::Builder::new()
-            .name("cockpit-preload-rx".into())
+            .name("filespace-preload-rx".into())
             .spawn(move || {
                 let mut reader = BufReader::with_capacity(64 * 1024, stdout);
                 while let Ok(Some((tag, payload))) = read_frame(&mut reader) {
@@ -1263,7 +1263,7 @@ impl HelperState {
         }
     }
 
-    /// Wait until `id` may run, and tell Cockpit that it does: that is what may have ended this
+    /// Wait until `id` may run, and tell Filespace that it does: that is what may have ended this
     /// process if it dies. Keep the result until the job is answered.
     #[must_use]
     fn begin(&self, id: u64) -> impl Sized {
@@ -1326,7 +1326,7 @@ fn limit_memory(cache_mb: u32) {
         unsafe { libc::getrlimit(libc::RLIMIT_DATA, &mut limit) };
         limit
     });
-    // (what is neither: threads, fonts, results on their way to Cockpit)
+    // (what is neither: threads, fonts, results on their way to Filespace)
     const OTHER: u64 = 1 << 30;
     let bytes = assets::INFLIGHT_BUDGET + OTHER + (u64::from(cache_mb) << 20);
     let limit = libc::rlimit {
@@ -1337,12 +1337,12 @@ fn limit_memory(cache_mb: u32) {
     unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limit) };
 }
 
-/// Entry point of the `cockpit-preload` child process.
+/// Entry point of the `filespace-preload` child process.
 pub fn helper_main() -> i32 {
     use std::os::fd::FromRawFd;
     #[cfg(target_os = "linux")]
     unsafe {
-        libc::prctl(libc::PR_SET_NAME, c"cockpit-preload".as_ptr(), 0, 0, 0);
+        libc::prctl(libc::PR_SET_NAME, c"filespace-preload".as_ptr(), 0, 0, 0);
     }
     // What fills all the memory that `limit_memory` allows must not end up on the disk as well.
     let none = libc::rlimit {
@@ -1353,7 +1353,7 @@ pub fn helper_main() -> i32 {
     unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
     // Move our binary IPC writer off fd 1 and redirect stdout to /dev/null so stray writes
     // from external thumbnailers, ffmpeg, or C libraries can never corrupt the IPC stream.
-    // (Without a copy in those: one that outlives this process would hide its end from Cockpit.)
+    // (Without a copy in those: one that outlives this process would hide its end from Filespace.)
     let ipc_fd = unsafe { libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 0) };
     if ipc_fd < 0 {
         return 1;
@@ -1618,7 +1618,7 @@ fn finish_decoded_asset(
 }
 
 /// Fail a picture that takes too long. Nothing can stop its thread, so the process ends as well,
-/// and Cockpit starts another one.
+/// and Filespace starts another one.
 fn watch_decodes(state: &HelperState) {
     let mut decodes = state.decodes.lock();
     loop {
@@ -2152,7 +2152,8 @@ mod tests {
 
     #[test]
     fn files_that_end_the_helper_fail() {
-        let dir = std::env::temp_dir().join(format!("cockpit-helper-dies-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("filespace-helper-dies-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let files: Vec<PathBuf> = (0..8).map(|i| dir.join(format!("{i}.svg"))).collect();
         for file in &files {
@@ -2198,12 +2199,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Cockpit itself doesn't read an SVG: this test would end with it.
+    /// Filespace itself doesn't read an SVG: this test would end with it.
     #[test]
     fn the_helper_measures_an_svg_and_has_a_memory_limit() {
-        const DIR: &str = "COCKPIT_TEST_SVG_SIZE";
+        const DIR: &str = "FILESPACE_TEST_SVG_SIZE";
         let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
-            let dir = std::env::temp_dir().join(format!("cockpit-svg-size-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("filespace-svg-size-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let bad = [("crash", &*crashes()), ("endless", ENDLESS)];
             for (name, content) in bad.into_iter().chain([("good", PATH), ("later", PATH)]) {
@@ -2214,7 +2216,7 @@ mod tests {
             let status = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact".into(), test, "--nocapture".to_string()])
                 .env(DIR, &dir)
-                .env("COCKPIT_PRELOAD_HELPER", "1")
+                .env("FILESPACE_PRELOAD_HELPER", "1")
                 .status()
                 .unwrap();
             std::fs::remove_dir_all(dir).unwrap();

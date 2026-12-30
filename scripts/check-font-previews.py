@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import zlib
 
-root = Path(tempfile.mkdtemp(prefix='cockpit-font-check-'))
+root = Path(tempfile.mkdtemp(prefix='filespace-font-check-'))
 files = root / 'files'
 files.mkdir()
 for source, name in [('/usr/share/fonts/liberation/LiberationSerif-Regular.ttf', 'serif.ttf'),
@@ -43,12 +43,12 @@ profile.mkdir()
 (profile / 'config.json').write_text(json.dumps({'show_inspector': True, 'show_sidebar': True}))
 for name in ['serif.ttf', 'italic.otf', 'symbols.otf', 'web.woff', 'broken.woff']:
     report = root / (name + '.json')
-    env = dict(os.environ, COCKPIT_CONFIG_DIR=str(profile), COCKPIT_COMMANDS='',
-               COCKPIT_COMMANDS_JSON=json.dumps([f'select:{name}', 'wait_ms:1800', f'report:{report}']),
-               COCKPIT_SCREENSHOT=str(root / (name + '.png')), COCKPIT_EXIT='1', WINIT_UNIX_BACKEND='x11')
+    env = dict(os.environ, FILESPACE_CONFIG_DIR=str(profile), FILESPACE_COMMANDS='',
+               FILESPACE_COMMANDS_JSON=json.dumps([f'select:{name}', 'wait_ms:1800', f'report:{report}']),
+               FILESPACE_SCREENSHOT=str(root / (name + '.png')), FILESPACE_EXIT='1', WINIT_UNIX_BACKEND='x11')
     env.pop('WAYLAND_DISPLAY', None)
     with (root / (name + '.log')).open('w') as log:
-        subprocess.run(['target/release/cockpit', str(files)], env=env, stdout=log, stderr=log, check=True, timeout=40)
+        subprocess.run(['target/release/filespace', str(files)], env=env, stdout=log, stderr=log, check=True, timeout=40)
     result = json.loads(report.read_text())
     assert result['preview'] == ('unsupported' if name == 'broken.woff' else 'font'), result
 print(f'PASS: TTF, italic OTF, symbol OTF, compressed WOFF, malformed WOFF. Evidence: {root}')

@@ -8,7 +8,7 @@ pub(super) struct Band {
     screen_end: Point<Pixels>,
     base: HashSet<PathBuf>,
 }
-impl Cockpit {
+impl Filespace {
     fn content_offset(&self, id: PanelId) -> Point<Pixels> {
         let tab = self.core.ws.panel(id).unwrap().tab();
         if tab.prefs.mode == ViewMode::List && !tab.query.flatten && tab.visible.groups.is_empty() {

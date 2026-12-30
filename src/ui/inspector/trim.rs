@@ -3476,7 +3476,7 @@ mod tests {
     #[test]
     fn timeline_pointer_gestures_use_the_egui_hit_targets() {
         let ctx = egui::Context::default();
-        let theme = Theme::cockpit_dark();
+        let theme = Theme::filespace_dark();
         let status = Status {
             loaded: true,
             paused: true,
@@ -3617,7 +3617,7 @@ mod tests {
     #[test]
     fn enter_commits_valid_time_and_rejects_bad_text_without_saving() {
         let ctx = egui::Context::default();
-        let theme = Theme::cockpit_dark();
+        let theme = Theme::filespace_dark();
         let status = Status {
             loaded: true,
             paused: true,
@@ -3898,7 +3898,7 @@ mod tests {
     fn save_dropdown_exposes_save_and_save_as_copy() {
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
-        let theme = Theme::cockpit_dark();
+        let theme = Theme::filespace_dark();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 240.0));
         let run = |events: Vec<egui::Event>| {
             let mut choice = None;

@@ -1,7 +1,7 @@
 //! Freedesktop Thumbnail Managing Standard: the shared thumbnail cache in
 //! `$XDG_CACHE_HOME/thumbnails/{normal,large,x-large,xx-large}` (file name = MD5 of the file's
 //! `file://` URI + ".png", validated by the `Thumb::MTime` / `Thumb::Size` tEXt chunks), the
-//! per-application failure cache (`thumbnails/fail/cockpit/`), and external thumbnailers
+//! per-application failure cache (`thumbnails/fail/filespace/`), and external thumbnailers
 //! discovered from `$XDG_DATA_DIRS/thumbnailers/*.thumbnailer` (the same ones Nautilus,
 //! Nemo, Thunar's tumbler and Dolphin-with-plugins use), run without a shell, at low CPU
 //! priority, with a timeout.
@@ -27,7 +27,7 @@ const MAX_OUTPUT_FILE: u64 = 64 * 1024 * 1024;
 const MAX_OUTPUT_SIDE: u32 = 8192;
 /// Cover tags are untrusted even while they are being demuxed by external helpers.
 const COVER_ADDRESS_SPACE: u64 = 512 << 20;
-const APP_NAME: &str = "cockpit";
+const APP_NAME: &str = "filespace";
 
 // ---------------------------------------------------------------------------------------------
 // Sizes and stamps
@@ -376,7 +376,7 @@ impl ThumbCache {
         let cache = dirs::cache_dir()?;
         let scratch = dirs::runtime_dir()
             .unwrap_or_else(|| cache.join(APP_NAME))
-            .join("cockpit-thumbnailer");
+            .join("filespace-thumbnailer");
         Some(ThumbCache::new(cache.join("thumbnails"), scratch))
     }
 
@@ -445,7 +445,7 @@ impl ThumbCache {
             thumb_matches(&b, stamp)
                 && png_text_chunks(&b).is_some_and(|texts| {
                     let mime = text_value(&texts, "Thumb::Mimetype");
-                    text_value(&texts, "Cockpit::PreviewVersion")
+                    text_value(&texts, "Filespace::PreviewVersion")
                         == Some(Self::failure_version(mime))
                 })
         })
@@ -460,11 +460,11 @@ impl ThumbCache {
         if let Some(m) = mime {
             t.push(("Thumb::Mimetype", m.to_string()));
         }
-        t.push(("Software", "Cockpit".to_string()));
+        t.push(("Software", "Filespace".to_string()));
         t
     }
 
-    /// Remember that thumbnailing this file version failed (1×1 PNG in `fail/cockpit/`).
+    /// Remember that thumbnailing this file version failed (1×1 PNG in `fail/filespace/`).
     pub fn record_failure(
         &self,
         uri: &str,
@@ -474,7 +474,7 @@ impl ThumbCache {
         let img = image::RgbaImage::new(1, 1);
         let mut texts = Self::stamp_texts(uri, stamp, mime);
         texts.push((
-            "Cockpit::PreviewVersion",
+            "Filespace::PreviewVersion",
             Self::failure_version(mime).into(),
         ));
         let png = encode_png(&img, &texts).map_err(std::io::Error::other)?;
@@ -1058,7 +1058,7 @@ fn video_thumbnailer() -> Option<&'static Thumbnailer> {
     T.get_or_init(|| {
         find_program("ffmpeg")?;
         Some(Thumbnailer {
-            name: "cockpit-ffmpeg".into(),
+            name: "filespace-ffmpeg".into(),
             try_exec: None,
             // Local files only: playlists inside untrusted videos must not fetch URLs.
             // Audio, subtitle and data streams are never decoded.
@@ -1148,8 +1148,10 @@ mod tests {
     use super::*;
 
     fn tmp_dir(name: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("cockpit-thumbnailer-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "filespace-thumbnailer-{name}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -1384,7 +1386,7 @@ mod tests {
             text_value(&texts, "Thumb::MTime"),
             Some(stamp.mtime.to_string().as_str())
         );
-        assert_eq!(text_value(&texts, "Software"), Some("Cockpit"));
+        assert_eq!(text_value(&texts, "Software"), Some("Filespace"));
         assert_eq!(thumb_image_dims(&bytes), Some([4000, 2000]));
         // pixels round-trip through a regular decoder
         let back = image::load_from_memory(&bytes).unwrap().to_rgba8();
@@ -1466,7 +1468,7 @@ mod tests {
         );
         cache.record_failure(&uri, stamp, None).unwrap();
         assert!(
-            d.join("thumbnails/fail/cockpit")
+            d.join("thumbnails/fail/filespace")
                 .join(format!("{}.png", md5_hex(uri.as_bytes())))
                 .is_file()
         );
@@ -1762,7 +1764,7 @@ mod tests {
     }
 
     /// Manual check against the real system (thumbnailers in /usr/share, a temporary cache).
-    /// `COCKPIT_THUMB_TEST=/path/to/file cargo test real_thumbnailers -- --ignored --nocapture`
+    /// `FILESPACE_THUMB_TEST=/path/to/file cargo test real_thumbnailers -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn real_thumbnailers() {
@@ -1772,7 +1774,7 @@ mod tests {
         for t in reg.thumbnailers() {
             println!("thumbnailer {} -> {:?}", t.name, t.exec);
         }
-        let files: Vec<PathBuf> = std::env::var("COCKPIT_THUMB_TEST")
+        let files: Vec<PathBuf> = std::env::var("FILESPACE_THUMB_TEST")
             .map(|v| v.split(':').map(PathBuf::from).collect())
             .unwrap_or_else(|_| vec![PathBuf::from("/usr/share/doc/speex/manual.pdf")]);
         let cancel = AtomicBool::new(false);

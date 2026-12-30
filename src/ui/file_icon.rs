@@ -1,4 +1,4 @@
-//! Cockpit's own file icons, in the style of its folder icon.
+//! Filespace's own file icons, in the style of its folder icon.
 use crate::fs::archive::numbered_part;
 use crate::model::{Entry, EntryKind};
 use egui_phosphor::regular as ph;

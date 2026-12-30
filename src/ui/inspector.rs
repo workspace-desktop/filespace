@@ -395,7 +395,7 @@ pub struct InspectorRuntime {
     pictures: Option<Arc<markdown::Loader>>,
     /// Key whose loaded preview text was already scanned for lazy fallback fonts.
     fonts_checked_for: Option<LoadKey>,
-    /// Nearby images already submitted for background `cockpit-preload` prefetching.
+    /// Nearby images already submitted for background `filespace-preload` prefetching.
     prefetched_images: Vec<(PathBuf, Option<SystemTime>, u32)>,
 }
 
@@ -1904,7 +1904,7 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
         Step::Ready(Ok(Fetched::File { .. } | Fetched::MediaFrom(_) | Fetched::Moved(_))) => return,
         Step::Ready(Ok(Fetched::Page)) => (
             "This is a web page",
-            "Cockpit shows media only. A browser can open the page.".to_owned(),
+            "Filespace shows media only. A browser can open the page.".to_owned(),
             false,
         ),
         Step::Ready(Ok(Fetched::Other(mime))) => (
@@ -1912,7 +1912,7 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
             if mime.is_empty() {
                 "The address does not say what it holds.".to_owned()
             } else {
-                format!("Cockpit has no view for this type ({mime}).")
+                format!("Filespace has no view for this type ({mime}).")
             },
             false,
         ),
@@ -2184,8 +2184,8 @@ fn audio_prefetch(
     out
 }
 
-/// Pre-decode hovered and cursor-adjacent images into `cockpit-preload`'s RAM cache without
-/// allocating GPU textures in the main `cockpit` process.
+/// Pre-decode hovered and cursor-adjacent images into `filespace-preload`'s RAM cache without
+/// allocating GPU textures in the main `filespace` process.
 fn prefetch_neighbor_images(
     ctx: &egui::Context,
     tab: &crate::workspace::Tab,
@@ -4732,7 +4732,7 @@ mod tests {
         use crate::ui::media::{Player, Status};
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
-        let theme = Theme::cockpit_dark();
+        let theme = Theme::filespace_dark();
         let dirs = crate::fs::dirload::DirService::new(ctx.clone());
         let mut assets = AssetCache::with_cache(ctx.clone(), 16, None);
         let mut playback = Playback::default();
@@ -4924,7 +4924,7 @@ mod tests {
         use crate::ui::media::{Player, Status};
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
-        let theme = Theme::cockpit_dark();
+        let theme = Theme::filespace_dark();
         let dirs = crate::fs::dirload::DirService::new(ctx.clone());
         let mut assets = AssetCache::with_cache(ctx.clone(), 16, None);
         let status = Status {
@@ -5275,7 +5275,7 @@ mod tests {
 
     #[test]
     fn special_files_get_metadata_only() {
-        let d = std::env::temp_dir().join(format!("cockpit-insp-fifo-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("filespace-insp-fifo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         for name in ["pipe.txt", "pipe.png", "pipe"] {
@@ -5298,7 +5298,7 @@ mod tests {
 
     #[test]
     fn worker_coalesces_and_drops_stale() {
-        let d = std::env::temp_dir().join(format!("cockpit-insp-worker-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("filespace-insp-worker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         for i in 0..20 {
@@ -5389,7 +5389,7 @@ mod tests {
 
     #[test]
     fn model_files_preview_fall_back_and_show_source() {
-        let d = std::env::temp_dir().join(format!("cockpit-insp-model-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("filespace-insp-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let cancel = AtomicBool::new(false);
@@ -5413,7 +5413,7 @@ mod tests {
 
     #[test]
     fn toggling_model_views_reuses_finished_loads() {
-        let d = std::env::temp_dir().join(format!("cockpit-insp-toggle-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("filespace-insp-toggle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let obj = d.join("quad.obj");

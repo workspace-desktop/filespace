@@ -164,7 +164,7 @@ impl Preview {
         }
     }
 
-    pub fn poll(&mut self, core: &mut CockpitApp, bridge: &egui::Context) {
+    pub fn poll(&mut self, core: &mut FilespaceApp, bridge: &egui::Context) {
         let path = if !core.cfg.show_inspector {
             None
         } else if self.pinned {
@@ -248,7 +248,7 @@ impl Preview {
         }
     }
 }
-impl Cockpit {
+impl Filespace {
     pub(super) fn inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bottom = self.core.cfg.inspector_dock == crate::config::InspectorDock::Bottom;
         let mut pane = div()
@@ -832,7 +832,7 @@ fn time(seconds: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-impl Cockpit {
+impl Filespace {
     fn audio_visualization(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use crate::ui::audio_visual::AudioView;
         let mode = self.core.cfg.inspector_audio_view;
@@ -984,7 +984,7 @@ fn image_canvas(
     preview: &Preview,
     image: Arc<RenderImage>,
     window: &Window,
-    cx: &mut Context<Cockpit>,
+    cx: &mut Context<Filespace>,
 ) -> Stateful<Div> {
     let dims = preview.image_dims;
     let fit = preview.fit;

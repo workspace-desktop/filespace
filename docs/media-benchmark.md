@@ -14,7 +14,7 @@ cargo build --release --features gpui-ui --bins
 Prepare and inspect the exact workload without opening windows:
 
 ```sh
-python3 scripts/benchmark-media.py --dry-run --trials 1 --output /tmp/cockpit-bench-plan
+python3 scripts/benchmark-media.py --dry-run --trials 1 --output /tmp/filespace-bench-plan
 ```
 
 Short smoke comparison (validates execution, not long-term retention):
@@ -26,7 +26,7 @@ python3 scripts/benchmark-media.py --trials 1 --cycles 1 --files 2 --dwell-ms 50
 Full comparison:
 
 ```sh
-python3 scripts/benchmark-media.py --trials 3 --cycles 3 --output /tmp/cockpit-media-results
+python3 scripts/benchmark-media.py --trials 3 --cycles 3 --output /tmp/filespace-media-results
 ```
 
 Allow roughly an hour for the full run, depending on decoding and directory load
@@ -100,15 +100,15 @@ the modified versions, use the same prepared media manifest for both:
 
 ```sh
 python3 scripts/compare-media-builds.py \
-  --manifest /tmp/cockpit-bench-plan/manifest.json \
+  --manifest /tmp/filespace-bench-plan/manifest.json \
   --before-dir /path/to/original-binaries \
   --after-dir target/release \
   --trials 2 --cycles 2 \
-  --output /tmp/cockpit-paired-results
-python3 scripts/summarize-media-builds.py /tmp/cockpit-paired-results
+  --output /tmp/filespace-paired-results
+python3 scripts/summarize-media-builds.py /tmp/filespace-paired-results
 ```
 
-The original-binaries directory must contain `cockpit` and `cockpit-gpui`.
+The original-binaries directory must contain `filespace` and `filespace-gpui`.
 The paired runner reverses both build and edition order in alternate trials, verifies
 that the selected media have not changed, and records executable hashes. Its current
 comparison preset uses 1.2-second file dwell times and recovery checks at 5 and 15

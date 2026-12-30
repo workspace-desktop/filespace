@@ -1,7 +1,7 @@
 use super::dialogs::Modal;
 use super::*;
 use crate::ui::dialogs::Dialog;
-impl Cockpit {
+impl Filespace {
     pub(super) fn chooser(&self, modal: &Modal, query: &str) -> Option<Vec<(String, Action)>> {
         let mut rows = Vec::new();
         match modal {

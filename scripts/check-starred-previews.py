@@ -7,7 +7,7 @@ import struct
 import subprocess
 import tempfile
 
-root = Path(tempfile.mkdtemp(prefix='cockpit-preview-check-'))
+root = Path(tempfile.mkdtemp(prefix='filespace-preview-check-'))
 files = root / 'files'
 files.mkdir()
 (files / 'diagram.svg').write_text('''<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">
@@ -38,12 +38,12 @@ profile.mkdir()
 
 def run(name, commands, folder=files):
     report = root / f'{name}.json'
-    env = dict(os.environ, COCKPIT_CONFIG_DIR=str(profile), COCKPIT_COMMANDS='',
-               COCKPIT_COMMANDS_JSON=json.dumps(commands + ['wait_ms:1500', f'report:{report}']),
-               COCKPIT_SCREENSHOT=str(root / f'{name}.png'), COCKPIT_EXIT='1', WINIT_UNIX_BACKEND='x11')
+    env = dict(os.environ, FILESPACE_CONFIG_DIR=str(profile), FILESPACE_COMMANDS='',
+               FILESPACE_COMMANDS_JSON=json.dumps(commands + ['wait_ms:1500', f'report:{report}']),
+               FILESPACE_SCREENSHOT=str(root / f'{name}.png'), FILESPACE_EXIT='1', WINIT_UNIX_BACKEND='x11')
     env.pop('WAYLAND_DISPLAY', None)
     with (root / f'{name}.log').open('w') as log:
-        subprocess.run(['target/release/cockpit', str(folder)], env=env, stdout=log, stderr=log, check=True, timeout=40)
+        subprocess.run(['target/release/filespace', str(folder)], env=env, stdout=log, stderr=log, check=True, timeout=40)
     return json.loads(report.read_text())
 
 starred = run('starred', ['select:diagram.svg', 'ToggleStar', 'select:cube.obj', 'ToggleStar', 'open_dir:starred://'])
@@ -60,8 +60,8 @@ model = run('model', ['select:cube.obj', 'wait_ms:1000', 'drag:1080:330:1140:390
 assert model['preview'] == 'model', model
 blend = run('blend', ['select:saved.blend'])
 assert blend['image_dimensions'] == [128,128], blend
-if os.environ.get('COCKPIT_BLEND_TEST'):
-    actual = Path(os.environ['COCKPIT_BLEND_TEST'])
+if os.environ.get('FILESPACE_BLEND_TEST'):
+    actual = Path(os.environ['FILESPACE_BLEND_TEST'])
     real = run('real-blend', [f'select:{actual.name}', 'wait_ms:2000'], actual.parent)
     assert real['image_dimensions'] is not None, real
 print(f'PASS: Starred persistence/removal, SVG zoom, OBJ orbit, Blender thumbnail. Evidence: {root}')

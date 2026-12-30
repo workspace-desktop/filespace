@@ -4,7 +4,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     menu::DropdownMenu,
 };
-impl Cockpit {
+impl Filespace {
     pub(super) fn panel_tabs(&self, id: PanelId, cx: &mut Context<Self>) -> AnyElement {
         let panel = self.core.ws.panel(id).unwrap();
         let mut tabs = div()

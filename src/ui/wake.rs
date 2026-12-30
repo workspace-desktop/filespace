@@ -26,7 +26,7 @@ impl NativeWake {
             notified: AtomicBool::new(false),
             waiter: Mutex::new(None),
         });
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new("cockpit-native-wake"), wake.clone()));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("filespace-native-wake"), wake.clone()));
         wake
     }
     pub fn signal(&self) {
@@ -50,7 +50,7 @@ impl NativeWake {
     }
 }
 fn native(ctx: &egui::Context) -> Option<Arc<NativeWake>> {
-    ctx.data(|data| data.get_temp(egui::Id::new("cockpit-native-wake")))
+    ctx.data(|data| data.get_temp(egui::Id::new("filespace-native-wake")))
 }
 pub fn request(ctx: &egui::Context) {
     if let Some(wake) = native(ctx) {

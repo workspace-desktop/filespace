@@ -2,7 +2,7 @@
 //!
 //! gvfs only finds what is there by its exact name. But a phone takes "photo.jpg" and "Photo.jpg" for the
 //! same name, and Android empties the file that already has the name of a new one. So a copy called
-//! "Photo.jpg" would replace "photo.jpg". That's why Cockpit looks for the names there by itself.
+//! "Photo.jpg" would replace "photo.jpg". That's why Filespace looks for the names there by itself.
 //!
 //! What gvfs does if something gets another name or folder depends on the phone:
 //! - Some phones can't move anything. Then gvfs makes a copy and removes the original. If only the name is
@@ -10,7 +10,7 @@
 //! - Others can. If the name is another one as well, gvfs first changes it in the old folder, where something
 //!   else can have it. Up to version 1.57, it forgets about it, and something in the new folder can have the old name.
 //!
-//! So Cockpit lets the phone change names (with `gio`), and never asks gvfs for both at once.
+//! So Filespace lets the phone change names (with `gio`), and never asks gvfs for both at once.
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use std::collections::{HashMap, HashSet};
@@ -185,7 +185,7 @@ fn take_turn(dirs: &[&Path], is_all: bool) -> io::Result<Vec<File>> {
         let own = Some(tests::runtime_dir());
         #[cfg(test)]
         let own = own.filter(|_| !dirs.iter().any(|dir| dir.ends_with("no turns")));
-        let dir = own.ok_or(ErrorKind::NotFound)?.join("cockpit-phones");
+        let dir = own.ok_or(ErrorKind::NotFound)?.join("filespace-phones");
         fs::create_dir_all(&dir)?;
         let mut file = File::options();
         let file = file.read(true).write(true).create(true).truncate(false);
@@ -214,7 +214,7 @@ fn take_turn(dirs: &[&Path], is_all: bool) -> io::Result<Vec<File>> {
     turn.map_err(|e| {
         let why = super::ops::io_msg(&e);
         io::Error::other(format!(
-            "Other windows of Cockpit can't be kept away from this device: {why}"
+            "Other windows of Filespace can't be kept away from this device: {why}"
         ))
     })
 }
@@ -592,7 +592,7 @@ fn rename_in(dir: &Path, old: &OsStr, new: &OsStr) -> Result<(), NotDone> {
                 .replace("gio: ", ""),
         ),
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            Some("To rename this on a phone, Cockpit needs the program “gio”".into())
+            Some("To rename this on a phone, Filespace needs the program “gio”".into())
         }
         Err(e) => Some(e.to_string()),
     };
@@ -836,7 +836,7 @@ pub mod tests {
 
     /// As the program for the stand-ins of all tests.
     pub fn runtime_dir() -> PathBuf {
-        std::env::temp_dir().join(format!("cockpit-runtime-{}", std::process::id()))
+        std::env::temp_dir().join(format!("filespace-runtime-{}", std::process::id()))
     }
 
     /// The phone renames a file or folder, and finds everything that has the same name for it.
@@ -1561,8 +1561,7 @@ pub mod tests {
         fs::write(phone.join("x"), "x").unwrap();
         let new = phone.join("new");
         let e = make(&new, |new| fs::write(new, "new")).unwrap_err();
-        let why =
-            "Other windows of Cockpit can't be kept away from this device: No such file or folder";
+        let why = "Other windows of Filespace can't be kept away from this device: No such file or folder";
         assert_eq!(e.to_string(), why);
         assert_eq!(rename(&phone.join("x"), &new).unwrap_err().to_string(), why);
         assert!(phone.join("x").exists() && !new.exists());

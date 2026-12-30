@@ -33,7 +33,7 @@ commands! {
     OpenInNewTab => ("Navigation", "Open In New Tab", "Open the selected folder in a new tab", ["Ctrl+Enter"]),
     OpenInSplitRight => ("Navigation", "Open In Right Split", "Open the selected folder in a new panel to the right", []),
     OpenInSplitBottom => ("Navigation", "Open In Bottom Split", "Open the selected folder in a new panel below", []),
-    OpenInNewWindow => ("Navigation", "Open In New Window", "Open the selected folder in a new Cockpit window", ["Ctrl+N"]),
+    OpenInNewWindow => ("Navigation", "Open In New Window", "Open the selected folder in a new Filespace window", ["Ctrl+N"]),
     OpenContainingFolder => ("Navigation", "Open Containing Folder", "Go to the folder containing the cursor item (useful in search results)", ["Ctrl+Shift+O"]),
     Refresh => ("Navigation", "Refresh", "Reload the folder, previews, and thumbnails", ["F5", "Ctrl+R"]),
     // Tabs & panels
@@ -164,8 +164,8 @@ commands! {
     AddBookmark => ("Tools", "Bookmark Folder", "Add the current folder (or selected folder) to Quick Access", ["Ctrl+Shift+B"]),
     Options => ("Tools", "Options", "Open searchable options", ["Ctrl+Comma"]),
     ToggleTheme => ("Tools", "Toggle Light/Dark", "Switch between light and dark color schemes", []),
-    About => ("Tools", "About Cockpit", "Version, tips and the most useful shortcuts", []),
-    Quit => ("Tools", "Quit", "Quit Cockpit", ["Ctrl+Q"]),
+    About => ("Tools", "About Filespace", "Version, tips and the most useful shortcuts", []),
+    Quit => ("Tools", "Quit", "Quit Filespace", ["Ctrl+Q"]),
 }
 
 /// A payload-carrying request emitted by UI code and executed by the app after rendering.
@@ -309,7 +309,7 @@ pub enum Action {
     RemoveBookmark(PathBuf),
     HidePlace(PathBuf),
     SetShowRecentLocations(bool),
-    /// Files dropped inside Cockpit without a chosen operation: ask Move / Copy / Link.
+    /// Files dropped inside Filespace without a chosen operation: ask Move / Copy / Link.
     /// `offer`: the source app's drop, held open until an operation is picked.
     AskDrop {
         placement: Option<crate::app::DropPlacement>,

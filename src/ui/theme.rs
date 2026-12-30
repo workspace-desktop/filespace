@@ -1,7 +1,7 @@
 //! Semantic color tokens (design doc 6.10): themes change tokens, not component logic.
 //!
 //! Built-in schemes live here; user schemes are JSON files in
-//! `$XDG_CONFIG_HOME/cockpit/themes/*.json` (see [`ThemeFile`]). `apply` resolves the scheme
+//! `$XDG_CONFIG_HOME/filespace/themes/*.json` (see [`ThemeFile`]). `apply` resolves the scheme
 //! for the configured light/dark choice and pushes visuals, text sizes, density spacing,
 //! rounding, animation and tooltip settings into both of egui's per-theme styles.
 
@@ -109,9 +109,9 @@ impl Theme {
         parts.map_or(self.selection, |parts| parts.chosen_text)
     }
 
-    pub fn cockpit_dark() -> Theme {
+    pub fn filespace_dark() -> Theme {
         Theme {
-            name: "Cockpit Dark".into(),
+            name: "Filespace Dark".into(),
             dark: true,
             bg: Color32::from_rgb(0x16, 0x19, 0x1d),
             surface: Color32::from_rgb(0x1d, 0x21, 0x26),
@@ -142,9 +142,9 @@ impl Theme {
         }
     }
 
-    pub fn cockpit_light() -> Theme {
+    pub fn filespace_light() -> Theme {
         Theme {
-            name: "Cockpit Light".into(),
+            name: "Filespace Light".into(),
             dark: false,
             bg: Color32::from_rgb(0xfa, 0xfb, 0xfc),
             surface: Color32::from_rgb(0xef, 0xf1, 0xf4),
@@ -361,11 +361,11 @@ impl Theme {
         let blue = Color32::from_rgb(0x35, 0x84, 0xe4);
         vec![
             Theme::system(true, blue),
-            Theme::cockpit_dark(),
+            Theme::filespace_dark(),
             Theme::midnight(),
             Theme::graphite(),
             Theme::system(false, blue),
-            Theme::cockpit_light(),
+            Theme::filespace_light(),
             Theme::paper(),
         ]
     }
@@ -377,7 +377,7 @@ pub const SYSTEM_SCHEME: &str = "System";
 // ---------------------------------------------------------------------- user schemes
 
 /// JSON color scheme file. Colors are hex strings ("#rrggbb" or "#rrggbbaa"); any missing
-/// color falls back to the built-in scheme named by `base` (default: Cockpit Dark/Light by `dark`).
+/// color falls back to the built-in scheme named by `base` (default: Filespace Dark/Light by `dark`).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ThemeFile {
@@ -446,8 +446,8 @@ impl ThemeFile {
                     .cloned()
                     .ok_or(format!("unknown base \"{b}\""))?
             }
-            None if self.dark == Some(false) => Theme::cockpit_light(),
-            None => Theme::cockpit_dark(),
+            None if self.dark == Some(false) => Theme::filespace_light(),
+            None => Theme::filespace_dark(),
         };
         t.name = self.name.trim().to_string();
         if let Some(d) = self.dark {
@@ -511,7 +511,7 @@ pub fn load_user_schemes() -> Vec<Theme> {
             .and_then(|f| f.to_theme());
         match parsed {
             Ok(t) => out.push(t),
-            Err(e) => eprintln!("cockpit: ignoring color scheme {}: {e}", p.display()),
+            Err(e) => eprintln!("filespace: ignoring color scheme {}: {e}", p.display()),
         }
     }
     out
@@ -954,7 +954,7 @@ mod tests {
         assert_eq!(t.name, "Mine");
         assert!(!t.dark);
         assert_eq!(t.accent, Color32::from_rgb(0x11, 0x22, 0x33));
-        assert_eq!(t.bg, Theme::cockpit_light().bg);
+        assert_eq!(t.bg, Theme::filespace_light().bg);
         let bad: ThemeFile = serde_json::from_str(r#"{"name":"X","bg":"nope"}"#).unwrap();
         assert!(bad.to_theme().is_err());
         let based: ThemeFile = serde_json::from_str(r#"{"name":"Y","base":"Paper"}"#).unwrap();
@@ -1059,7 +1059,7 @@ mod tests {
             ),
             (
                 Config {
-                    dark_scheme: "Cockpit Dark".into(),
+                    dark_scheme: "Filespace Dark".into(),
                     ..system.clone()
                 },
                 false,

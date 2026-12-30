@@ -287,7 +287,7 @@ fn extract_with(
         let inside = file.map(|file| kind_inside(file, cancel)).transpose();
         let inside = inside.map_err(failed)?.flatten();
         let kind = inside.unwrap_or(kind);
-        // (Cockpit itself makes the file if it is only one)
+        // (Filespace itself makes the file if it is only one)
         if !matches!(kind, Kind::Single(_)) && super::devices::is_on_device(&dest_parent) {
             return Err(format!(
                 "“{display}” can't be extracted on this device. Extract it on the computer, and copy the folder"
@@ -463,7 +463,7 @@ fn extract_with(
                 },
             };
             // For the next program. What is left of the last one would count for that, so then it doesn't run.
-            // (everything in this hidden folder is Cockpit's own, whoever has put it there)
+            // (everything in this hidden folder is Filespace's own, whoever has put it there)
             let clear = || {
                 let _ = super::ops_ident::clear_own_tree(at, made, &|_, _| true);
                 files_in(&out, 1, cancel).is_ok_and(|(files, _)| files == 0)
@@ -1463,7 +1463,7 @@ fn is_moved_folder(image: &File, entry: &[u8], checks: &mut Checks) -> io::Resul
     Ok(is_moved)
 }
 
-/// How many files and links are in the folder `out`, which is Cockpit's own, and whether there is a link. It stops at
+/// How many files and links are in the folder `out`, which is Filespace's own, and whether there is a link. It stops at
 /// `most`.
 fn files_in(out: &Path, most: usize, cancel: &AtomicBool) -> io::Result<(usize, bool)> {
     let (mut files, mut has_links) = (0, false);
@@ -2184,7 +2184,7 @@ impl Whole {
     }
 }
 
-/// Allow Cockpit, and the programs it starts, this many open files beside the 1024 that are usual.
+/// Allow Filespace, and the programs it starts, this many open files beside the 1024 that are usual.
 /// Without that, a set of some 1000 volumes could not be read.
 fn allow_open_files(more: u64) {
     let mut limit = libc::rlimit {
@@ -2724,7 +2724,7 @@ struct ZipPath {
     is_slashed: bool,
 }
 
-/// How many different paths Cockpit remembers for a zip, so that its list doesn't fill the memory (that is up to 300 MB).
+/// How many different paths Filespace remembers for a zip, so that its list doesn't fill the memory (that is up to 300 MB).
 const MOST_PATHS: usize = if cfg!(test) { 200_000 } else { 3_500_000 };
 
 /// The paths in a zip, for finding two files that would get the same one: because a damaged name is now that of another
@@ -3062,7 +3062,7 @@ impl Plan {
         }
         Ok(())
     }
-    /// zip leaves out what it can't read any more since Cockpit has looked at it. And if a name has the character
+    /// zip leaves out what it can't read any more since Filespace has looked at it. And if a name has the character
     /// 127, it writes that in a way that programs can't read: where the language en_US.UTF-8 is installed, it breaks
     /// the whole list with it, elsewhere bsdtar leaves out this file.
     fn has_all(&self, zip: Option<&File>, cancel: &AtomicBool) -> Result<(), ToolErr> {
@@ -3892,8 +3892,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let d =
-            std::env::temp_dir().join(format!("cockpit-archive-{tag}-{}-{n}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "filespace-archive-{tag}-{}-{n}",
+            std::process::id()
+        ));
         fs::create_dir_all(&d).unwrap();
         d
     }
@@ -4293,7 +4295,7 @@ mod tests {
                 names(&out)
                     .iter()
                     .chain(names(&root).iter())
-                    .all(|n| !n.contains(".cockpit-")),
+                    .all(|n| !n.contains(".filespace-")),
                 "[{label}] {ext}"
             );
             fs::remove_dir_all(&root).unwrap();
@@ -6085,7 +6087,7 @@ mod tests {
                     &d,
                     "bsdtar",
                     &format!(
-                        "tmp=$(echo \"$d\"/out/.extract.cockpit-*{inner})\n\
+                        "tmp=$(echo \"$d\"/out/.extract.filespace-*{inner})\n\
                          mv \"$tmp\" \"$d/moved\" && ln -s \"$d/private\" \"$tmp\"\n\
                          echo 'bsdtar: Error opening archive: Unrecognized archive format' >&2\n\
                          exit 1"
@@ -6195,11 +6197,11 @@ mod tests {
         // Someone else puts a link in the place of the folder.
         tools.bsdtar = None;
         tools.sevenz = sevenz(
-            "tmp=$(echo \"$d\"/out/.a.zip.cockpit-*)\n\
+            "tmp=$(echo \"$d\"/out/.a.zip.filespace-*)\n\
              mv \"$tmp\" \"$d/moved\" && ln -s \"$d/private\" \"$tmp\"\n\
              echo new > \"$to\"; ls -A \"$d/private\" > \"$d/seen\"",
         );
-        let link = |name: &&String| name.contains(".cockpit-");
+        let link = |name: &&String| name.contains(".filespace-");
         assert_eq!(
             compress(&tools, ArchiveFormat::Zip, &no),
             Ok(out.join("a (2).zip"))
@@ -6676,7 +6678,7 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
-    /// If a folder can't be read any more after Cockpit has looked into it, zip leaves out what is in there, and
+    /// If a folder can't be read any more after Filespace has looked into it, zip leaves out what is in there, and
     /// doesn't mention it.
     #[test]
     fn what_zip_leaves_out_is_an_error() {
@@ -6734,7 +6736,7 @@ mod tests {
                 "{got}"
             );
         }
-        // Nor a list that isn't whole, although what is wrong is behind all that Cockpit has seen.
+        // Nor a list that isn't whole, although what is wrong is behind all that Filespace has seen.
         let more = list_of(&[&all[..], &["photos/new"]].concat());
         let nothing = lacks("“note” and 5 more items");
         assert_eq!(compress(program(&d, "zip", &more)), Ok(()));
@@ -6756,7 +6758,7 @@ mod tests {
         // (or, on some computers, one name for which bsdtar leaves out the file)
         let odd = [&all[..], &["photos/new\x7f"]].concat();
         assert_eq!(makes(&odd), lacks("“photos/new\x7f”"));
-        // What is new since Cockpit has looked doesn't make up for what is missing, nor does something else that
+        // What is new since Filespace has looked doesn't make up for what is missing, nor does something else that
         // has got the name.
         assert_eq!(makes(&[&all[..], &["photos/new"]].concat()), Ok(()));
         assert_eq!(makes(&[&all[1..], &["new"]].concat()), lacks("“note”"));
@@ -6898,7 +6900,7 @@ mod tests {
             let odd = photos.join("a\x7f");
             fs::write(&odd, "x").unwrap();
             assert_eq!(compress(Some(zip.clone())), lacks("“photos/a\x7f”"));
-            // (also if there is another one that Cockpit hasn't seen)
+            // (also if there is another one that Filespace hasn't seen)
             assert_eq!(changes("echo x > photos/new"), lacks("“photos/a\x7f”"));
             // (or if it is new itself)
             fs::remove_file(&odd).unwrap();
@@ -10807,7 +10809,7 @@ mod tests {
         for name in names(&out) {
             fs::remove_dir(out.join(name)).unwrap();
         }
-        // It can be canceled while Cockpit looks at the lists of files.
+        // It can be canceled while Filespace looks at the lists of files.
         let e = extract_with(
             &tools(true, true),
             &d.join("none.iso"),
@@ -11170,7 +11172,7 @@ mod tests {
         if let Ok(p) = r {
             assert!(p.starts_with(&dest), "[{label}] {}", p.display());
         }
-        assert!(names(&dest).iter().all(|n| !n.contains(".cockpit-")));
+        assert!(names(&dest).iter().all(|n| !n.contains(".filespace-")));
         fs::remove_dir_all(&root).unwrap();
     }
 }

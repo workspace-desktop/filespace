@@ -127,7 +127,7 @@ mod tests {
         .enumerate()
         {
             let path = std::env::temp_dir()
-                .join(format!("cockpit-blend-{}-{i}.blend", std::process::id()));
+                .join(format!("filespace-blend-{}-{i}.blend", std::process::id()));
             std::fs::write(&path, data).unwrap();
             let image =
                 thumbnail(std::fs::File::open(&path).unwrap(), &AtomicBool::new(false)).unwrap();

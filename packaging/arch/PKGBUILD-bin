@@ -1,14 +1,14 @@
 # Maintainer: Silas Vogt <45214305+SilasVogt@users.noreply.github.com>
 # AUR prebuilt binary package using GitHub Release tarballs.
-pkgname=cockpit-file-manager-bin
+pkgname=filespace-bin
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='Fast, keyboard- and mouse-friendly file manager for Linux (prebuilt binary)'
 arch=('x86_64')
-url='https://github.com/Silas-Vogt-Softwaresystem/Cockpit'
+url='https://github.com/workspace-desktop/filespace'
 license=('Apache-2.0')
-provides=('cockpit-file-manager')
-conflicts=('cockpit-file-manager')
+provides=('filespace')
+conflicts=('filespace')
 depends=('gcc-libs' 'glibc' 'libglvnd' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'libxkbcommon-x11' 'wayland')
 optdepends=(
   'mpv: embedded audio and video playback in the Inspector'
@@ -17,16 +17,16 @@ optdepends=(
   'poppler: PDF text preview'
   'libarchive: archive listings and extraction (bsdtar)'
 )
-source_x86_64=("$url/releases/download/v$pkgver/cockpit-file-manager-$pkgver-linux-x86_64.tar.gz")
+source_x86_64=("$url/releases/download/v$pkgver/filespace-$pkgver-linux-x86_64.tar.gz")
 sha256sums_x86_64=('SKIP')
 
 package() {
-  cd "cockpit-file-manager-$pkgver-linux-x86_64"
-  install -Dm755 cockpit "$pkgdir/usr/bin/cockpit"
-  install -Dm644 cockpit.desktop "$pkgdir/usr/share/applications/cockpit.desktop"
-  install -Dm644 cockpit.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/cockpit.svg"
+  cd "filespace-$pkgver-linux-x86_64"
+  install -Dm755 filespace "$pkgdir/usr/bin/filespace"
+  install -Dm644 filespace.desktop "$pkgdir/usr/share/applications/filespace.desktop"
+  install -Dm644 filespace.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/filespace.svg"
   install -m644 icons/*.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
-  install -Dm644 io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml \
-    "$pkgdir/usr/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml"
+  install -Dm644 org.workspacedesktop.Filespace.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

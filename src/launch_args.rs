@@ -15,7 +15,7 @@ pub struct Start {
 }
 
 impl Start {
-    /// `cockpit FOLDER`, or `cockpit --select FILE…`, which another program can use to show where a file is.
+    /// `filespace FOLDER`, or `filespace --select FILE…`, which another program can use to show where a file is.
     pub fn new(mut args: impl Iterator<Item = OsString>) -> Start {
         let path = |arg| {
             let path = std::env::current_dir().unwrap_or_default();

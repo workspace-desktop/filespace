@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a synthetic tree for Cockpit performance/behavior testing (design doc §9).
+"""Generate a synthetic tree for Filespace performance/behavior testing (design doc §9).
 
 usage: gen-testdata.py DEST [--flat N] [--deep N]
 Creates DEST/flat (N files in one folder), DEST/deep (nested tree with duplicate names),

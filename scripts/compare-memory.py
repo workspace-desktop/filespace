@@ -36,8 +36,8 @@ def measure(binary, folder, config, commands, warmup, seconds, output, label):
         shutil.copy2(config, config_dir / "config.json")
     else:
         (config_dir / "config.json").write_text("{}\n")
-    env = dict(os.environ, COCKPIT_CONFIG_DIR=str(config_dir), COCKPIT_COMMANDS=commands)
-    for key in ("COCKPIT_SCREENSHOT", "COCKPIT_EXIT", "COCKPIT_TIMING"):
+    env = dict(os.environ, FILESPACE_CONFIG_DIR=str(config_dir), FILESPACE_COMMANDS=commands)
+    for key in ("FILESPACE_SCREENSHOT", "FILESPACE_EXIT", "FILESPACE_TIMING"):
         env.pop(key, None)
     with (output / f"{label}.log").open("w") as log:
         proc = subprocess.Popen([str(binary), str(folder)], env=env, stdout=log, stderr=log)
@@ -73,8 +73,8 @@ def measure(binary, folder, config, commands, warmup, seconds, output, label):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
-    parser.add_argument("--egui", type=Path, default=Path("target/release/cockpit"))
-    parser.add_argument("--gpui", type=Path, default=Path("target/release/cockpit-gpui"))
+    parser.add_argument("--egui", type=Path, default=Path("target/release/filespace"))
+    parser.add_argument("--gpui", type=Path, default=Path("target/release/filespace-gpui"))
     parser.add_argument("--config", type=Path, help="Copy this config.json into each isolated profile")
     parser.add_argument("--commands", default="ViewDetails")
     parser.add_argument("--warmup", type=int, default=12)
@@ -86,7 +86,7 @@ def main():
         parser.error("warmup, seconds and trials must be positive")
     if not args.folder.is_dir():
         parser.error("folder must exist")
-    output = args.output or Path(tempfile.mkdtemp(prefix="cockpit-memory-"))
+    output = args.output or Path(tempfile.mkdtemp(prefix="filespace-memory-"))
     output.mkdir(parents=True, exist_ok=True)
     results = []
     for trial in range(args.trials):

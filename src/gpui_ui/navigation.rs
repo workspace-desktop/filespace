@@ -1,6 +1,6 @@
 use super::dialogs::Modal;
 use super::*;
-impl Cockpit {
+impl Filespace {
     pub(super) fn breadcrumbs(&self, id: PanelId, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.core.ws.panel(id).unwrap().tab();
         let tab_id = tab.id;

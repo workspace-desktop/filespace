@@ -1,6 +1,6 @@
 use super::*;
 use gpui_component::menu::PopupMenuItem;
-impl Cockpit {
+impl Filespace {
     pub(super) fn sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mut side = div()
             .id("sidebar")
@@ -304,7 +304,7 @@ impl Cockpit {
     }
 }
 
-impl Cockpit {
+impl Filespace {
     fn sidebar_image(
         &mut self,
         icon: &crate::ui::sysicons::SysIcon,

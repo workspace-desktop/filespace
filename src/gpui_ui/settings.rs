@@ -1,7 +1,7 @@
 use super::dialogs::Modal;
 use super::*;
 use crate::ui::options::{Kind, SETTINGS};
-impl Cockpit {
+impl Filespace {
     pub(super) fn edit_setting(
         &mut self,
         index: usize,

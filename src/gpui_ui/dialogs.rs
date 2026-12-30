@@ -16,7 +16,7 @@ pub(super) enum Modal {
     Types,
     Batch(crate::ui::batch_rename::BatchRenameState),
 }
-impl Cockpit {
+impl Filespace {
     pub(super) fn consume_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_none() {
             self.core.next_prompt();

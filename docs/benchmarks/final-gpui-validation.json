@@ -1,5 +1,5 @@
 {
-  "binary": "target/release/cockpit-gpui",
+  "binary": "target/release/filespace-gpui",
   "marks": {
     "baseline": {
       "time": 97531.757807925,
@@ -10,7 +10,7 @@
           1200.0,
           760.0
         ],
-        "location": "/tmp/cockpit-benchmark-final-gpui/empty",
+        "location": "/tmp/filespace-benchmark-final-gpui/empty",
         "visible": 0,
         "filter": "",
         "selection": [],
@@ -178,7 +178,7 @@
           1200.0,
           760.0
         ],
-        "location": "/tmp/cockpit-benchmark-final-gpui/empty",
+        "location": "/tmp/filespace-benchmark-final-gpui/empty",
         "visible": 0,
         "filter": "",
         "selection": [],
@@ -208,7 +208,7 @@
           1200.0,
           760.0
         ],
-        "location": "/tmp/cockpit-benchmark-final-gpui/empty",
+        "location": "/tmp/filespace-benchmark-final-gpui/empty",
         "visible": 0,
         "filter": "",
         "selection": [],
@@ -238,7 +238,7 @@
           1200.0,
           760.0
         ],
-        "location": "/tmp/cockpit-benchmark-final-gpui/empty",
+        "location": "/tmp/filespace-benchmark-final-gpui/empty",
         "visible": 0,
         "filter": "",
         "selection": [],
@@ -410,7 +410,7 @@
           1200.0,
           760.0
         ],
-        "location": "/tmp/cockpit-benchmark-final-gpui/empty",
+        "location": "/tmp/filespace-benchmark-final-gpui/empty",
         "visible": 0,
         "filter": "",
         "selection": [],
@@ -440,7 +440,7 @@
           1200.0,
           760.0
         ],
-        "location": "/tmp/cockpit-benchmark-final-gpui/empty",
+        "location": "/tmp/filespace-benchmark-final-gpui/empty",
         "visible": 0,
         "filter": "",
         "selection": [],
@@ -470,7 +470,7 @@
           1200.0,
           760.0
         ],
-        "location": "/tmp/cockpit-benchmark-final-gpui/empty",
+        "location": "/tmp/filespace-benchmark-final-gpui/empty",
         "visible": 0,
         "filter": "",
         "selection": [],

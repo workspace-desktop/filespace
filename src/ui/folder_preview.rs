@@ -28,7 +28,7 @@ const WIDEST: f32 = 1.34;
 /// sit inside the folder.
 #[derive(Clone, Copy)]
 pub enum Front {
-    /// Cockpit's own icon: the cards stand behind its front panel.
+    /// Filespace's own icon: the cards stand behind its front panel.
     Own(TextureId),
     /// An icon of the desktop theme, whose shape is unknown: the cards go into a slit below
     /// its middle.
@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn skips_small_or_empty_previews() {
         let ctx = egui::Context::default();
-        let theme = Theme::cockpit_dark();
+        let theme = Theme::filespace_dark();
         let tex = ctx.load_texture(
             "t",
             egui::ColorImage::filled([4, 4], Color32::RED),

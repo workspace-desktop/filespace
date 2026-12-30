@@ -12,7 +12,7 @@ const OTHER: &str =
 
 struct Window {
     ctx: egui::Context,
-    app: CockpitApp,
+    app: FilespaceApp,
     time: f64,
     width: f32,
     /// Each text that is cut off, and where it is.
@@ -35,7 +35,7 @@ fn texts_in(shape: &egui::Shape, to: &mut impl FnMut(&egui::epaint::TextShape)) 
 }
 
 /// Whether no window lies in front of all that is in `layer`, as nothing there has a tooltip then.
-fn is_in_front(app: &CockpitApp, ctx: &egui::Context, layer: egui::LayerId) -> bool {
+fn is_in_front(app: &FilespaceApp, ctx: &egui::Context, layer: egui::LayerId) -> bool {
     let is_open = app.popup.is_some() || egui::Popup::is_any_open(ctx);
     let is_behind = is_open && layer.order == egui::Order::Background;
     !is_behind && ctx.memory(|memory| memory.is_above_modal_layer(layer))
@@ -276,7 +276,7 @@ impl Window {
 /// As the user sees them: the pointer rests on things in the window.
 #[test]
 fn everything_has_one_tooltip_that_says_all() {
-    const PROFILE: &str = "COCKPIT_TEST_TOOLTIPS";
+    const PROFILE: &str = "FILESPACE_TEST_TOOLTIPS";
     let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -291,7 +291,7 @@ fn everything_has_one_tooltip_that_says_all() {
             .env("XDG_DATA_HOME", tmp.path().join("data"))
             .env("XDG_CACHE_HOME", tmp.path().join("cache"))
             .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
             .status()
             .unwrap();
         assert!(status.success());
@@ -310,7 +310,7 @@ fn everything_has_one_tooltip_that_says_all() {
     fs::write(dir.join("radio.m3u"), list).unwrap();
 
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
     crate::ui::install_fonts(&ctx);
     app.apply_config(&ctx);
     app.cfg.show_inspector = false;
@@ -369,7 +369,7 @@ fn everything_has_one_tooltip_that_says_all() {
     tab.selection = [path].into();
     window.check_with("Inspector: radio.m3u", "Station: ");
     let all = window.all();
-    for text in ["Cockpit cannot open this kind of address", "/folder/mark"] {
+    for text in ["Filespace cannot open this kind of address", "/folder/mark"] {
         assert!(all.values().any(|tips| tips[0].contains(text)), "{text}");
     }
     window.app.cfg.show_inspector = false;

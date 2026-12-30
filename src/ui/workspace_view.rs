@@ -84,7 +84,7 @@ fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, 
             show_node(ui, b, rb, cx, sh);
 
             // divider (after children so it wins hit-testing over panel content at the seam)
-            let id = Id::new("cockpit-divider")
+            let id = Id::new("filespace-divider")
                 .with(first_leaf(a).0)
                 .with(first_leaf(b).0);
             let grab = match axis {
@@ -170,7 +170,7 @@ fn show_leaf(ui: &mut egui::Ui, id: PanelId, rect: Rect, cx: &mut Ctx, sh: &mut 
 
     let mut child = ui.new_child(
         UiBuilder::new()
-            .id_salt(("cockpit-panel", id.0))
+            .id_salt(("filespace-panel", id.0))
             .max_rect(rect)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
@@ -243,7 +243,7 @@ fn tab_drop_zones(
     let t = sh.theme;
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        Id::new("cockpit-tab-drop"),
+        Id::new("filespace-tab-drop"),
     ));
     painter.rect_filled(preview, t.corner_radius, t.accent.gamma_multiply(0.22));
     painter.rect_stroke(
@@ -471,7 +471,8 @@ mod tests {
         use crate::workspace::{Tab, Workspace};
         use egui::{Event, PointerButton, RawInput};
 
-        let dir = std::env::temp_dir().join(format!("cockpit-wsview-smoke-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("filespace-wsview-smoke-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("notes.txt");
         std::fs::write(&file, "one\r\ntwo\rthree\nfour\tfive\n").unwrap();
@@ -581,7 +582,7 @@ mod tests {
         };
         assert!((r0 - 0.5).abs() < 1e-6);
         // drag the divider 120 px to the right
-        let div_id = Id::new("cockpit-divider")
+        let div_id = Id::new("filespace-divider")
             .with(first_leaf(&a).0)
             .with(first_leaf(&b).0);
         let center = || ctx.read_response(div_id).unwrap().rect.center();
@@ -967,7 +968,7 @@ mod tests {
             frame(vec![], &mut ws, &mut actions);
         }
         if !crate::ui::chrome::csd() {
-            return; // COCKPIT_SYSTEM_DECORATIONS set: no custom header behaviour
+            return; // FILESPACE_SYSTEM_DECORATIONS set: no custom header behaviour
         }
 
         // drag on empty header space (left of the centered title) → StartDrag

@@ -14,7 +14,7 @@ pub const MAX_ITEMS: usize = 20_000;
 const MAX_BYTES: u64 = 192 << 20;
 
 pub fn path() -> Option<PathBuf> {
-    Some(dirs::data_dir()?.join("cockpit/arrangements.json"))
+    Some(dirs::data_dir()?.join("filespace/arrangements.json"))
 }
 
 // Common UTF-8 paths stay human readable. Hex-escape the entire name if it
@@ -168,7 +168,7 @@ impl Writer {
         };
         let path = path.to_owned();
         let worker = std::thread::Builder::new()
-            .name("cockpit-arrangements".into())
+            .name("filespace-arrangements".into())
             .spawn(move || batch.save(&path))?;
         self.pending = Some(PendingWrite {
             worker,
@@ -242,7 +242,7 @@ impl Arrangements {
             .parent()
             .ok_or_else(|| io::Error::other("missing arrangements directory"))?;
         std::fs::create_dir_all(parent)?;
-        // Separate Cockpit windows may edit different folders between flushes.
+        // Separate Filespace windows may edit different folders between flushes.
         let lock = std::fs::File::options()
             .create(true)
             .truncate(false)

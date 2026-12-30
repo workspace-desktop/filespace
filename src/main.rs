@@ -1,4 +1,4 @@
-//! Cockpit — a fast, keyboard- and mouse-friendly file explorer for Linux.
+//! Filespace — a fast, keyboard- and mouse-friendly file explorer for Linux.
 
 mod app;
 mod automation;
@@ -33,6 +33,7 @@ fn main() -> eframe::Result {
         }
         _ => {}
     }
+    config::take_over_from_cockpit();
     let address = std::env::args_os()
         .nth(1)
         .and_then(|a| fs::web::Address::parse(&a.to_string_lossy()));
@@ -43,8 +44,8 @@ fn main() -> eframe::Result {
         // client-side decorations: the header bar draws the window controls (see ui::chrome)
         viewport: ui::chrome::viewport(
             egui::ViewportBuilder::default()
-                .with_title("Cockpit")
-                .with_app_id("cockpit")
+                .with_title("Filespace")
+                .with_app_id("filespace")
                 .with_inner_size([1200.0, 760.0])
                 .with_min_inner_size([800.0, 480.0])
                 .with_drag_and_drop(true),
@@ -52,11 +53,11 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     window::run(
-        "Cockpit",
+        "Filespace",
         options,
         Box::new(move |cc| {
             ui::install_fonts(&cc.egui_ctx);
-            let mut app = app::CockpitApp::new(cc, start.folder);
+            let mut app = app::FilespaceApp::new(cc, start.folder);
             app.select_at_start(start.select);
             if let Some(address) = address {
                 app.open_web(address);

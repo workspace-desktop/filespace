@@ -38,7 +38,7 @@ fn advance(pending: &mut f32, seconds: f32) -> f32 {
         delta
     }
 }
-impl Cockpit {
+impl Filespace {
     pub(super) fn wheel_scroll(
         &mut self,
         id: PanelId,

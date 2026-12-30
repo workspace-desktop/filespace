@@ -104,7 +104,7 @@ impl Entry {
 }
 
 /// Whether a listing leaves this out unless it shows hidden files. That goes by the dot in front of
-/// the name, but what a crash of Cockpit left behind must not go unnoticed.
+/// the name, but what a crash of Filespace left behind must not go unnoticed.
 pub fn is_hidden(name: &str, meta: &std::fs::Metadata) -> bool {
     name.starts_with('.') && !crate::fs::ops::is_leftover(name, meta)
 }

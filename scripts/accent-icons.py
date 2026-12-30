@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the app icon and the folder icon in each desktop accent color.
 
-packaging/cockpit.svg becomes packaging/icons/cockpit-<accent>.svg, and assets/folder.svg
+packaging/filespace.svg becomes packaging/icons/filespace-<accent>.svg, and assets/folder.svg
 becomes assets/folders/folder-<accent>.svg. Only the four gradient colors differ. Run this
 again after changing a shape. With --check, fail when a file is out of date.
 
@@ -29,7 +29,7 @@ DRAWN = ("#ff8055", "#d21c01", "#e13019", "#a11200")
 root = pathlib.Path(__file__).resolve().parent.parent
 stale = []
 for source, variants in [
-    ("packaging/cockpit.svg", "packaging/icons/cockpit-{}.svg"),
+    ("packaging/filespace.svg", "packaging/icons/filespace-{}.svg"),
     ("assets/folder.svg", "assets/folders/folder-{}.svg"),
 ]:
     icon = (root / source).read_text()

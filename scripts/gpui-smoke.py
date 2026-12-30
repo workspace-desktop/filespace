@@ -17,8 +17,8 @@ import time
 def run(binary, root, name, commands):
     report = root / f"{name}.json"
     report.unlink(missing_ok=True)
-    env = dict(os.environ, COCKPIT_CONFIG_DIR=tempfile.mkdtemp(prefix=f"config-{name}-", dir=root),
-               COCKPIT_COMMANDS=f"{commands},wait:10,report:{report}")
+    env = dict(os.environ, FILESPACE_CONFIG_DIR=tempfile.mkdtemp(prefix=f"config-{name}-", dir=root),
+               FILESPACE_COMMANDS=f"{commands},wait:10,report:{report}")
     with (root / f"{name}.log").open("w") as log:
         proc = subprocess.Popen([str(binary), str(root / "files")], env=env, stdout=log, stderr=log)
         try:
@@ -63,11 +63,11 @@ def check_short_clip_playback(binary, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=Path("target/debug/cockpit-gpui"))
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/filespace-gpui"))
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     binary = args.binary.resolve()
-    root = args.output or Path(tempfile.mkdtemp(prefix="cockpit-gpui-smoke-"))
+    root = args.output or Path(tempfile.mkdtemp(prefix="filespace-gpui-smoke-"))
     root.mkdir(parents=True, exist_ok=True)
     files = root / "files"
     files.mkdir(exist_ok=True)

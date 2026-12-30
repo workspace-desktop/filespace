@@ -28,16 +28,16 @@
     824.0,
     600.0
   ],
-  "location": "/tmp/cockpit-inspector-check-n91k236l/files",
+  "location": "/tmp/filespace-inspector-check-n91k236l/files",
   "visible": 1,
   "filter": "",
   "selection": [
-    "/tmp/cockpit-inspector-check-n91k236l/files/wide.png"
+    "/tmp/filespace-inspector-check-n91k236l/files/wide.png"
   ],
   "panels": 1,
   "tabs": 1,
   "tree_rows": 0,
-  "cursor": "/tmp/cockpit-inspector-check-n91k236l/files/wide.png",
+  "cursor": "/tmp/filespace-inspector-check-n91k236l/files/wide.png",
   "jobs": [],
   "inspector": true,
   "playback": null,

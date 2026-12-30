@@ -28,7 +28,7 @@ impl Render for TabDrag {
             .child(self.title.clone())
     }
 }
-impl Cockpit {
+impl Filespace {
     pub(super) fn drop_external(
         &mut self,
         files: &ExternalPaths,

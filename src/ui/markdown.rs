@@ -1,6 +1,6 @@
 //! Formatted Markdown in the Inspector, with its pictures.
 //!
-//! The viewer never sees where a picture is: every one is renamed to `cockpit-picture://N`
+//! The viewer never sees where a picture is: every one is renamed to `filespace-picture://N`
 //! first, which only the [`Loader`] here knows. So nothing in a file can make the viewer open
 //! a file or connect to the web by itself.
 use crate::commands::Action;
@@ -48,7 +48,7 @@ const MOVE_LIMIT: u8 = 3;
 const DOWNLOAD_LIMIT: usize = 16 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 128 * 1024 * 1024;
 const WORKERS: usize = 4;
-const SCHEME: &str = "cockpit-picture://";
+const SCHEME: &str = "filespace-picture://";
 
 pub fn is_markdown(path: &Path) -> bool {
     path.extension()
@@ -522,7 +522,7 @@ fn link(target: &str, origin: Origin) -> Option<Address> {
     })
 }
 
-/// Where a picture is, if Cockpit can show it.
+/// Where a picture is, if Filespace can show it.
 fn locate(target: &str, origin: Origin) -> Option<Source> {
     if let Some(address) = Address::parse(target) {
         return address.is_page().then_some(Source::Web(address));
@@ -1465,7 +1465,7 @@ mod tests {
         rows
     }
 
-    /// Scrolling a list in a list used to end Cockpit.
+    /// Scrolling a list in a list used to end Filespace.
     #[test]
     fn only_the_parts_in_view_are_laid_out() {
         let blocks = [
@@ -1630,7 +1630,7 @@ mod tests {
         (texts, document.parts.len())
     }
 
-    /// The viewer would leave out what follows such a quote, or end Cockpit.
+    /// The viewer would leave out what follows such a quote, or end Filespace.
     #[test]
     fn nothing_after_a_quote_gets_lost() {
         let table = "> | a |\n> |---|\n> | b |\n";
@@ -1924,7 +1924,7 @@ mod tests {
         }
         let long = shown(&("> [!TIP]\n> ".to_owned() + &"[a ".repeat(100)));
         assert_eq!(long[..3], ["line", "\u{1f4a1}", "Tip"]);
-        // This one ended Cockpit.
+        // This one ended Filespace.
         assert_eq!(
             shown("> - [!NOTE]\n> - b"),
             ["line", "[", "!NOTE", "]", "b"]
@@ -1940,7 +1940,7 @@ mod tests {
     fn pictures_are_numbered_and_never_named() {
         let text = "![a](one.png) <img alt='b \"]c' width=\"40\" src='https://x.test/2.png?a=1&amp;b=2'>\n\n\
                     ![no](ftp://x.test/3.png)\n\n<p align=center>\n  <IMG src=/4.png height=20px>\n</p>\n\n\
-                    ![fake](cockpit-picture://7)\n";
+                    ![fake](filespace-picture://7)\n";
         let mut images = Vec::new();
         let _ = rewrite(text, |image| {
             images.push((image.target.clone(), image.description.clone(), image.wish));
@@ -1954,7 +1954,7 @@ mod tests {
                 "https://x.test/2.png?a=1&b=2",
                 "ftp://x.test/3.png",
                 "/4.png",
-                "cockpit-picture://7",
+                "filespace-picture://7",
             ]
         );
         assert_eq!(images[1].1, "b \"]c");
@@ -1964,12 +1964,14 @@ mod tests {
         let mut n = 0;
         let shown = rewrite(text, |image| {
             n += 1;
-            (!image.target.contains("://x.test/3") && !image.target.starts_with("cockpit"))
+            (!image.target.contains("://x.test/3") && !image.target.starts_with("filespace"))
                 .then_some(n)
         });
         let shown = shown.unwrap();
-        assert!(shown.starts_with("![a](cockpit-picture://1) ![b \\\"\\]c](cockpit-picture://2)"));
-        assert!(shown.contains("![](cockpit-picture://4)"), "{shown}");
+        assert!(
+            shown.starts_with("![a](filespace-picture://1) ![b \\\"\\]c](filespace-picture://2)")
+        );
+        assert!(shown.contains("![](filespace-picture://4)"), "{shown}");
         assert!(!has_other_pictures(&shown) && !shown.contains("picture://7"));
     }
 
@@ -2039,7 +2041,7 @@ mod tests {
         let icon = ph::IMAGE;
         assert_eq!(
             document.parts[0].text,
-            format!("![a](cockpit-picture://0) {icon} b {icon} gone")
+            format!("![a](filespace-picture://0) {icon} b {icon} gone")
         );
         assert_eq!(loader.slots.lock().unwrap()[0].size, Some(vec2(30.0, 20.0)));
         // Turning the web off while something loads: what is there stays, the rest waits again.

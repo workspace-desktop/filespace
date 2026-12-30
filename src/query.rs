@@ -1046,8 +1046,8 @@ mod tests {
     #[test]
     fn flatten_matches_rel_parent_and_hides_hidden_ancestors() {
         let mut a = file("notes.txt", 0);
-        a.rel_parent = Some("projects/cockpit".into());
-        a.path = "/r/projects/cockpit/notes.txt".into();
+        a.rel_parent = Some("projects/filespace".into());
+        a.path = "/r/projects/filespace/notes.txt".into();
         let mut b = file("notes.txt", 0);
         b.rel_parent = Some("other".into());
         b.path = "/r/other/notes.txt".into();
@@ -1055,18 +1055,18 @@ mod tests {
         c.rel_parent = Some(".cache/x".into());
         c.path = "/r/.cache/x/config".into();
         let mut left_behind = file("photo", 0);
-        left_behind.rel_parent = Some("x/.photos.cockpit-12-3".into());
+        left_behind.rel_parent = Some("x/.photos.filespace-12-3".into());
         let mut t = tab_with(vec![a, b, c, left_behind]);
         t.query.flatten = true;
         let mut cfg = Config::default();
         let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert_eq!(v.order.len(), 3);
-        t.query.text = "cockpit notes".into();
+        t.query.text = "filespace notes".into();
         let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert_eq!(v.order.len(), 1);
         assert_eq!(
             t.listing.entries[v.order[0]].path,
-            PathBuf::from("/r/projects/cockpit/notes.txt")
+            PathBuf::from("/r/projects/filespace/notes.txt")
         );
         t.query.text = "config".into();
         assert!(

@@ -1,4 +1,4 @@
-//! The light on Cockpit's windows on the Workspace desktop: gradients, borders and shadows as
+//! The light on Filespace's windows on the Workspace desktop: gradients, borders and shadows as
 //! its theme has them for each part. See [`crate::shell_theme`].
 //!
 //! Widgets draw rectangles in flat colors as always. Before a frame goes to the screen, the
