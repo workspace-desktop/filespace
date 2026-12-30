@@ -389,7 +389,12 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
     let is_typed = |e: &mut Event| {
         matches!(
             e,
-            Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Ime(_)
+            Event::Key { .. }
+                | Event::Text(_)
+                | Event::Ime(_)
+                | Event::Copy
+                | Event::Cut
+                | Event::Paste(_)
         )
     };
     let goes_up = ctx.input_mut(|i| {

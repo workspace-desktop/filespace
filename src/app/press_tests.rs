@@ -1539,6 +1539,8 @@ fn keys_and_mouse_buttons_run_their_own_command() {
     let [up, down, enter, tab] =
         [Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Tab].map(|name| key(name, Modifiers::NONE));
     let a = vec![Event::Text("a".into())];
+    let all = key(Key::A, Modifiers::CTRL | Modifiers::COMMAND);
+    let cut = vec![Event::Cut];
     let [quick, slow] = [false, true];
     // (the text at the start, what is pressed at once, and the folder that is opened, or else the text at the end)
     for (hangs, start, pressed, opens) in [
@@ -1561,6 +1563,7 @@ fn keys_and_mouse_buttons_run_their_own_command() {
             vec![&a, &above, &a],
             Err("~/files/a"),
         ),
+        (quick, "~/files/", vec![&all, &above, &cut], Err("~/")),
         (slow, "~/files/inner/", vec![&above, &tab], Err("~/files/")),
         (slow, "~/files/inner/", vec![&above, &enter], Ok(&outer)),
         (slow, "", vec![&above, &enter], Ok(&outer)),
