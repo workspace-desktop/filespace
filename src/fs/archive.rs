@@ -479,7 +479,7 @@ fn extract_with(
                     let _ = clear();
                     true
                 };
-                run_plans(&plans, cancel, reset, &has_all, false)
+                run_plans(&plans, cancel, reset, has_all, false)
             };
             // How many files ISO 9660 has, and whether one of them is without its end there.
             let (listed, has_more) = match kind {
