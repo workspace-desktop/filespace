@@ -84,6 +84,8 @@ winit = { version = "0.30", default-features = false }
 log = "0.4"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
+# the size of a screen in points, which winit rounds
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 # Anonymous, sparse rewind storage for rendered MIDI.
 tempfile = "3.27"

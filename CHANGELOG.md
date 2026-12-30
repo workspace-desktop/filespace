@@ -205,8 +205,8 @@ Filespace 1 Alpha, the first version for everybody. Not yet released.
 - A hostile font can no longer end Filespace: the preview helper draws its letters, as it does with
   pictures. Half-transparent parts of previews are no longer too dark.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
-- On Wayland, the window opens in its full size on a screen with a scale such as 125% or 150%. It used to be
-  much smaller, about half as wide as the screen.
+- On Wayland, the window opens in its full size on a screen with a scale such as 125% or 150%, or as
+  large as the screen if that is smaller. It used to be much smaller.
 - In a list of a Markdown file, each paragraph starts on a new line, and what comes after a code block
   can be seen.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and

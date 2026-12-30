@@ -5,22 +5,26 @@
 //! preceded by one of a key that no keyboard has, which egui passes on in its place among the
 //! others, and [`return_keys`] turns it into the key that was meant.
 
-use std::cell::Cell;
 use std::collections::HashSet;
-use std::rc::Rc;
 use std::sync::Mutex;
 
 use eframe::UserEvent;
-use egui::{Event, Key};
+use egui::{Event, Key, Vec2};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{wl_output::WlOutput, wl_registry::WlRegistry};
+use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
+};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{
     Key as WinitKey, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey,
 };
-use winit::monitor::MonitorHandle;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
-use winit::platform::wayland::ActiveEventLoopExtWayland;
+use winit::platform::wayland::EventLoopExtWayland;
 use winit::window::WindowId;
 
 /// The keys that egui keeps, and what stands in for them.
@@ -39,29 +43,90 @@ pub fn run(
     if log::set_logger(&LAST_ERROR).is_ok() {
         log::set_max_level(log::LevelFilter::Error);
     }
+    // With this, a desktop hands over a connection, which winit takes. Only that one is sure to lead
+    // to the desktop that gets the window, so it isn't asked for its screens then.
+    let connected = std::env::var_os("WAYLAND_SOCKET").is_some();
     let mut event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
-    // eframe makes a window no larger than the screen. But on Wayland winit rounds the scale up: with
-    // 125% taken for 200%, the screen seems smaller than it is. There, the window keeps its size, and
-    // the desktop says how much room there is for it.
-    let rounded_scale = Rc::new(Cell::new(false));
-    let (rounded, size) = (rounded_scale.clone(), options.viewport.inner_size);
-    options.window_builder = Some(Box::new(move |mut window| {
-        if rounded.get() {
-            window.inner_size = size;
-        }
-        window
-    }));
+    if event_loop.is_wayland()
+        && !connected
+        && let Some(size) = &mut options.viewport.inner_size
+        && let Some(screens) = screens()
+        && let Some(fitting) = fit(*size, &screens)
+    {
+        *size = fitting;
+        options.viewport.clamp_size_to_monitor_size = Some(false);
+    }
     let app = eframe::create_native(name, options, create, &event_loop);
     // As in `run_native`, the window is gone before the connection to the desktop.
     event_loop.run_app_on_demand(&mut Window {
         app,
         modifiers: ModifiersState::empty(),
         held: Held::default(),
-        rounded_scale,
     })?;
     match LAST_ERROR.0.lock().unwrap().take() {
         Some(error) => Err(eframe::Error::AppCreation(error.into())),
         None => Ok(()),
+    }
+}
+
+/// `size`, or as much of it as fits on one of the screens. None without screens.
+fn fit(size: Vec2, screens: &[Vec2]) -> Option<Vec2> {
+    let sizes = screens.iter().map(|screen| size.min(*screen));
+    sizes.max_by(|a, b| (a.x * a.y).total_cmp(&(b.x * b.y)))
+}
+
+/// The sizes of the screens in points, if the desktop tells them.
+///
+/// eframe makes no window larger than the screens. But it asks winit, which rounds the scale of a
+/// screen up on Wayland: with 125% counted as 200%, the screen seems smaller than it is.
+fn screens() -> Option<Vec<Vec2>> {
+    let desktop = Connection::connect_to_env().ok()?;
+    let (globals, mut queue) = registry_queue_init::<Screens>(&desktop).ok()?;
+    let handle = queue.handle();
+    let manager: ZxdgOutputManagerV1 = globals.bind(&handle, 1..=3, ()).ok()?;
+    for global in globals.contents().clone_list() {
+        if global.interface == "wl_output" {
+            let screen = globals.registry().bind(global.name, 1, &handle, ());
+            manager.get_xdg_output(&screen, &handle, ());
+        }
+    }
+    let mut screens = Screens::default();
+    queue.roundtrip(&mut screens).ok()?;
+    Some(screens.0)
+}
+
+#[derive(Default)]
+struct Screens(Vec<Vec2>);
+
+impl Dispatch<ZxdgOutputV1, ()> for Screens {
+    fn event(
+        screens: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_output_v1::Event::LogicalSize { width, height } = event
+            && width.min(height) > 0
+        {
+            screens.0.push(Vec2::new(width as f32, height as f32));
+        }
+    }
+}
+
+delegate_noop!(Screens: ZxdgOutputManagerV1);
+delegate_noop!(Screens: ignore WlOutput);
+
+impl Dispatch<WlRegistry, GlobalListContents> for Screens {
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: <WlRegistry as wayland_client::Proxy>::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -137,8 +202,6 @@ struct Window<'a> {
     app: eframe::EframeWinitApplication<'a>,
     modifiers: ModifiersState,
     held: Held,
-    /// Whether the scale of a screen is larger than 100%, and perhaps rounded up.
-    rounded_scale: Rc<Cell<bool>>,
 }
 
 impl ApplicationHandler<UserEvent> for Window<'_> {
@@ -191,10 +254,7 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let scaled = |screen: MonitorHandle| screen.scale_factor() > 1.0;
-        let any = event_loop.available_monitors().any(scaled);
-        self.rounded_scale.set(event_loop.is_wayland() && any);
-        self.app.resumed(event_loop); // (makes the window)
+        self.app.resumed(event_loop);
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
@@ -226,6 +286,21 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
 mod tests {
     use super::*;
     use egui::Modifiers;
+
+    #[test]
+    fn the_window_fits_on_one_of_the_screens() {
+        let fits = |screens: &[(f32, f32)]| {
+            let screens: Vec<Vec2> = screens.iter().map(|&s| s.into()).collect();
+            fit(Vec2::new(1200.0, 760.0), &screens).map(|size| (size.x, size.y))
+        };
+        assert_eq!(fits(&[]), None);
+        assert_eq!(fits(&[(1024.0, 640.0)]), Some((1024.0, 640.0)));
+        // Not the width of one and the height of the other, whatever comes first.
+        let two = [(1280.0, 720.0), (1024.0, 768.0)];
+        assert_eq!(fits(&two), Some((1200.0, 720.0)));
+        assert_eq!(fits(&[two[1], two[0]]), Some((1200.0, 720.0)));
+        assert_eq!(fits(&[two[0], (1536.0, 864.0)]), Some((1200.0, 760.0)));
+    }
 
     #[test]
     fn only_the_keys_that_egui_keeps_are_replaced() {
