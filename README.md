@@ -316,7 +316,8 @@ of 200,000 name records and 24 MiB of encoded names and folder paths.
 - Phones and cameras take `photo.jpg` and `Photo.jpg` for the same name, and replace the first with
   the second without a word. Cockpit asks before that. It knows them if GNOME's gvfs shows their
   files, and renames things there with `gio`.
-- Overwritten items go to the trash, so Undo can bring them back.
+- Overwritten items go to the trash, so Undo can bring them back. Where there is none, Cockpit asks
+  whether to delete them for good.
 - Undo checks the identity, size and modification time captured when a file was
   created and skips changed files.
 - Previews never execute files. Image decoding is size-limited. Special files (FIFOs,

@@ -2330,6 +2330,18 @@ pub mod tests {
         (member, (0..).find(|g| !groups.contains(g)).unwrap())
     }
 
+    /// Only phones and the like say that there are no permissions at all.
+    #[test]
+    fn a_drive_without_permissions_is_told_from_an_error() {
+        let is_one = |error| has_no_perms(&io::Error::from_raw_os_error(error));
+        assert!(is_one(libc::EOPNOTSUPP));
+        assert!(
+            ![libc::EPERM, libc::EACCES, libc::EIO, libc::EROFS]
+                .map(is_one)
+                .contains(&true)
+        );
+    }
+
     #[test]
     fn a_copy_is_readable_by_the_group_of_the_source_or_by_none() {
         let dir = tempfile::tempdir().unwrap();
