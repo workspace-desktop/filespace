@@ -1682,6 +1682,17 @@ fn a_small_window_squeezes_the_panels_only_for_a_while() {
         }
         screen.app.cfg.show_sidebar = true;
         assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
+        // Nor if a key hides it in the same moment, and there is more room when it is back.
+        let [there, press, release] = click(pos2(436., 300.));
+        let mut hide = key(Key::Space, Modifiers::NONE);
+        hide.insert(0, Event::PointerMoved(pos2(426., 300.)));
+        for step in [there, press, vec![], hide, vec![], release, vec![]] {
+            screen.frame(step);
+        }
+        assert!(!screen.app.cfg.show_inspector);
+        screen.app.cfg.show_inspector = true;
+        assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
+        assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
         let [there, press, _] = click(pos2(436., 300.));
         let [to, _, release] = click(pos2(456., 300.));
         let own = [200., 244.];

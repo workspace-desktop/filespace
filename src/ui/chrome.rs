@@ -591,7 +591,6 @@ pub fn set_panel_size(ctx: &egui::Context, panel: &str, size: f32) {
     let id = Id::new(panel);
     ctx.data_mut(|d| {
         d.insert_temp(id.with("size"), size);
-        d.remove_temp::<f32>(id.with("dragged"));
         d.insert_persisted(id, panel_state(size));
     });
 }
@@ -617,17 +616,9 @@ pub fn docked<R>(
     let id = Id::new(name);
     let size = ctx.data_mut(|d| {
         let own = d.get_temp(id.with("size")).unwrap_or(first);
-        let mut size = own.max(limits.min);
-        if let Some(to) = d.remove_temp::<f32>(id.with("dragged")) {
-            // Where the window leaves no more room, nothing moves, so it also keeps a larger size.
-            let to = to.max(limits.min);
-            size = if to < limits.max {
-                to
-            } else {
-                size.max(limits.max)
-            };
-        }
+        let size = own.max(limits.min);
         d.insert_temp(id.with("size"), size);
+        d.insert_temp(id.with("limits"), limits); // for `panel_edge`
         d.insert_persisted(id, panel_state(size));
         size
     });
@@ -706,17 +697,29 @@ pub fn panel_edge(ui: &Ui, theme: &Theme, panel: &str, dock: Dock, reach: [f32; 
             Dock::Right => rect.min.x = to.min(rect.max.x),
             Dock::Bottom => rect.min.y = to.min(rect.max.y),
         }
-        let (size, moved) = match dock {
+        let (to, moved) = match dock {
             Dock::Left | Dock::Right => (rect.width(), resp.drag_delta().x),
             Dock::Bottom => (rect.height(), resp.drag_delta().y),
         };
         ui.ctx().data_mut(|d| {
-            // For `docked`. A press alone gives the panel no other size, nor does a line that moves
-            // away from the pointer, because another panel is shown or the window is resized.
-            if moved != 0.0 {
-                d.insert_temp(id.with("dragged"), size);
-            }
             d.insert_persisted(id, state);
+            // The size of its own that `docked` gives a panel. A press alone doesn't change it, nor
+            // does a line that moves away from the pointer, because another panel is shown or the
+            // window is resized.
+            let own = d.get_temp::<f32>(id.with("size"));
+            let limits = d.get_temp::<egui::Rangef>(id.with("limits"));
+            if moved != 0.0
+                && let (Some(own), Some(limits)) = (own, limits)
+            {
+                // Where the window leaves no more room, nothing moves, so a larger size stays.
+                let to = to.max(limits.min);
+                let size = if to < limits.max {
+                    to
+                } else {
+                    own.max(limits.max)
+                };
+                d.insert_temp(id.with("size"), size);
+            }
         });
         ui.ctx().request_repaint();
     }
