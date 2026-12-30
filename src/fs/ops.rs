@@ -6558,6 +6558,8 @@ pub mod tests {
             ("files/folder", "folder before", 6, 0),
             ("files/folder", "folder before · 2 deleted", 4, 1),
             ("files/next", "folder before · 6 deleted", 0, 0),
+            // (right before it goes)
+            ("files/next", "next before", 0, 0),
         ] {
             let (t, items) = full_trash("empty-trash-cancel");
             during_purge(t.p(at), move |says, cancel| {
@@ -6731,6 +6733,83 @@ pub mod tests {
             assert_eq!(files_in(&folder), 4);
             assert_eq!(record.exists(), !looks_between);
         }
+    }
+
+    /// The record is open meanwhile, so that no other file gets its number.
+    #[test]
+    fn empty_trash_leaves_a_file_that_is_another_one_meanwhile() {
+        let t = TempDir::new("empty-trash-again-file");
+        let names = ["again", "file", "replaced"];
+        for name in names {
+            write(&t.p(&format!("files/{name}")), "1");
+        }
+        let items = trash_items(&t, &names);
+        let is_open = |path: &Path| {
+            let all = fs::read_dir("/proc/self/fd").unwrap();
+            let mut all = all.flat_map(|open| fs::read_link(open.unwrap().path()));
+            all.any(|open| open == path)
+        };
+        for name in names {
+            let (at, back) = (t.p(&format!("files/{name}")), t.p(name));
+            let record = t.p(&format!("info/{name}.trashinfo"));
+            during_purge(record.clone(), move |now, _| {
+                assert!(is_open(&record));
+                if now == "item" && name == "again" {
+                    // (restored, and in the Trash again)
+                    let same = read(&record);
+                    fs::rename(&at, &back).unwrap();
+                    fs::remove_file(&record).unwrap();
+                    fs::rename(&back, &at).unwrap();
+                    write(&record, &same);
+                } else if now == "item" && name == "replaced" {
+                    write(&back, "new");
+                    fs::rename(&back, &at).unwrap();
+                }
+            });
+        }
+        let done = empty(items);
+        assert_eq!(done.state, JobState::Partial);
+        let left = ["again", "replaced"];
+        assert_eq!(done.status.errors.len(), 2);
+        for ((path, why), name) in done.status.errors.iter().zip(left) {
+            assert_eq!(*path, t.p(&format!("files/{name}")));
+            assert!(why.starts_with("Another program has moved"), "{why}");
+        }
+        assert_eq!(in_trash(&t), [left; 2]);
+        assert_eq!(read(&t.p("files/replaced")), "new");
+    }
+
+    /// It would be in the Trash without a record then, and could not be restored.
+    #[test]
+    fn empty_trash_leaves_the_record_if_another_item_has_come() {
+        let t = TempDir::new("empty-trash-new-item");
+        write(&t.p("files/file"), "1");
+        write(&t.p("files/next"), "1");
+        let items = trash_items(&t, &["file", "next"]);
+        let at = t.p("files/file");
+        during_purge(t.p("info/file.trashinfo"), move |now, _| {
+            if now == "record" {
+                write(&at, "new");
+            }
+        });
+        // (this one comes with its record first)
+        let next = t.p("info/next.trashinfo");
+        during_purge(next.clone(), move |now, _| {
+            if now == "record" {
+                fs::remove_file(&next).unwrap();
+                write(&next, "new");
+            }
+        });
+        let done = empty(items);
+        let [(path, why)] = &done.status.errors[..] else {
+            panic!("{:?}", done.status.errors)
+        };
+        assert_eq!(*path, t.p("files/file"));
+        let said = "It is deleted, but its record in the Trash is not: Another item has taken";
+        assert!(why.starts_with(said), "{why}");
+        assert_eq!(in_trash(&t), [vec!["file"], vec!["file", "next"]]);
+        assert_eq!(read(&t.p("files/file")), "new");
+        assert_eq!(read(&t.p("info/next.trashinfo")), "new");
     }
 
     /// Then nothing can be found there, which doesn't mean that it is deleted.

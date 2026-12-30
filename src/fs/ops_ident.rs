@@ -380,7 +380,7 @@ fn clear(
         r => r?,
     }
     if force {
-        make_dirs_writable(&dir, &inside, on, Path::new(""), is_ours, go_on);
+        make_dirs_writable(&dir, &inside, on, Path::new(""), is_ours, go_on, here)?;
         super::ops::refuse_other_fs(p, &inside, go_on)?;
     }
     empty_dir(&inside, on, Path::new(""), is_ours, gone, go_on, here)
@@ -529,7 +529,7 @@ pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
 
 /// Make the open folder `dir` (reached by `path`, see [`pin_dir`]) and the folders below it in the
 /// same place `on` writable, if they are ours (see [`empty_dir`]). Each is opened first, so nothing that
-/// takes its place is changed.
+/// takes its place is changed. `here`: the name that it has to keep, or it stays as it is.
 fn make_dirs_writable(
     dir: &File,
     path: &Path,
@@ -537,21 +537,30 @@ fn make_dirs_writable(
     rel: &Path,
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
     go_on: &dyn Fn() -> bool,
-) {
-    let Ok(mode) = mode_now(dir) else { return };
+    here: Option<&Name>,
+) -> io::Result<()> {
+    let Ok(mode) = mode_now(dir) else {
+        return Ok(());
+    };
+    here.map_or(Ok(()), Name::is_kept)?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
     for e in fs::read_dir(path).into_iter().flatten().flatten() {
-        if !go_on() {
-            return;
-        }
+        may_go_on(go_on)?;
         let rel = rel.join(e.file_name());
         if let Ok((sub, path)) = pin_dir(&e.path())
             && Place::of(&sub).is_ok_and(|place| place == on)
-            && sub.metadata().is_ok_and(|m| is_ours(&rel, &m))
+            && let Ok(meta) = sub.metadata()
+            && is_ours(&rel, &meta)
         {
-            make_dirs_writable(&sub, &path, on, &rel, is_ours, go_on);
+            let name = here.map(|_| Name {
+                around: here,
+                path: e.path(),
+                id: (meta.dev(), meta.ino()),
+            });
+            make_dirs_writable(&sub, &path, on, &rel, is_ours, go_on, name.as_ref())?;
         }
     }
+    Ok(())
 }
 
 /// The permissions of the open file, asked for anew on a network drive. The kernel goes by the
@@ -1533,6 +1542,40 @@ pub mod tests {
             for dir in [&dir, &away] {
                 fs::remove_dir_all(dir).unwrap();
             }
+        }
+    }
+
+    /// It isn't for sure any more that it is to be deleted.
+    #[test]
+    fn a_folder_that_is_moved_away_stays_read_only() {
+        let dir = std::env::temp_dir().join(format!("cockpit-locked-{}", std::process::id()));
+        let away = dir.with_extension("away");
+        // (the folder itself, and one in it)
+        for moved in ["", "a"] {
+            let locked = |f: &Path, mode| fs::set_permissions(f, fs::Permissions::from_mode(mode));
+            fs::create_dir_all(dir.join("a/b/c")).unwrap();
+            for folder in ["a/b/c", "a/b", "a"].map(|f| dir.join(f)) {
+                locked(&folder, 0o500).unwrap();
+            }
+            let found = fs::metadata(&dir).unwrap();
+            let at = dir.join(moved);
+            let mode = |f: PathBuf| fs::metadata(f).unwrap().mode() & 0o777;
+            let go_on = || {
+                // (it looks at what is in this one next)
+                if !away.exists() && mode(dir.join("a")) == 0o700 {
+                    fs::rename(&at, &away).unwrap();
+                }
+                true
+            };
+            let done = remove_dir_tree_while(&dir, (found.dev(), found.ino()), &|_| (), &go_on);
+            assert_eq!(done.unwrap_err().to_string(), MOVED);
+            let a = away.join(if moved.is_empty() { "a" } else { "" });
+            assert_eq!(["b", "b/c"].map(|f| mode(a.join(f))), [0o500; 2], "{moved}");
+            for folder in ["", "b", "b/c"].map(|f| a.join(f)) {
+                locked(&folder, 0o700).unwrap();
+            }
+            fs::remove_dir_all(&away).unwrap();
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 

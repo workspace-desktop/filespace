@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -611,14 +611,20 @@ pub fn purge(
     let (path, info) = (&item.trashed_path, &item.info_path);
     let infos = info.parent().ok_or(ErrorKind::InvalidInput)?;
     let folder = infos.parent().ok_or(ErrorKind::InvalidInput)?;
+    let is_record = || Ok::<_, io::Error>(look(info)?.is_some_and(|m| item.record.unchanged(&m)));
     // (some drives only know the second in which it was written)
-    let has_record = || {
-        let is_same = look(info)?.is_some_and(|now| item.record.unchanged(&now));
-        let now = is_same.then(|| read_info(folder, info)).transpose()?;
-        let is_its = |now: TrashInfo| {
-            (now.original_path, now.deleted_at) == (item.original_path.clone(), item.deleted_at)
-        };
-        Ok::<_, io::Error>(now.flatten().is_some_and(is_its))
+    let is_its = |file: &fs::File| {
+        if !item.record.unchanged(&file.metadata()?) || !is_record()? {
+            return Ok(false);
+        }
+        let says = read_open_info(folder, file)?.map(|now| (now.original_path, now.deleted_at));
+        Ok::<_, io::Error>(says == Some((item.original_path.clone(), item.deleted_at)))
+    };
+    // As long as it is open, no other file gets its number.
+    let open_record = || match open_info(info) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Ok(Some(file)) if is_its(&file)? => Ok(Some(file)),
+        result => result.map(|_| None),
     };
     // (without its drive, nothing can be found)
     let is_here = || match look(infos)? {
@@ -626,19 +632,20 @@ pub fn purge(
         Some(_) => Ok(()),
     };
     let is_it = |now: &fs::Metadata| item.found.is_some_and(|listed| listed.unchanged(now));
-    if let Some(now) = look(path)? {
+    let record = if let Some(now) = look(path)? {
         let _busy = Busy::with(&now)?;
-        if !is_it(&now) || !has_record()? {
+        let record = match is_it(&now) {
+            true => open_record()?,
+            false => None,
+        };
+        let Some(record) = record else {
             return Err(io::Error::other(TAKEN));
-        }
+        };
         // (other programs can restore it, too, and even trash it again: then it has another record)
         let lost = RefCell::new(None);
-        let is_there = || {
-            let is_same = look(info)?.is_some_and(|now| item.record.unchanged(&now));
-            match look(path)? {
-                Some(now) if is_it(&now) && is_same => Ok(()),
-                _ => Err(io::Error::other(MOVED)),
-            }
+        let is_there = || match look(path)? {
+            Some(now) if is_it(&now) && is_record()? => Ok(()),
+            _ => is_here().and(Err(io::Error::other(MOVED))),
         };
         let go_on = || {
             // (not every step ends all of it)
@@ -651,23 +658,34 @@ pub fn purge(
         super::ops::tests::before_purge(info, "item", &false.into());
         let deleted = if now.is_dir() {
             remove_dir_tree_while(path, (now.dev(), now.ino()), gone, &go_on)
-        } else {
+        } else if go_on() {
             fs::remove_file(path)
+        } else {
+            Err(ErrorKind::Interrupted.into())
         };
         match lost.take().map_or(deleted, Err) {
             // (it can also be something in it that was not found)
             Err(e) if e.kind() == ErrorKind::NotFound && look(path)?.is_none() => is_here()?,
             result => result?,
         }
+        Ok(Some(record))
     } else {
         is_here()?;
-    }
+        open_record()
+    };
     #[cfg(test)]
     super::ops::tests::before_purge(info, "record", &false.into());
     // (once an item is gone, another one can get its name)
-    let removed = has_record().and_then(|has| match has {
-        true => fs::remove_file(info),
-        false => Err(ErrorKind::NotFound.into()),
+    let removed = record.and_then(|record| match record {
+        Some(file) if is_its(&file)? => {
+            if look(path)?.is_some() {
+                return Err(io::Error::other(TAKEN));
+            }
+            // (a drive on a network would keep an open file, under another name)
+            drop(file);
+            fs::remove_file(info)
+        }
+        _ => Err(ErrorKind::NotFound.into()),
     });
     let removed = match removed {
         Err(e) if e.kind() == ErrorKind::NotFound => is_here(),
@@ -837,6 +855,14 @@ fn topdir_of(trash_root: &Path) -> Option<&Path> {
 }
 
 fn read_info(trash_root: &Path, info_path: &Path) -> io::Result<Option<TrashInfo>> {
+    match open_info(info_path)? {
+        Some(file) => read_open_info(trash_root, &file),
+        None => Ok(None),
+    }
+}
+
+/// The open file at `info_path`, if it is one.
+fn open_info(info_path: &Path) -> io::Result<Option<fs::File>> {
     // (reading a pipe somebody has put there would never end)
     let file = fs::File::options()
         .read(true)
@@ -847,9 +873,12 @@ fn read_info(trash_root: &Path, info_path: &Path) -> io::Result<Option<TrashInfo
         Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) => return Ok(None),
         file => file?,
     };
-    if !file.metadata()?.is_file() {
-        return Ok(None);
-    }
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// [`read_info`] of an open file, always from its start.
+fn read_open_info(trash_root: &Path, mut file: &fs::File) -> io::Result<Option<TrashInfo>> {
+    file.rewind()?;
     // (a path takes some kilobytes at most)
     const MOST: usize = 1 << 16;
     let mut text = Vec::new();
