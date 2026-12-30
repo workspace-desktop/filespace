@@ -268,7 +268,7 @@ sudo zypper addrepo https://workspacedesktop.org/packages/workspace-tumbleweed.r
 sudo zypper install filespace
 ```
 
-Ubuntu 26.04 and Linux Mint 27:
+Ubuntu 26.04 and Linux Mint 27, or Debian 13 with `workspace-debian.sources` in the first line:
 
 ```sh
 sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-ubuntu.sources
@@ -295,8 +295,8 @@ nix run github:workspace-desktop/filespace        # try it
 nix profile add github:workspace-desktop/filespace
 ```
 
-Any other system for x86_64 with glibc 2.35 or newer, such as Debian 12 and 13, Ubuntu 22.04 and
-24.04 or Linux Mint 22: download the AppImage from the
+Any other system for x86_64 with glibc 2.35 or newer, such as Debian 12, Ubuntu 22.04 and 24.04
+or Linux Mint 22: download the AppImage from the
 [releases page](https://github.com/workspace-desktop/filespace/releases), make it executable and
 open it. It doesn't update itself. `sha256sum --ignore-missing -c SHA256SUMS.txt` checks a
 download.
