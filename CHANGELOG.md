@@ -107,6 +107,49 @@ First public version (0.1.0), not yet tagged.
   `x.rar` with `x.r00` and so on, and doesn't notice that an archive is damaged, and that counted as
   done. So did unrar-free, which is called `unrar` on some systems (Fedora has it by that name). It
   isn't used any more.
+- A compressed tar archive (`.tar.gz`, `.tar.xz` and so on) that is damaged is an error. `bsdtar`
+  doesn't compare what it extracts with the checksum in a `.tar.gz`, and sometimes stops before it
+  gets to the one in the others. So something wrong could come out, and that counted as done. Now
+  `gzip`, `xz`, `bzip2` or `zstd` reads all of it first. If something else is behind the compressed
+  data, that is an error as well: it can be a damaged part of the archive.
+- A tar archive is an error if `bsdtar` can't read what it says about one of the files. That file was
+  just missing. The same goes for one that is cut off in the middle of what it says about a file: GNU
+  tar took that for the end.
+- An archive that another program replaces or changes while it is being extracted is an error.
+- A ZIP without its end is an error, for example after a download that broke off. `bsdtar` extracted
+  it, but made small text files of the links, and that counted as done. If `bsdtar` doesn't find
+  the list of files in a ZIP that is whole, or doesn't know what kind of file one of them is,
+  `unzip` extracts it. The same goes for a ZIP whose list wrongly says that a file is empty:
+  `bsdtar` believed that.
+- A ZIP is an error if its list has two files in the same place, or a file where another one is,
+  because a number in it is damaged. `bsdtar` left out one of them, and `unzip` could make an empty
+  file of it.
+- A RAR archive that is cut off exactly between two files is an error. `unrar` extracted the first
+  ones and said that all was well. (Not in the older format, RAR 4, which doesn't always say where
+  it ends.)
+- A RAR archive in that older format is an error if what it says about one of its files is damaged.
+  `unrar` could leave out that file, and 7-Zip that one and all behind it, and both said that all
+  was well.
+- Both checks look at every volume of a RAR archive, also if they are called `x.rar`, `x.r00` and so
+  on.
+- A RAR archive behind a program that extracts it only goes to `unrar` or 7-Zip now, like the others.
+  `bsdtar` doesn't compare its checksums.
+- One wrong bit can make the name of a file in a ZIP that of another one. The programs then replaced
+  one of them with the other and didn't mention it. Cockpit compares the two places that have the
+  name, and takes the program for which no file is lost, or says that the ZIP is damaged.
+- Some programs change the names in a ZIP: `bsdtar` makes `a/b` of `a\b`, for example, and `unzip`
+  makes `a` of `a;1`. If two files had the same name then, one of them was gone. Another program
+  extracts such a ZIP now, and also one with a file that a program would take for a folder or for the
+  name of a drive. And Cockpit counts what came out: if a file is missing, that is an error.
+- A ZIP is an error if `unzip` made an empty file because it doesn't know how that one is compressed,
+  or made a path shorter because it was too long. It only calls that a warning.
+- A ZIP with more than 3.5 million files and folders isn't extracted, as the list of them would fill
+  the memory.
+- Files are extracted in a folder that only the user can open, and moved to their place once all of
+  them are there. In a folder where others may write as well, somebody could put a link in between,
+  and `unzip` would have written to where it leads.
+- An archive can be extracted if the only folder in it can't be written to. That was an error
+  ("Permission denied").
 - A ZIP with links that is extracted to a drive that can't hold them (many USB sticks) is an error if
   `unzip` does it, as with the other programs. The links were just missing.
 - A copy, a new file, an archive or an extracted file that doesn't fit on a network drive is an
