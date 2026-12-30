@@ -12,8 +12,20 @@ pub trait Tip {
     /// A tooltip that leaves room for those of buttons inside, and also says what a button does while it is switched off.
     /// None without a text.
     fn tip(self, text: impl Into<WidgetText>) -> Response;
+    /// The same for the row of a menu whose own menu is open beside it. (egui shows no tooltips behind a menu.)
+    fn tip_beside_menu(self, text: impl Into<WidgetText>) -> Response;
     /// All of the text that is painted at `rect` in this item if it is cut off, while the pointer is there.
     fn tip_if_cut(&self, rect: Rect, text: &Galley);
+}
+
+/// Whether there is a tooltip already: the pointer can be on the edge of two items, and two lines of one can overlap with
+/// a large font. (egui only looks at the frame before this one, so both would open at once, and stay.)
+fn is_second(item: &Response) -> bool {
+    let has_one = item.ctx.viewport(|now| {
+        let layer = now.this_pass.layers.get(&item.layer_id);
+        layer.is_some_and(|layer| layer.widget_with_tooltip.is_some())
+    });
+    has_one && !item.ctx.memory(|memory| memory.everything_is_visible())
 }
 
 impl Tip for Response {
@@ -28,7 +40,7 @@ impl Tip for Response {
 
     fn tip(self, text: impl Into<WidgetText>) -> Response {
         let text = text.into();
-        if text.is_empty() || self.is_covered() {
+        if text.is_empty() || self.is_covered() || is_second(&self) {
             return self;
         }
         match self.enabled() {
@@ -37,11 +49,29 @@ impl Tip for Response {
         }
     }
 
+    fn tip_beside_menu(self, text: impl Into<WidgetText>) -> Response {
+        let text = text.into();
+        if text.is_empty() || !self.contains_pointer() || is_second(&self) {
+            return self;
+        }
+        let delay = self.ctx.global_style().interaction.tooltip_delay;
+        let rested = self.ctx.input(|i| i.pointer.time_since_last_movement());
+        if rested < delay && !self.is_tooltip_open() {
+            self.ctx.request_repaint_after_secs(delay - rested);
+            return self;
+        }
+        let mut tooltip = Tooltip::for_widget(&self);
+        tooltip.popup = tooltip.popup.open(true);
+        tooltip.show(|ui| {
+            // (as `on_hover_text` does)
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.label(text);
+        });
+        self
+    }
+
     fn tip_if_cut(&self, rect: Rect, text: &Galley) {
-        // (with a large font, a line can reach into the next one)
-        let has_one =
-            || Tooltip::next_tooltip_id(&self.ctx, self.id) != Tooltip::tooltip_id(self.id, 0);
-        if text.elided && self.ctx.rect_contains_pointer(self.layer_id, rect) && !has_one() {
+        if text.elided && self.ctx.rect_contains_pointer(self.layer_id, rect) {
             self.clone().tip(text.text());
         }
     }

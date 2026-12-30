@@ -1780,7 +1780,7 @@ fn draw_timeline_section(
         // Interactive track/ruler (registered first so handles on top win pointer priority)
         let track_resp = ui
             .interact(tl_rect, ui.id().with("trim-timeline"), Sense::click_and_drag())
-            .on_hover_text(
+            .tip(
                 "Click to seek · Drag handles to trim · Scroll to zoom · Middle-drag or Shift+scroll to pan · Double-click to fit",
             );
         track_resp.widget_info(|| {

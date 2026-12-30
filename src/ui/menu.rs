@@ -240,7 +240,10 @@ impl<'a> Row<'a> {
         if row.gained_focus() {
             row.scroll_to_me(None);
         }
-        row.response.tip(about)
+        match open {
+            true => row.response.tip_beside_menu(about),
+            false => row.response.tip(about),
+        }
     }
 }
 
@@ -276,7 +279,7 @@ pub fn select_value<T: PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Context, Event, Key, Layout, Pos2, RawInput, Rect, Shape};
+    use egui::{Context, Event, Key, Layout, Pos2, RawInput, Rect, Shape, pos2};
 
     #[test]
     fn menu_measures_full_labels_and_keeps_keyboard_activation() {
@@ -352,5 +355,80 @@ mod tests {
             }
         }
         assert!(clicked);
+    }
+
+    #[test]
+    fn a_menu_beside_a_name_that_is_cut_off_leaves_it_its_tooltip() {
+        const LONG: &str = "A folder of templates with a name that is too long for the window";
+        let ctx = Context::default();
+        let mut time = 0.;
+        // the tooltips, and where the entry of the inner menu is
+        let mut frame = |by: f64, at: Option<Pos2>| {
+            time += by;
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 400.))),
+                events: at.into_iter().map(Event::PointerMoved).collect(),
+                ..Default::default()
+            };
+            let (mut tips, mut inner) = (vec![], None);
+            let mut output = ctx.run_ui(input, |ui| {
+                (tips, inner) = Default::default();
+                let id = Id::new("test menu");
+                let menu = Popup::new(id, ctx.clone(), Pos2::ZERO, ui.layer_id()).open(true);
+                popup(menu, |ui| {
+                    Row::new(ph::FOLDER, LONG).submenu(ui, |ui| {
+                        inner = Some(ui.add(Row::new("", "Letter")).rect);
+                    });
+                    Row::new(ph::FOLDER, "Short").submenu(ui, |ui| {
+                        inner = Some(ui.add(Row::new("", "Fax")).rect);
+                    });
+                });
+                let count: usize = ctx.viewport(|now| {
+                    let all = now.this_pass.tooltips.widget_tooltips.values();
+                    all.map(|tips| tips.tooltip_count).sum()
+                });
+                tips.resize(count, String::new());
+                let layers = ctx.memory(|memory| memory.layer_ids().collect::<Vec<_>>());
+                ctx.graphics(|all| {
+                    let layers = layers.iter().filter(|l| l.order == egui::Order::Tooltip);
+                    let shapes = layers.filter_map(|layer| all.get(*layer));
+                    for shape in shapes.flat_map(|layer| layer.all_entries()) {
+                        if let Shape::Text(text) = &shape.shape {
+                            tips[0].push_str(text.galley.text());
+                        }
+                    }
+                });
+            });
+            output.textures_delta.clear();
+            (tips, inner)
+        };
+        for _ in 0..3 {
+            frame(0.05, None);
+        }
+        // (a short one doesn't need any)
+        let row = pos2(100., 20.);
+        for (at, by) in [(row + vec2(0., ROW_HEIGHT), 0.5), (row, 0.05)] {
+            frame(1., Some(at));
+            for _ in 0..3 {
+                let (tips, inner) = frame(by, None);
+                assert!(tips.is_empty() && inner.is_some(), "{tips:?}");
+            }
+        }
+        // (nothing can be seen of it in its first frame)
+        frame(0.5, None);
+        for _ in 0..3 {
+            let (tips, inner) = frame(0.5, None);
+            assert_eq!(tips, [LONG]);
+            assert!(inner.is_some());
+        }
+        // it stays while the pointer moves there, but not in the menu beside it
+        let (tips, inner) = frame(0.05, Some(row + vec2(5., 0.)));
+        assert_eq!(tips, [LONG]);
+        frame(0.05, Some(inner.unwrap().center()));
+        for _ in 0..3 {
+            let (tips, inner) = frame(0.5, None);
+            assert!(tips.is_empty() && inner.is_some(), "{tips:?}");
+        }
     }
 }

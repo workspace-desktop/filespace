@@ -224,13 +224,27 @@ impl Window {
             );
         }
 
-        // from an item to a button inside of it
+        // from an item to a button inside of it, and on the edge between two of them
         let mut places: Vec<_> = self.ctx.viewport(|now| {
             let widgets = &now.prev_pass.widgets;
             let place = |id: &Id| widgets.get(*id).map(|w| (*id, w.interact_rect, w.layer_id));
             all.keys().filter_map(place).collect()
         });
         places.retain(|(_, _, layer)| is_in_front(&self.app, &self.ctx, *layer));
+        for (n, (id, a, layer)) in places.iter().enumerate() {
+            for (other, b, _) in places[n + 1..].iter().filter(|(_, _, l)| l == layer) {
+                let edge = a.intersect(*b);
+                if edge.is_negative() || edge.width().min(edge.height()) > 0.01 {
+                    continue;
+                }
+                self.leave();
+                let tips = self.rest(edge.center());
+                assert!(
+                    tips.len() <= 1,
+                    "{what}: between {id:?} and {other:?}: {tips:?}"
+                );
+            }
+        }
         for (outer, around, layer) in &places {
             let inside = |(id, at, l): &&(Id, Rect, egui::LayerId)| {
                 id != outer && l == layer && around.contains_rect(*at) && at.is_positive()
@@ -382,6 +396,17 @@ fn everything_has_one_tooltip_that_says_all() {
     window.app.cfg.ui_font_size = size;
     window.app.apply_config(&ctx);
     window.app.set_view(|prefs| prefs.mode = ViewMode::Details);
+
+    // a folder that could not be read again
+    window.app.ws.tab_mut().listing.state = ScanState::Error(OTHER.to_owned());
+    window.frame(0.05, None);
+    let mut all = window.whole.iter();
+    let error = all.find(|(text, _)| text.contains(&OTHER[..48])).unwrap();
+    let (text, at) = (error.0.clone(), error.1.center());
+    assert!(text.ends_with('…'), "{text}");
+    window.leave();
+    assert_eq!(window.rest(at), [OTHER]);
+    window.app.ws.tab_mut().listing.state = ScanState::Done;
 
     window.app.run(&ctx, CommandId::NewTab);
     window.check("tabs");

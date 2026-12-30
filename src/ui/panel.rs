@@ -1536,7 +1536,7 @@ pub(crate) fn segmented(
             vec2(w, h - 6.0),
         );
         let reason = disabled.get(i).and_then(Option::as_ref);
-        // (all of them are faded if the group is switched off)
+        // (a group that is switched off as a whole keeps its look)
         let enabled = reason.is_none() || !ui.is_enabled();
         let resp = ui.interact(
             r,
@@ -2441,8 +2441,12 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
             let _ = rx;
         }
         ScanState::Error(m) if !tab.listing.entries.is_empty() => {
-            let short: String = m.chars().take(48).collect();
-            right_label(
+            let mut short: String = m.chars().take(48).collect();
+            let is_cut = short.len() < m.len();
+            if is_cut {
+                short.push('…');
+            }
+            let r = right_label(
                 ui,
                 &mut rx,
                 left_end,
@@ -2451,6 +2455,10 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
                 theme.error,
                 font.clone(),
             );
+            if is_cut && r.left() > left_end {
+                ui.interact(r, Id::new(("f_error", tid)), Sense::hover())
+                    .tip(m);
+            }
         }
         _ => {}
     }
