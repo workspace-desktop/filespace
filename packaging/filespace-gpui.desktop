@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Cockpit (GPUI Experimental)
+Name=Filespace (GPUI Experimental)
 GenericName=File Manager
-Comment=Experimental GPUI edition of Cockpit; egui is the primary application
-Exec=cockpit-gpui %U
+Comment=Experimental GPUI edition of Filespace; egui is the primary application
+Exec=filespace-gpui %U
 Icon=system-file-manager
 Terminal=false
 Categories=System;FileTools;FileManager;Utility;
@@ -13,4 +13,4 @@ Actions=new-window;
 
 [Desktop Action new-window]
 Name=New Window
-Exec=cockpit-gpui
+Exec=filespace-gpui

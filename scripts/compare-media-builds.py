@@ -26,7 +26,7 @@ def main():
     options = parser.parse_args()
     if min(options.trials, options.cycles) < 1:
         parser.error("trials and cycles must be positive")
-    root = (options.output or Path(tempfile.mkdtemp(prefix="cockpit-paired-"))).resolve()
+    root = (options.output or Path(tempfile.mkdtemp(prefix="filespace-paired-"))).resolve()
     root.mkdir(exist_ok=True, parents=True)
     source = json.loads(options.manifest.read_text())
     args = SimpleNamespace(cycles=options.cycles, dwell_ms=1200, recovery=[5, 15], interval=.25, dry_run=False)
@@ -35,7 +35,7 @@ def main():
                 "system": {"platform": platform.platform(), "display": {k: os.environ.get(k)
                            for k in ("XDG_SESSION_TYPE", "DISPLAY", "WAYLAND_DISPLAY")}}, "binaries": {}}
     for variant, directory in builds.items():
-        for edition, name in [("egui", "cockpit"), ("gpui", "cockpit-gpui")]:
+        for edition, name in [("egui", "filespace"), ("gpui", "filespace-gpui")]:
             binary = directory / name
             with binary.open("rb") as file:
                 digest = hashlib.file_digest(file, "sha256").hexdigest()
@@ -49,7 +49,7 @@ def main():
                 if stat.st_size != entry["bytes"] or stat.st_mtime_ns != entry["mtime_ns"]:
                     raise RuntimeError("Media changed since manifest creation; prepare a new manifest")
             variants = ["before", "after"]
-            editions = [("egui", "cockpit"), ("gpui", "cockpit-gpui")]
+            editions = [("egui", "filespace"), ("gpui", "filespace-gpui")]
             if trial % 2 == 0:
                 variants.reverse()
                 editions.reverse()

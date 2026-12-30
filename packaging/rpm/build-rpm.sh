@@ -16,20 +16,20 @@ TOP="$(mktemp -d)"
 trap 'rm -rf "$TOP"' EXIT
 
 mkdir -p "$TOP/BUILD" "$TOP/RPMS" "$TOP/SOURCES" "$TOP/SPECS" "$TOP/SRPMS"
-cp "$BIN" "$TOP/SOURCES/cockpit"
-cp "$REPO/packaging/cockpit.desktop" "$TOP/SOURCES/cockpit.desktop"
-cp "$REPO/packaging/cockpit.svg" "$TOP/SOURCES/cockpit.svg"
+cp "$BIN" "$TOP/SOURCES/filespace"
+cp "$REPO/packaging/filespace.desktop" "$TOP/SOURCES/filespace.desktop"
+cp "$REPO/packaging/filespace.svg" "$TOP/SOURCES/filespace.svg"
 cp "$REPO"/packaging/icons/*.svg "$TOP/SOURCES/"
-cp "$REPO/packaging/cockpit.metainfo.xml" "$TOP/SOURCES/cockpit.metainfo.xml"
+cp "$REPO/packaging/filespace.metainfo.xml" "$TOP/SOURCES/filespace.metainfo.xml"
 cp "$REPO/LICENSE" "$TOP/SOURCES/LICENSE"
 cp "$REPO/README.md" "$TOP/SOURCES/README.md"
-cp "$REPO/packaging/rpm/cockpit.spec" "$TOP/SPECS/cockpit.spec"
+cp "$REPO/packaging/rpm/filespace.spec" "$TOP/SPECS/filespace.spec"
 
 rpmbuild -bb \
     --define "_topdir $TOP" \
     --define "_version $RPM_VERSION" \
     --target "$ARCH" \
-    "$TOP/SPECS/cockpit.spec"
+    "$TOP/SPECS/filespace.spec"
 
 mkdir -p "$OUT_DIR"
 # (GitHub renames release files with a "~" in their name, which would break SHA256SUMS.txt)

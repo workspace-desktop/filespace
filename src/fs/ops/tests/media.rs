@@ -168,7 +168,7 @@ fn media_cancel_change_and_trash_fallback() {
         fs::read_dir(&t.0)
             .unwrap()
             .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains(".cockpit-"))
+            .any(|e| e.file_name().to_string_lossy().contains(".filespace-"))
     };
     let mut s = svc();
     for case in ["cancel", "changed", "notrash", "occupied"] {

@@ -35,7 +35,7 @@ fn own_home(name: &str) -> Option<PathBuf> {
 }
 
 fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
-    const PROFILE: &str = "COCKPIT_TEST_PROGRAMS";
+    const PROFILE: &str = "FILESPACE_TEST_PROGRAMS";
     if let Some(profile) = std::env::var_os(PROFILE) {
         return Some(profile.into());
     }
@@ -96,7 +96,7 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
         // (no applications but those of a test)
         .env("XDG_DATA_DIRS", home.join("none"))
         .env("XDG_CONFIG_DIRS", home.join("none"))
-        .env("COCKPIT_CONFIG_DIR", home.join("config/cockpit"))
+        .env("FILESPACE_CONFIG_DIR", home.join("config/filespace"))
         .status()
         .unwrap();
     assert!(status.success());
@@ -118,7 +118,7 @@ fn arrives_raw(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// The next question, if there is one: the file, and what is chosen at first.
-fn asked(app: &mut CockpitApp) -> Option<(launch::Runnable, Option<bool>, bool)> {
+fn asked(app: &mut FilespaceApp) -> Option<(launch::Runnable, Option<bool>, bool)> {
     app.next_prompt();
     match app.popup.take()? {
         Popup::Dialog(Dialog::Run {
@@ -142,7 +142,7 @@ fn a_compiled_program_runs_once_the_user_agrees() {
     fs::create_dir_all(&dir).unwrap();
     let (game, ran) = (dir.join("Game"), dir.join("ran"));
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
     let has_run = || arrives(&ran).is_some();
 
     // unpacked with its execute bit, or downloaded without it
@@ -209,7 +209,7 @@ fn a_compiled_program_runs_once_the_user_agrees() {
 
 #[test]
 fn a_script_is_run_or_opened() {
-    // (Cockpit looks for the application itself there)
+    // (Filespace looks for the application itself there)
     let Some(home) = own_home_on("sway", "a_script_is_run_or_opened") else {
         return;
     };
@@ -224,7 +224,7 @@ fn a_script_is_run_or_opened() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let name = Some(script.to_string_lossy().into_owned());
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
 
     app.open_file(&script, true);
     let (file, terminal, remember) = asked(&mut app).expect("no question");
@@ -308,7 +308,7 @@ fn a_script_is_run_or_opened() {
     assert!(!ran.exists() && app.toasts.is_empty());
     app.cfg.ask_scripts = true;
 
-    // the terminal that is set in the options, if Cockpit knows how to hand it a command
+    // the terminal that is set in the options, if Filespace knows how to hand it a command
     for (own, known) in [
         ("kitty --directory {dir}", true),
         ("unknown {dir}", false),
@@ -383,7 +383,7 @@ fn a_script_is_run_or_opened() {
 
 #[test]
 fn files_open_in_their_application_on_every_desktop() {
-    // (Cockpit looks for the application itself where `xdg-open` can't)
+    // (Filespace looks for the application itself where `xdg-open` can't)
     let desktops = [
         ("Workspace", true),
         ("sway", true),
@@ -436,7 +436,7 @@ fn files_open_in_their_application_on_every_desktop() {
     fs::create_dir(&mime).unwrap();
     fs::write(mime.join("aliases"), names).unwrap();
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx, Some(home.clone()), false);
+    let mut app = FilespaceApp::new_with_context(ctx, Some(home.clone()), false);
 
     // (scripts open, too, without the question)
     app.cfg.ask_scripts = false;
@@ -629,7 +629,7 @@ fn a_launcher_starts_its_program() {
     write("");
     let name = Some(launcher.to_string_lossy().into_owned());
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
     let run = |file, remember| Action::RunProgram {
         file,
         terminal: false,
@@ -745,7 +745,7 @@ fn a_launcher_starts_its_program() {
 
     // Files that say by their name what they are open without a look at them. (A network drive
     // can take its time for one.)
-    let looks = |path: &Path, app: &mut CockpitApp| {
+    let looks = |path: &Path, app: &mut FilespaceApp| {
         use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         let mut event = [0u8; 1024];
@@ -797,12 +797,12 @@ fn only_a_click_runs_a_file() {
     fs::write(&script, "#!/bin/sh\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(home), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(home), false);
     app.egui_fonts = true;
     crate::ui::install_fonts(&ctx);
     let mut time = 0.;
     // draws the app; returns the actions and where which text is
-    let mut frame = |app: &mut CockpitApp, wait: f64, event: Option<Event>| {
+    let mut frame = |app: &mut FilespaceApp, wait: f64, event: Option<Event>| {
         time += wait;
         let size = egui::vec2(1100.0, 650.0);
         let input = egui::RawInput {
@@ -832,7 +832,7 @@ fn only_a_click_runs_a_file() {
         repeat: false,
         modifiers: Default::default(),
     };
-    let ask = |app: &mut CockpitApp| {
+    let ask = |app: &mut FilespaceApp| {
         app.popup = None;
         ctx.memory_mut(|m| m.stop_text_input()); // (nothing has the focus)
         app.open_file(&script, true);
@@ -1309,7 +1309,7 @@ fn open_with_knows_an_application_that_is_new() {
     install("Fourth", &format!("Exec={} %f", late.display()));
     fs::write(&late, "").unwrap();
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir), false);
     app.egui_fonts = true;
     crate::ui::install_fonts(&ctx);
     let mut time = 0.;

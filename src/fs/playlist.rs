@@ -161,7 +161,7 @@ pub fn copy_stream(path: &Path, agreed: &[String]) -> Result<Option<(TempDir, Pa
     }
     let failed = |e: std::io::Error| format!("Could not prepare the stream: {e}");
     let folder = tempfile::Builder::new()
-        .prefix("cockpit-stream-")
+        .prefix("filespace-stream-")
         .tempdir()
         .map_err(failed)?;
     let parts = folder.path().join("parts");

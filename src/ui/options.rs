@@ -143,7 +143,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Appearance,
             "Folder icons",
-            "Color of Cockpit's folder icon in the file views. “Desktop icon theme” uses your desktop's folders instead.",
+            "Color of Filespace's folder icon in the file views. “Desktop icon theme” uses your desktop's folders instead.",
             Kind::Choice(
                 |c| c.folder_icons as usize,
                 |c, v| c.folder_icons = FolderIcons::ALL[v],
@@ -152,8 +152,8 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Appearance,
-            "Cockpit's file icons",
-            "Draw files with Cockpit's own icons. When off, they come from your desktop's icon theme.",
+            "Filespace's file icons",
+            "Draw files with Filespace's own icons. When off, they come from your desktop's icon theme.",
             Kind::Bool(|c| c.own_file_icons, |c, v| c.own_file_icons = v),
         ),
         s(
@@ -412,7 +412,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Files,
             "When dropping files",
-            "What dragging files onto a folder inside Cockpit does. Hold Ctrl to copy, Shift to move or Alt to link instead",
+            "What dragging files onto a folder inside Filespace does. Hold Ctrl to copy, Shift to move or Alt to link instead",
             Kind::Choice(
                 |c| match c.drop_action {
                     DropChoice::Ask => 0,
@@ -442,7 +442,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Cache,
             "Keep max content in RAM",
-            "Memory allowance for cached thumbnails, previews, and audio visuals in the cockpit-preload process. Larger budgets preload more surrounding files automatically.",
+            "Memory allowance for cached thumbnails, previews, and audio visuals in the filespace-cache process. Larger budgets preload more surrounding files automatically.",
             Kind::Custom(content_ram_control),
         ),
         s(
@@ -780,7 +780,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Integration,
             "Terminal command",
-            "Command used by Open Terminal Here; {dir} is replaced by the folder. Scripts run in the same terminal without its options, if Cockpit knows it. Empty = auto-detect",
+            "Command used by Open Terminal Here; {dir} is replaced by the folder. Scripts run in the same terminal without its options, if Filespace knows it. Empty = auto-detect",
             Kind::Text {
                 field: terminal_field,
                 hint: "auto-detect (e.g. kitty --directory {dir})",
@@ -866,7 +866,7 @@ fn content_ram_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
         let (audio_slots, neighbors) = c.audio_preload_limits();
         ui.label(
             RichText::new(format!(
-                "Up to {neighbors} nearby audio files ({audio_slots} cached visuals) in cockpit-preload"
+                "Up to {neighbors} nearby audio files ({audio_slots} cached visuals) in filespace-cache"
             ))
             .small()
             .color(theme.text_dim),
@@ -1154,7 +1154,7 @@ pub fn show(
         return (false, None);
     }
 
-    let id = Id::new("cockpit_options");
+    let id = Id::new("filespace_options");
     let just_opened = std::mem::replace(&mut state.just_opened, false);
     let mut close = false;
     let screen = ctx.content_rect();

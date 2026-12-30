@@ -1,5 +1,5 @@
 use super::*;
-impl Cockpit {
+impl Filespace {
     pub(super) fn finder_columns(
         &mut self,
         panel: PanelId,

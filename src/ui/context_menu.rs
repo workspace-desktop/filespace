@@ -61,7 +61,7 @@ type Found = (u64, Option<Arc<Vec<DesktopApp>>>);
 
 /// Cached MIME type per path (mime_of may read the file head).
 fn mime_for(ctx: &egui::Context, path: &Path) -> String {
-    let id = Id::new("cockpit_ctx_mime").with(path);
+    let id = Id::new("filespace_ctx_mime").with(path);
     if let Some(m) = ctx.data(|d| d.get_temp::<String>(id)) {
         return m;
     }
@@ -140,7 +140,7 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     }
 
     if all_files {
-        let found = Id::new("cockpit_ctx_open_with");
+        let found = Id::new("filespace_ctx_open_with");
         if just_opened {
             // (other programs are asked, but it is mostly done when the pointer gets there)
             let ctx = ui.ctx().clone();

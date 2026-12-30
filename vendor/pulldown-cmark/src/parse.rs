@@ -1226,7 +1226,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
         let mut title = String::new();
         let mut mark = start_ix + 1;
         let mut i = start_ix + 1;
-        // Modified for Cockpit: this goes on from the node of the last line end. Upstream starts at the first
+        // Modified for Filespace: this goes on from the node of the last line end. Upstream starts at the first
         // node each time, which takes minutes if the title has very many lines and nodes.
         let mut node = node;
 

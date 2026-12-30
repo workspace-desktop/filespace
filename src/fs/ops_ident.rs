@@ -146,7 +146,7 @@ fn has_writer(f: &File) -> Option<bool> {
     const F_SETSIG: libc::c_int = 10; // (missing in the libc crate)
     // A read lease is refused while there is a writer. A program that opens the file for writing
     // while we hold it makes the kernel send us a signal: SIGURG, which has no effect, instead of
-    // SIGIO, which would end Cockpit.
+    // SIGIO, which would end Filespace.
     // SAFETY: plain fcntl calls on a descriptor we own
     let refused = unsafe {
         if libc::fcntl(fd, F_SETSIG, libc::SIGURG) == -1 {
@@ -347,7 +347,7 @@ pub fn clear_own_tree(
 ///
 /// (Another program could still replace an item right between the look at it and its removal. No system
 /// call does both, and to move each item aside first would take what others save from its name, for good
-/// if Cockpit ended at that moment.)
+/// if Filespace ended at that moment.)
 pub fn remove_own_tree(
     p: &Path,
     expected: (u64, u64),
@@ -1500,7 +1500,7 @@ pub mod tests {
     fn a_folder_with_a_path_that_is_too_long_is_deleted() {
         // (or one of the folders in it is moved away as soon as something in the last one is gone)
         for moves in [false, true] {
-            let name = format!("cockpit-long-{}-{}", std::process::id(), "x".repeat(100));
+            let name = format!("filespace-long-{}-{}", std::process::id(), "x".repeat(100));
             let dir = std::env::temp_dir().join(name);
             let away = dir.with_extension("away");
             let _ = [&dir, &away].map(fs::remove_dir_all);
@@ -1542,7 +1542,7 @@ pub mod tests {
     #[test]
     fn what_takes_the_place_of_a_folder_just_before_it_is_removed_stays() {
         for replaced in ["", "sub"] {
-            let dir = std::env::temp_dir().join(format!("cockpit-last-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("filespace-last-{}", std::process::id()));
             let away = dir.with_extension("away");
             let _ = [&dir, &away].map(fs::remove_dir_all);
             fs::create_dir_all(dir.join("sub")).unwrap();
@@ -1567,7 +1567,7 @@ pub mod tests {
     /// It isn't for sure any more that it is to be deleted.
     #[test]
     fn a_folder_that_is_moved_away_stays_read_only() {
-        let dir = std::env::temp_dir().join(format!("cockpit-locked-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-locked-{}", std::process::id()));
         let away = dir.with_extension("away");
         // (the folder itself, and one in it)
         for moved in ["", "a"] {
@@ -1602,7 +1602,7 @@ pub mod tests {
     #[test]
     fn a_folder_is_not_looked_at_any_further_once_the_user_cancels() {
         use std::cell::Cell;
-        let dir = std::env::temp_dir().join(format!("cockpit-stop-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-stop-{}", std::process::id()));
         for stop_at in 1.. {
             let _ = fs::remove_dir_all(&dir);
             for folder in ["", "a", "a/b"].map(|f| dir.join(f)) {
@@ -1949,7 +1949,7 @@ pub mod tests {
     /// Whether it is full can't be seen where the user may only make folders.
     #[test]
     fn a_drive_that_takes_no_test_file_is_an_error() {
-        let dir = std::env::temp_dir().join(format!("cockpit-no-files-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-no-files-{}", std::process::id()));
         let inner = dir.join("extracted");
         fs::create_dir_all(&inner).unwrap();
         stand_in(fs::canonicalize(&dir).unwrap(), "fuse.sshfs");
@@ -1994,7 +1994,7 @@ pub mod tests {
     /// With sshfs, that is only "Operation not permitted".
     #[test]
     fn a_drive_on_which_not_even_an_empty_file_fits_is_full() {
-        let dir = std::env::temp_dir().join(format!("cockpit-no-room-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-no-room-{}", std::process::id()));
         let [refuses, also, full, takes] =
             ["refuses", "also", "full", "takes"].map(|name| dir.join(name));
         for folder in [&refuses, &also, &full, &takes] {
@@ -2019,7 +2019,7 @@ pub mod tests {
 
     #[test]
     fn where_nobody_can_ask_the_drive_that_is_an_error() {
-        let dir = std::env::temp_dir().join(format!("cockpit-not-asked-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-not-asked-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         stand_in(fs::canonicalize(&dir).unwrap(), "nfs4");
         assert!(WriteCheck::start(&dir).is_ok());

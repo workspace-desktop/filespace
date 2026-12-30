@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.silas_vogt_softwaresystem.Cockpit</id>
+  <id>org.workspacedesktop.Filespace</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0</project_license>
 
-  <name>Cockpit</name>
+  <name>Filespace</name>
   <summary>Fast, keyboard- and mouse-friendly file manager for Linux</summary>
 
   <description>
     <p>
-      Cockpit is a fast, keyboard-first file manager for Linux written in Rust.
+      Filespace is a fast, keyboard-first file manager for Linux written in Rust.
       Split your workspace into side-by-side or stacked panels with tabs, jump
       anywhere with GoTo and the command palette, flatten folder trees for
       instant search, and inspect files without opening another application.
@@ -24,13 +24,13 @@
     </ul>
   </description>
 
-  <launchable type="desktop-id">cockpit.desktop</launchable>
+  <launchable type="desktop-id">filespace.desktop</launchable>
 
-  <url type="homepage">https://github.com/Silas-Vogt-Softwaresystem/Cockpit</url>
-  <url type="bugtracker">https://github.com/Silas-Vogt-Softwaresystem/Cockpit/issues</url>
-  <url type="vcs-browser">https://github.com/Silas-Vogt-Softwaresystem/Cockpit</url>
+  <url type="homepage">https://github.com/workspace-desktop/filespace</url>
+  <url type="bugtracker">https://github.com/workspace-desktop/filespace/issues</url>
+  <url type="vcs-browser">https://github.com/workspace-desktop/filespace</url>
 
-  <developer id="io.github.silas_vogt_softwaresystem">
+  <developer id="org.workspacedesktop">
     <name>Silas Vogt</name>
   </developer>
 

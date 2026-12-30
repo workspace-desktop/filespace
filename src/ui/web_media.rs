@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn a_low_inspector_scrolls_to_the_buttons() {
         let ctx = egui::Context::default();
-        let theme = Theme::cockpit_dark();
+        let theme = Theme::filespace_dark();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 90.0));
         let button = std::cell::Cell::new(Rect::NOTHING);
         let frame = |events: Vec<egui::Event>| {

@@ -15,8 +15,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// First argument that turns the `cockpit` binary into the STEP helper.
-pub const HELPER_ARG: &str = "--cockpit-step-mesh-helper";
+/// First argument that turns the `filespace` binary into the STEP helper.
+pub const HELPER_ARG: &str = "--filespace-step-mesh-helper";
 /// Largest STEP file previewed.
 pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// Wall-clock limit for one tessellation.

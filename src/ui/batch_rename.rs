@@ -755,7 +755,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
     let before = state.snapshot();
     let mut edit: Option<String> = None;
     let mut cancel = false;
-    let id = Id::new("cockpit_batch_rename");
+    let id = Id::new("filespace_batch_rename");
     let screen = ctx.content_rect();
     let size = vec2(
         (screen.width() - 48.0).min(1000.0),

@@ -1,7 +1,7 @@
 use super::dialogs::Modal;
 use super::*;
 use crate::ui::batch_rename::{CaseMode, DateSource, InsertAt, Step};
-impl Cockpit {
+impl Filespace {
     fn field(
         &mut self,
         key: String,

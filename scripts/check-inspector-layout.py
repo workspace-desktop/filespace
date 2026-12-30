@@ -13,9 +13,9 @@ import zlib
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--binary', type=Path, default=Path('target/release/cockpit-gpui'))
+    parser.add_argument('--binary', type=Path, default=Path('target/release/filespace-gpui'))
     args = parser.parse_args()
-    root = Path(tempfile.mkdtemp(prefix='cockpit-inspector-check-'))
+    root = Path(tempfile.mkdtemp(prefix='filespace-inspector-check-'))
     files = root / 'files'
     files.mkdir()
     def chunk(kind, data):
@@ -25,7 +25,7 @@ def main():
     (root / 'config.json').write_text(json.dumps({'show_inspector': True, 'show_sidebar': True, 'sidebar_width': 480, 'inspector_size': 900}))
     before, after = root / 'fit.json', root / 'zoom.json'
     steps = ['ViewGrid', 'resize:824x600', 'select:wide.png', 'wait:50', f'report:{before}', 'image-wheel:240', 'wait:25', f'report:{after}']
-    env = dict(os.environ, COCKPIT_CONFIG_DIR=str(root), COCKPIT_COMMANDS='', COCKPIT_COMMANDS_JSON=json.dumps(steps))
+    env = dict(os.environ, FILESPACE_CONFIG_DIR=str(root), FILESPACE_COMMANDS='', FILESPACE_COMMANDS_JSON=json.dumps(steps))
     with (root / 'app.log').open('w') as log:
         proc = subprocess.Popen([str(args.binary.resolve()), str(files)], env=env, stdout=log, stderr=log)
         try:

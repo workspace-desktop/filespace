@@ -1,11 +1,11 @@
-# egui 0.36 API notes (Cockpit)
+# egui 0.36 API notes (Filespace)
 
 Versions: egui, eframe, egui_extras 0.36.2; egui-phosphor 0.14.0 (epaint/ecolor/emath 0.36.2).
 Source: `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`. Every signature below was grepped there.
 
 No CHANGELOG.md exists for egui, eframe or egui_extras in the registry. Only egui-phosphor ships one, and it only records egui bumps (0.10=egui 0.32 ... 0.14=egui 0.36). "Changed" notes come from source: deprecations, removed symbols, renamed params.
 
-Cockpit's eframe dep is `eframe = "0.36"` with default features: **wgpu renderer, no `persistence`, no `glow`**. egui_extras uses `all_loaders`.
+Filespace's eframe dep is `eframe = "0.36"` with default features: **wgpu renderer, no `persistence`, no `glow`**. egui_extras uses `all_loaders`.
 
 ---
 
@@ -58,7 +58,7 @@ impl eframe::App for MyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| { ui.label(&self.query); });  // margin + bg
     }
-    // Never called in Cockpit: "persistence" is not enabled.
+    // Never called in Filespace: "persistence" is not enabled.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "query", &self.query);   // get_value::<T>(storage, key)
     }
@@ -67,14 +67,14 @@ impl eframe::App for MyApp {
 fn main() -> eframe::Result {                               // Result<(), eframe::Error>
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Cockpit")
-            .with_app_id("cockpit")                         // also the persistence folder name
+            .with_title("Filespace")
+            .with_app_id("filespace")                         // also the persistence folder name
             .with_inner_size([1280.0, 800.0])               // impl Into<Vec2>
             .with_min_inner_size([640.0, 400.0])
             .with_drag_and_drop(true),                      // Windows: drops are empty if off
         ..Default::default()
     };
-    eframe::run_native("Cockpit", options, Box::new(|cc: &eframe::CreationContext<'_>| {
+    eframe::run_native("Filespace", options, Box::new(|cc: &eframe::CreationContext<'_>| {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         Ok(Box::new(MyApp { query: String::new() }))
     }))
@@ -374,7 +374,7 @@ ui.add(egui::Image::new("file:///home/user/pic.png"));
 ui.add(egui::Image::new("https://example.com/x.png"));
 ```
 
-Installs `file`, `http`, `image`, `gif`, `webp` and `svg` (resvg) loaders according to enabled features. Cockpit's `all_loaders` enables all.
+Installs `file`, `http`, `image`, `gif`, `webp` and `svg` (resvg) loaders according to enabled features. Filespace's `all_loaders` enables all.
 
 ---
 
@@ -468,7 +468,7 @@ Viewport commands (`ctx.send_viewport_cmd(cmd)`; `ui.send_viewport_cmd` works vi
 
 ```rust
 use egui::ViewportCommand as VC;
-ctx.send_viewport_cmd(VC::Title("Cockpit – 3 files".into()));
+ctx.send_viewport_cmd(VC::Title("Filespace – 3 files".into()));
 ctx.send_viewport_cmd(VC::Close);                     // replaces frame.close()
 ctx.send_viewport_cmd(VC::CancelClose);               // veto a close after close_requested()
 ctx.send_viewport_cmd(VC::InnerSize(egui::vec2(1024.0, 768.0)));

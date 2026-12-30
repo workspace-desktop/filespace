@@ -132,7 +132,7 @@ pub(crate) fn write(
     let mut info = b"INFO".to_vec();
     chunk(&mut info, b"ifil", &[2, 0, 1, 0])?;
     chunk(&mut info, b"isng", b"EMU8000\0")?;
-    chunk(&mut info, b"INAM", b"Cockpit bank\0\0")?;
+    chunk(&mut info, b"INAM", b"Filespace bank\0\0")?;
     let mut sdta = b"sdta".to_vec();
     chunk(&mut sdta, b"smpl", &smpl)?;
     let mut pdta = b"pdta".to_vec();

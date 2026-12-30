@@ -1,13 +1,13 @@
 # OSS readiness verification
 
-Native Linux captures from disposable folders and isolated Cockpit profiles. All
+Native Linux captures from disposable folders and isolated Filespace profiles. All
 files shown are test fixtures. These images accompany the three readiness PRs.
 
 - [Safe VCS status](safe-vcs-status.png): the hostile Mercurial/Git-subrepository
   fixture reports status unavailable without executing its marker command. Captured
   after wave 1 at `a80690a`.
 - [Undo preserves edits](undo-preserves-edits.png): duplicate a text file, edit the
-  copy externally, then invoke Undo. The copy keeps the edits and Cockpit explains
+  copy externally, then invoke Undo. The copy keeps the edits and Filespace explains
   that the file changed after the operation.
 - [Supplementary font](supplementary-font.png): a four-record Unicode cmap whose
   only mapped character is U+100001 renders its mapped glyph.

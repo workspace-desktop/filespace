@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Cockpit: a fast, keyboard-first file manager for Linux</title>
+  <title>Filespace: a fast, keyboard-first file manager for Linux</title>
   <meta name="description" content="Split panels and tabs, a command palette, and an Inspector that previews images, audio, 3D models, fonts and code. Free and open source, written in Rust.">
-  <meta property="og:title" content="Cockpit: a fast, keyboard-first file manager for Linux">
+  <meta property="og:title" content="Filespace: a fast, keyboard-first file manager for Linux">
   <meta property="og:description" content="Split panels and tabs, a command palette, and an Inspector that previews almost anything.">
   <meta property="og:type" content="website">
   <meta property="og:image" content="img/hero.webp">
@@ -21,12 +21,12 @@
 
   <header class="topbar">
     <nav class="wrap topbar__inner" aria-label="Main">
-      <a class="wordmark" href="#top">Cockpit</a>
+      <a class="wordmark" href="#top">Filespace</a>
       <ul class="topbar__links">
         <li><a href="#inspector">Features</a></li>
         <li><a href="#install">Install</a></li>
         <li>
-          <a class="topbar__gh" href="https://github.com/Silas-Vogt-Softwaresystem/Cockpit">
+          <a class="topbar__gh" href="https://github.com/workspace-desktop/filespace">
             <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
             GitHub
           </a>
@@ -42,12 +42,12 @@
         <p class="hero__lede">Split your workspace into panels and tabs, jump anywhere with GoTo and the command palette, and preview images, audio, 3D models, fonts and code without leaving the window.</p>
         <div class="hero__actions">
           <a class="btn btn--primary" href="#install">Install</a>
-          <a class="btn btn--ghost" href="https://github.com/Silas-Vogt-Softwaresystem/Cockpit">View on GitHub</a>
+          <a class="btn btn--ghost" href="https://github.com/workspace-desktop/filespace">View on GitHub</a>
         </div>
         <p class="hero__meta">Early preview <span aria-hidden="true">·</span> Wayland &amp; X11 <span aria-hidden="true">·</span> Written in Rust <span aria-hidden="true">·</span> Apache-2.0</p>
       </div>
       <figure class="wrap hero__shot">
-        <img src="img/hero.webp" width="1600" height="1013" alt="Cockpit with two panels side by side: the home folder in Details view on the left, a folder of landscape photos in Icons view on the right, and the Inspector showing the selected photo with its properties." fetchpriority="high">
+        <img src="img/hero.webp" width="1600" height="1013" alt="Filespace with two panels side by side: the home folder in Details view on the left, a folder of landscape photos in Icons view on the right, and the Inspector showing the selected photo with its properties." fetchpriority="high">
       </figure>
     </section>
 
@@ -133,7 +133,7 @@
           <p>Split panels side by side or stacked, give each its own tabs, and drag a tab onto an edge to make a new split. Reopen closed tabs, save layouts, and pick up exactly where you left off.</p>
         </div>
         <figure class="shot shot--wide">
-          <img src="img/workspace.webp" width="1600" height="1013" loading="lazy" alt="Cockpit split into three panels: the home folder on the left, photos at the top right, and a project folder with two tabs at the bottom right.">
+          <img src="img/workspace.webp" width="1600" height="1013" loading="lazy" alt="Filespace split into three panels: the home folder on the left, photos at the top right, and a project folder with two tabs at the bottom right.">
         </figure>
       </div>
     </section>
@@ -144,11 +144,11 @@
         <dl class="facts">
           <div><dt>Careful file operations</dt><dd>Copy, move and delete run in the background with progress, conflict handling and undo. Overwritten files go to the trash.</dd></div>
           <div><dt>Batch rename</dt><dd>Find and replace, numbering, case and dates, with a live preview before anything touches the disk.</dd></div>
-          <div><dt>Fits your desktop</dt><dd>Copy and paste between Cockpit, Nautilus and Dolphin. Open With uses your installed apps; templates and Nautilus scripts just work.</dd></div>
+          <div><dt>Fits your desktop</dt><dd>Copy and paste between Filespace, Nautilus and Dolphin. Open With uses your installed apps; templates and Nautilus scripts just work.</dd></div>
           <div><dt>Five views</dt><dd>Details, List, Icons, Tree and Columns, with grouping, folder sizes and per-folder view settings.</dd></div>
           <div><dt>Source control status</dt><dd>Opt in to Git, Jujutsu, Breezy or Mercurial status in the footer and the Inspector. It never fetches.</dd></div>
           <div><dt>Archives</dt><dd>Extract Here and Compress to zip, tar.gz, tar.xz, tar.zst or 7z, as cancellable background jobs.</dd></div>
-          <div><dt>Recent and Starred</dt><dd>Files you touched in the last 30 days, and stars that follow renames and moves made in Cockpit.</dd></div>
+          <div><dt>Recent and Starred</dt><dd>Files you touched in the last 30 days, and stars that follow renames and moves made in Filespace.</dd></div>
           <div><dt>Themes</dt><dd>Dark, light, or follow the system, plus your own color schemes in JSON.</dd></div>
         </dl>
       </div>
@@ -158,19 +158,19 @@
       <div class="wrap install__inner">
         <div class="install__intro">
           <h2 id="install-title">Install</h2>
-          <p>Cockpit is an early preview. There are no packaged releases yet, so you build it from source with <a href="https://rustup.rs">Rust</a> 1.95 or newer (see the <a href="https://github.com/Silas-Vogt-Softwaresystem/Cockpit#requirements">build requirements</a>). The installer builds a release binary and puts it in <code>~/.local</code> with a desktop entry.</p>
+          <p>Filespace is an early preview. There are no packaged releases yet, so you build it from source with <a href="https://rustup.rs">Rust</a> 1.95 or newer (see the <a href="https://github.com/workspace-desktop/filespace#requirements">build requirements</a>). The installer builds a release binary and puts it in <code>~/.local</code> with a desktop entry.</p>
         </div>
 
         <ol class="steps">
           <li>
             <p>Get the source</p>
-            <div class="cmd"><pre><code>git clone https://github.com/Silas-Vogt-Softwaresystem/Cockpit.git
-cd Cockpit</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
+            <div class="cmd"><pre><code>git clone https://github.com/workspace-desktop/filespace.git
+cd filespace</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
           </li>
           <li>
             <p>Build and install</p>
             <div class="cmd"><pre><code>./packaging/install.sh</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
-            <p class="steps__note">Add <code>--default</code> to make Cockpit your default file manager for folders. To try it without installing, run <code>cargo run --release</code>.</p>
+            <p class="steps__note">Add <code>--default</code> to make Filespace your default file manager for folders. To try it without installing, run <code>cargo run --release</code>.</p>
           </li>
         </ol>
 
@@ -191,8 +191,8 @@ cd Cockpit</code></pre><button class="cmd__copy" type="button" data-copy>Copy</b
 
   <footer class="footer">
     <div class="wrap footer__inner">
-      <p><span class="wordmark">Cockpit</span> is free and open source under the <a href="https://github.com/Silas-Vogt-Softwaresystem/Cockpit/blob/main/LICENSE">Apache License 2.0</a>.</p>
-      <p class="footer__note">Screenshots use generated demo files. <a href="https://github.com/Silas-Vogt-Softwaresystem/Cockpit">Source on GitHub</a></p>
+      <p><span class="wordmark">Filespace</span> is free and open source under the <a href="https://github.com/workspace-desktop/filespace/blob/main/LICENSE">Apache License 2.0</a>.</p>
+      <p class="footer__note">Screenshots use generated demo files. <a href="https://github.com/workspace-desktop/filespace">Source on GitHub</a></p>
     </div>
   </footer>
 </body>

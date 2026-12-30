@@ -196,7 +196,7 @@ mod tests {
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "cockpit-tpl-{tag}-{}-{}",
+            "filespace-tpl-{tag}-{}-{}",
             std::process::id(),
             rand_suffix()
         ));

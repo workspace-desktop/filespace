@@ -200,9 +200,9 @@ impl VisualKey {
 /// Three views of the selected track plus the hover target and four arrow neighbors.
 const NEIGHBOR_LIMIT: usize = 5;
 const CACHE_LIMIT: usize = 3 + NEIGHBOR_LIMIT;
-/// Maximum GPU textures kept alive in the main process when `cockpit-preload` holds the
+/// Maximum GPU textures kept alive in the main process when `filespace-cache` holds the
 /// full RAM cache. Older visited visuals drop their local GPU texture while staying warm
-/// in `cockpit-preload`.
+/// in `filespace-cache`.
 const MAIN_AUDIO_GPU_LIMIT: usize = 4;
 const PREFETCH_PARALLEL: usize = 2;
 const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -274,7 +274,7 @@ struct Slot {
     started: bool,
     /// True once a foreground pixel fetch was launched (distinguished from `prefetch_only`).
     started_fg: bool,
-    /// True once `cockpit-preload` confirmed this visual is rendered & cached in its RAM.
+    /// True once `filespace-cache` confirmed this visual is rendered & cached in its RAM.
     prefetched: bool,
     /// Active helper job id (cancelled when the slot is dropped).
     job_id: Option<u64>,
@@ -321,7 +321,7 @@ impl Slot {
         if self.done() {
             return;
         }
-        // Background prefetch finished and cached in `cockpit-preload`; nothing left until shown.
+        // Background prefetch finished and cached in `filespace-cache`; nothing left until shown.
         if !foreground && self.prefetched {
             return;
         }
@@ -333,7 +333,7 @@ impl Slot {
         {
             return;
         }
-        // Background cover prefetch already started via `cockpit-preload`: wait for it.
+        // Background cover prefetch already started via `filespace-cache`: wait for it.
         if !foreground && self.started && self.key.mode == AudioView::None && preload.is_some() {
             return;
         }
@@ -664,8 +664,8 @@ impl AudioCache {
                 foreground_ready = picture.is_some();
             }
         }
-        // When `cockpit-preload` holds the full RAM cache, cap the number of live GPU
-        // textures kept in the main `cockpit` process while leaving them warm in the helper.
+        // When `filespace-cache` holds the full RAM cache, cap the number of live GPU
+        // textures kept in the main `filespace` process while leaving them warm in the helper.
         if preload.is_some() {
             let mut held: Vec<(u64, usize)> = self
                 .slots
@@ -1011,7 +1011,7 @@ impl TimeZoom {
 }
 
 /// Render `mode` for the whole track, or for `window` (start, length in seconds), as a
-/// `width` × `H` RGBA picture. Exposed for the `cockpit-preload` helper process.
+/// `width` × `H` RGBA picture. Exposed for the `filespace-cache` helper process.
 pub(crate) fn render_rgba(
     path: &Path,
     mode: AudioView,
@@ -1499,7 +1499,8 @@ mod tests {
         {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("cockpit-audio-cache-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("filespace-audio-cache-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tone = dir.join("tone.wav");
         assert!(
@@ -2063,7 +2064,7 @@ mod tests {
         {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("cockpit-audio-long-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-audio-long-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("long.flac");
         // 31 minutes of silence encodes quickly and small (FLAC is built into every ffmpeg)
@@ -2164,13 +2165,13 @@ mod tests {
             "Cancelled"
         );
     }
-    /// Set COCKPIT_PLAYER_TEST to an audio fixture and put a delayed ffmpeg
+    /// Set FILESPACE_PLAYER_TEST to an audio fixture and put a delayed ffmpeg
     /// wrapper (sleep 5; exec /usr/bin/ffmpeg "$@") first in PATH.
     /// Runs the same workers as the inspectors without opening a desktop window.
     #[test]
     #[ignore]
     fn playback_during_pending_visualization() {
-        let path = PathBuf::from(std::env::var("COCKPIT_PLAYER_TEST").unwrap());
+        let path = PathBuf::from(std::env::var("FILESPACE_PLAYER_TEST").unwrap());
         let ctx = egui::Context::default();
         for mode in [AudioView::Waveform, AudioView::Spectrogram] {
             let player = crate::ui::media::Player::new(&ctx, path.clone(), false, 0.);
@@ -2252,7 +2253,7 @@ mod tests {
         {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("cockpit-audio-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-audio-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tone.wav");
         assert!(

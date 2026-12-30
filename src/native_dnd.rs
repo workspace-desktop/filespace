@@ -3,7 +3,7 @@
 //! A helper thread runs its own event queue on winit's `wl_display` (as smithay-clipboard
 //! does) with a private `wl_pointer` (for button serials) and `wl_data_device`. Dragging a
 //! [`FileDrag`] out of the window hands it to the compositor as `text/uri-list`; offers
-//! dropped onto the window are delivered by [`NativeDnd::take_drops`]. Copy semantics only: Cockpit never
+//! dropped onto the window are delivered by [`NativeDnd::take_drops`]. Copy semantics only: Filespace never
 //! deletes the sources of a drag that the target performed as a move. X11 is untouched
 //! (winit already handles drops there); every failure degrades to "no native DnD".
 //!
@@ -41,9 +41,9 @@ use wayland_client::{
 };
 
 const URI_LIST: &str = "text/uri-list";
-/// Marks drags that Cockpit itself started; when one comes back over the window it turns
+/// Marks drags that Filespace itself started; when one comes back over the window it turns
 /// into the internal drag again (folder, tab and sidebar targets).
-const OWN_MIME: &str = "application/x-cockpit-drag";
+const OWN_MIME: &str = "application/x-filespace-drag";
 const BTN_LEFT: u32 = 0x110;
 /// Outgoing data transfers running at once (see `wl_data_source::Event::Send`).
 static SENDS: AtomicUsize = AtomicUsize::new(0);
@@ -209,7 +209,7 @@ impl NativeDnd {
         match Self::connect(conn, surface, cc.egui_ctx.clone()) {
             Ok(dnd) => Some(dnd),
             Err(e) => {
-                eprintln!("cockpit: native drag and drop unavailable: {e}");
+                eprintln!("filespace: native drag and drop unavailable: {e}");
                 None
             }
         }
@@ -230,7 +230,7 @@ impl NativeDnd {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let (c, sh, st) = (conn.clone(), shared.clone(), stop.clone());
         let thread = std::thread::Builder::new()
-            .name("cockpit-dnd".into())
+            .name("filespace-dnd".into())
             .spawn(move || {
                 let (mut queue, mut state, handles) = match setup(&c, sh) {
                     Ok(v) => v,
@@ -901,7 +901,7 @@ impl Dispatch<WlDataSource, Arc<Payload>> for State {
                 }
                 let payload = payload.clone();
                 let spawned = std::thread::Builder::new()
-                    .name("cockpit-dnd-send".into())
+                    .name("filespace-dnd-send".into())
                     .spawn(move || {
                         write_pipe(fd, payload.for_mime(&mime_type).unwrap_or_default());
                         SENDS.fetch_sub(1, Ordering::AcqRel);
@@ -941,7 +941,7 @@ impl Dispatch<WlDataOffer, OfferData> for State {
     ) {
         match event {
             wl_data_offer::Event::Offer { mime_type } => {
-                // only the types Cockpit reads are kept (a source may advertise any number)
+                // only the types Filespace reads are kept (a source may advertise any number)
                 if (mime_type == URI_LIST || mime_type == OWN_MIME)
                     && let Ok(mut m) = data.mimes.lock()
                     && !m.contains(&mime_type)
@@ -1096,7 +1096,7 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, id: u64, shared: Arc<Share
     let worker_offer = offer.clone();
     let worker_conn = conn.clone();
     let worker = std::thread::Builder::new()
-        .name("cockpit-dnd-read".into())
+        .name("filespace-dnd-read".into())
         .spawn(move || {
             let offer = worker_offer;
             let received = read_pipe(&mut reader, MAX_OFFER_BYTES, &sh.closing);
@@ -1118,7 +1118,7 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, id: u64, shared: Arc<Share
                 }
             };
             // Only a negotiated Copy can be acknowledged at submission. Finishing a Move
-            // would let the source delete its files while Cockpit still needs them.
+            // would let the source delete its files while Filespace still needs them.
             let held = if !paths.is_empty()
                 && action == DndAction::Copy.bits()
                 && !sh.closing.load(Ordering::Acquire)

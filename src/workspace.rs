@@ -635,7 +635,7 @@ pub enum Destination {
     BackgroundTab,
     SplitRight,
     SplitBottom,
-    /// Opens another Cockpit process at the location.
+    /// Opens another Filespace process at the location.
     NewWindow,
 }
 

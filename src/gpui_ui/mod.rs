@@ -1,6 +1,6 @@
-//! Native GPUI frontend; filesystem and workspace behaviour remain shared with Cockpit.
+//! Native GPUI frontend; filesystem and workspace behaviour remain shared with Filespace.
 use crate::{
-    app::CockpitApp,
+    app::FilespaceApp,
     commands::{Action, CommandId},
     model::{Entry, ViewMode},
     workspace::{Axis, Destination, PanelId, SplitNode, TabId},
@@ -43,9 +43,9 @@ pub(super) fn color(c: egui::Color32) -> Rgba {
     let [r, g, b, a] = c.to_srgba_unmultiplied();
     rgba(u32::from_be_bytes([r, g, b, a]))
 }
-pub(super) struct Cockpit {
+pub(super) struct Filespace {
     window_rounded: bool,
-    core: CockpitApp,
+    core: FilespaceApp,
     automation: automation::Automation,
     bridge: egui::Context,
     dirty: Arc<AtomicBool>,
@@ -100,7 +100,7 @@ pub(super) struct Cockpit {
     _worker_wake: Task<()>,
     wheel_motions: HashMap<PanelId, scroll::WheelMotion>,
 }
-impl Cockpit {
+impl Filespace {
     fn new(window: &mut Window, cx: &mut Context<Self>, start: crate::launch_args::Start) -> Self {
         let (background_tx, background_rx) = std::sync::mpsc::channel();
         let bridge = egui::Context::default();
@@ -110,7 +110,7 @@ impl Cockpit {
             wake.store(true, Ordering::Relaxed);
         });
         let native_wake = crate::ui::wake::NativeWake::install(&bridge, dirty.clone());
-        let mut core = CockpitApp::new_with_context(bridge.clone(), start.folder, false);
+        let mut core = FilespaceApp::new_with_context(bridge.clone(), start.folder, false);
         core.select_at_start(start.select);
 
         let input = cx.new(|cx| InputState::new(window, cx));
@@ -1405,7 +1405,7 @@ impl Cockpit {
         }
     }
 }
-impl Render for Cockpit {
+impl Render for Filespace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.automate(window, cx);
         self.animate_wheel(window);
@@ -1608,16 +1608,16 @@ impl Render for Cockpit {
         root.children(chrome::resize_edges(window))
     }
 }
-impl Drop for Cockpit {
+impl Drop for Filespace {
     fn drop(&mut self) {
         self.core.native_save();
     }
 }
 pub fn run() {
     // Keep simultaneous editions from overwriting each other's workspace and settings.
-    if std::env::var_os("COCKPIT_CONFIG_DIR").is_none() {
+    if std::env::var_os("FILESPACE_CONFIG_DIR").is_none() {
         let original = crate::config::config_dir();
-        let alternate = original.with_file_name("cockpit-gpui");
+        let alternate = original.with_file_name("filespace-gpui");
         if !alternate.exists() {
             let _ = std::fs::create_dir_all(&alternate);
             if let Ok(entries) = std::fs::read_dir(&original) {
@@ -1642,7 +1642,7 @@ pub fn run() {
             }
         }
         unsafe {
-            std::env::set_var("COCKPIT_CONFIG_DIR", alternate);
+            std::env::set_var("FILESPACE_CONFIG_DIR", alternate);
         }
     }
     let start = crate::launch_args::Start::new(std::env::args_os().skip(1));
@@ -1665,9 +1665,9 @@ pub fn run() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    focus: std::env::var_os("COCKPIT_COMMANDS").is_none(),
+                    focus: std::env::var_os("FILESPACE_COMMANDS").is_none(),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Cockpit - GPUI".into()),
+                        title: Some("Filespace - GPUI".into()),
                         appears_transparent: true,
                         ..Default::default()
                     }),
@@ -1677,12 +1677,12 @@ pub fn run() {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let view = cx.new(|cx| Cockpit::new(window, cx, start));
+                    let view = cx.new(|cx| Filespace::new(window, cx, start));
                     cx.new(|cx| gpui_component::Root::new(view, window, cx))
                 },
             )
-            .expect("open Cockpit GPUI window");
-            if std::env::var_os("COCKPIT_COMMANDS").is_none() {
+            .expect("open Filespace GPUI window");
+            if std::env::var_os("FILESPACE_COMMANDS").is_none() {
                 cx.activate(true);
             }
         });

@@ -21,7 +21,7 @@ impl Automation {
         !self.finished && !self.steps.is_empty()
     }
 }
-impl Cockpit {
+impl Filespace {
     pub(super) fn automate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.automation.finished {
             return;
@@ -116,7 +116,7 @@ impl Cockpit {
                 window.resize(size(px(w.parse().unwrap()), px(h.parse().unwrap())));
             }
         } else if step == "play" {
-            if std::env::var_os("COCKPIT_BENCHMARK").is_some() {
+            if std::env::var_os("FILESPACE_BENCHMARK").is_some() {
                 self.preview.volume(0.);
             }
             self.preview.set_playing(true);

@@ -147,7 +147,7 @@ pub fn decode_name(segment: &str) -> String {
 }
 
 /// Folders for downloads start with this.
-const DOWNLOADS: &str = "cockpit-web-";
+const DOWNLOADS: &str = "filespace-web-";
 
 /// Whether [`Client::fetch`] made this file. It goes away with the view, so nothing about it
 /// should stay on the disk.
@@ -363,7 +363,7 @@ fn agent() -> Result<ureq::Agent, String> {
         .build();
     Ok(ureq::Agent::config_builder()
         .tls_config(tls)
-        .user_agent(concat!("Cockpit/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Filespace/", env!("CARGO_PKG_VERSION")))
         // `Client::fetch` follows them, as far as the user agreed to.
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -384,7 +384,7 @@ fn explain(host: &str, error: ureq::Error) -> String {
             let detail = error.to_string();
             if detail.contains("certificate") {
                 format!(
-                    "{host} cannot prove who it is (its certificate is not valid), so Cockpit did not connect"
+                    "{host} cannot prove who it is (its certificate is not valid), so Filespace did not connect"
                 )
             } else {
                 format!("Cannot connect to {host}: {detail}")

@@ -443,7 +443,7 @@ pub struct Stream {
 
 impl Stream {
     fn new(song: Arc<Song>, bank: &bank::Bank, stop: Arc<AtomicBool>) -> Result<Self, String> {
-        let dir = dirs::cache_dir().map(|dir| dir.join("cockpit"));
+        let dir = dirs::cache_dir().map(|dir| dir.join("filespace"));
         Self::with_cache(song, bank, stop, dir.as_deref(), CACHE_BYTES)
     }
 

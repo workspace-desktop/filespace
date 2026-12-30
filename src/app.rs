@@ -64,7 +64,7 @@ pub struct Toast {
     pub error: bool,
 }
 
-pub struct CockpitApp {
+pub struct FilespaceApp {
     arrangements: Arrangements,
     arrangement_writer: arrangements::Writer,
     pub ws: Workspace,
@@ -136,7 +136,7 @@ pub struct CockpitApp {
     reported_ready: bool,
 }
 
-impl CockpitApp {
+impl FilespaceApp {
     /// Show a web address given on the command line.
     pub fn open_web(&mut self, address: crate::fs::web::Address) {
         self.actions.push(Action::OpenWeb(address));
@@ -192,7 +192,7 @@ impl CockpitApp {
         }
     }
 
-    pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> CockpitApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> FilespaceApp {
         let mut app = Self::new_with_context(cc.egui_ctx.clone(), start, true);
         app.native_dnd = crate::native_dnd::NativeDnd::new(cc);
         app
@@ -204,7 +204,7 @@ impl CockpitApp {
         ctx: egui::Context,
         start: Option<PathBuf>,
         egui_fonts: bool,
-    ) -> CockpitApp {
+    ) -> FilespaceApp {
         let (stores, cfg_loaded, user_loaded, session_loaded) =
             config::Stores::open(&config::config_dir());
         let mut cfg = cfg_loaded.value;
@@ -229,7 +229,7 @@ impl CockpitApp {
 
         let bg_channel = crossbeam_channel::unbounded();
         let failed_channel = crossbeam_channel::unbounded();
-        let mut app = CockpitApp {
+        let mut app = FilespaceApp {
             arrangement_writer: Default::default(),
             arrangements: arrangements::path()
                 .map(|p| Arrangements::load(&p))
@@ -238,7 +238,7 @@ impl CockpitApp {
             ops: OpService::new(ctx.clone()),
             diagnostics: Default::default(),
             assets: ui::assets::AssetCache::new(ctx.clone(), cfg.asset_cache_mb),
-            theme: Theme::cockpit_dark(),
+            theme: Theme::filespace_dark(),
             ws,
             cfg,
             user,
@@ -1560,7 +1560,7 @@ impl CockpitApp {
             }
             About => {
                 self.popup = Some(Popup::Dialog(Dialog::Message {
-                    title: format!("Cockpit {}", env!("CARGO_PKG_VERSION")),
+                    title: format!("Filespace {}", env!("CARGO_PKG_VERSION")),
                     message: "A fast, keyboard- and mouse-friendly file manager for Linux.\n\n\
                               Ctrl+L  GoTo a path · Ctrl+Shift+P  command palette · Ctrl+E  expand (search all subfolders)\n\
                               Space  Inspector · F2  rename (batch rename for several) · Ctrl+S / Ctrl+Shift+S  split\n\
@@ -2902,7 +2902,7 @@ impl CockpitApp {
         let mounts = std::mem::take(&mut self.mounts_cache);
         let mut sizes: (Option<f32>, Option<f32>) = (None, None);
         {
-            let CockpitApp {
+            let FilespaceApp {
                 ws,
                 cfg,
                 user,
@@ -3144,7 +3144,7 @@ impl CockpitApp {
     }
 
     /// Files dropped from another app onto `target`. The other app names the paths, so
-    /// Cockpit doesn't act on them silently: unless "When dropping files" is Copy, the Move /
+    /// Filespace doesn't act on them silently: unless "When dropping files" is Copy, the Move /
     /// Copy / Link menu (which shows where they come from) decides; Alt links. A move
     /// (`move_`: Shift, or the source negotiated Move) always asks. A held `offer` is finished
     /// only when the submitted local operation is Copy.
@@ -3360,12 +3360,12 @@ impl CockpitApp {
     }
 }
 
-impl eframe::App for CockpitApp {
+impl eframe::App for FilespaceApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let frame_start = Instant::now();
-        let _frame_timer = FrameTimer(frame_start, std::env::var_os("COCKPIT_TIMING").is_some());
-        if std::env::var_os("COCKPIT_DEBUG_REPAINT").is_some() {
+        let _frame_timer = FrameTimer(frame_start, std::env::var_os("FILESPACE_TIMING").is_some());
+        if std::env::var_os("FILESPACE_DEBUG_REPAINT").is_some() {
             let causes = ctx.repaint_causes();
             if !causes.is_empty() {
                 eprintln!("repaint: {causes:?}");
@@ -3578,12 +3578,12 @@ impl eframe::App for CockpitApp {
                 });
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        if !self.reported_ready && std::env::var_os("COCKPIT_TIMING").is_some() {
+        if !self.reported_ready && std::env::var_os("FILESPACE_TIMING").is_some() {
             let t = self.ws.tab();
             if t.listing.state == ScanState::Done && !t.visible_dirty {
                 self.reported_ready = true;
                 eprintln!(
-                    "cockpit: first listing drawn {:.1} ms after start ({} entries)",
+                    "filespace: first listing drawn {:.1} ms after start ({} entries)",
                     self.started.elapsed().as_secs_f64() * 1000.0,
                     t.listing.entries.len()
                 );
@@ -3602,7 +3602,7 @@ impl eframe::App for CockpitApp {
         }
 
         // only on change: every viewport command also schedules a repaint
-        let title = format!("{} — Cockpit", self.ws.tab().location.display());
+        let title = format!("{} — Filespace", self.ws.tab().location.display());
         if self.window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -3691,14 +3691,14 @@ struct DropMenu {
     offer: Option<crate::native_dnd::DropOffer>,
 }
 
-/// Logs slow frames (> 8 ms) when COCKPIT_TIMING is set.
+/// Logs slow frames (> 8 ms) when FILESPACE_TIMING is set.
 struct FrameTimer(Instant, bool);
 
 impl Drop for FrameTimer {
     fn drop(&mut self) {
         let ms = self.0.elapsed().as_secs_f64() * 1000.0;
         if self.1 && ms > 8.0 {
-            eprintln!("cockpit: slow frame {ms:.1} ms");
+            eprintln!("filespace: slow frame {ms:.1} ms");
         }
     }
 }

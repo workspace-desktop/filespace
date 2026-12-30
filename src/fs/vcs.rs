@@ -159,7 +159,7 @@ fn run(system: System, root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).trim_end().to_owned())
 }
 
-const GIT_EMPTY: &str = "COCKPIT_GIT_EMPTY";
+const GIT_EMPTY: &str = "FILESPACE_GIT_EMPTY";
 
 fn git_skips_lazy_fetch() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
@@ -215,7 +215,7 @@ fn git_safety_args(root: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Whether resolving `path` passes through /proc, whose `self` links lead elsewhere
-/// for Cockpit than for the command it runs (different working directory and pid).
+/// for Filespace than for the command it runs (different working directory and pid).
 fn via_proc(path: &Path) -> bool {
     use std::path::Component;
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
@@ -594,7 +594,7 @@ pub fn inspect(path: &Path, enabled: [bool; 4]) -> Option<Repository> {
             format!("{} status entries", status.lines().count())
         };
         repo.details = if system == System::Jj {
-            format!("Last snapshot only; live edits are not snapshotted by Cockpit.\n{status}")
+            format!("Last snapshot only; live edits are not snapshotted by Filespace.\n{status}")
         } else if status.is_empty() {
             "No pending changes or untracked files".into()
         } else {
@@ -644,7 +644,8 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new(name: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("cockpit-vcs-{name}-{}", std::process::id()));
+            let p =
+                std::env::temp_dir().join(format!("filespace-vcs-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&p).unwrap();
             Self(p)
         }
@@ -677,7 +678,7 @@ mod tests {
     #[test]
     fn broken_repository_is_not_reported_clean() {
         let f = Fixture::new("broken");
-        std::fs::write(f.0.join(".git"), "gitdir: /nonexistent/cockpit-fixture").unwrap();
+        std::fs::write(f.0.join(".git"), "gitdir: /nonexistent/filespace-fixture").unwrap();
         let repo = inspect(&f.0, [true, false, false, false]).unwrap();
         assert_eq!(repo.state, "Status unavailable");
         assert!(!repo.details.is_empty());

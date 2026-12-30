@@ -92,7 +92,7 @@ pub(super) fn comments(
         block.extend(value.to_be_bytes());
     }
     block.extend(picture);
-    let fd = unsafe { libc::memfd_create(c"cockpit-cover".as_ptr(), libc::MFD_CLOEXEC) };
+    let fd = unsafe { libc::memfd_create(c"filespace-cover".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error().to_string());
     }

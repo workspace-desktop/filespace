@@ -1,4 +1,4 @@
-# Contributing to Cockpit
+# Contributing to Filespace
 
 Bug reports, fixes and focused improvements are welcome.
 
@@ -23,7 +23,7 @@ reproduce CI (`cargo +1.95.0 check --locked --all-features --bins`).
 
 Integration tests use Git, Mercurial, Jujutsu and Breezy, plus available archive
 tools. CI installs these tools; locally, tests for missing optional tools may skip.
-To keep test state separate from your desktop profile, set `COCKPIT_CONFIG_DIR` and
+To keep test state separate from your desktop profile, set `FILESPACE_CONFIG_DIR` and
 the `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`
 variables to disposable directories.
 
@@ -53,10 +53,10 @@ weekly so new advisories are reported between code changes.
 - Describe what changed, why, and how you checked it. Include a screenshot for
   visible UI changes.
 - Anything that deletes, moves or overwrites files needs extra care: say how the
-  change preserves Cockpit's safety guarantees (see [Safety](README.md#safety)).
+  change preserves Filespace's safety guarantees (see [Safety](README.md#safety)).
 
 ## License
 
-Cockpit is licensed under the [Apache License 2.0](LICENSE). Unless you state
+Filespace is licensed under the [Apache License 2.0](LICENSE). Unless you state
 otherwise, any contribution you submit is licensed under the same terms, without
 additional conditions (Apache-2.0 §5).

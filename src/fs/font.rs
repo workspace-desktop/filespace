@@ -688,7 +688,7 @@ mod tests {
         table.extend([0xD8, 0]);
         with_table(b"name", table, 0)
     }
-    /// Cockpit reads the name itself.
+    /// Filespace reads the name itself.
     #[test]
     fn the_name_of_a_hostile_font_is_found_quickly() {
         let (family, style, glyphs) = describe(&fixture()).unwrap();
@@ -737,7 +737,7 @@ mod tests {
         table.extend([2, 0, 0, 0x40, 0]); // a color
         with_table(b"COLR", table, 0)
     }
-    /// This test would end with Cockpit if that drew the letters itself.
+    /// This test would end with Filespace if that drew the letters itself.
     #[test]
     fn only_a_font_in_its_own_size_is_a_specimen() {
         for (name, width, is_one) in [
@@ -752,7 +752,7 @@ mod tests {
     #[test]
     fn a_hostile_font_only_fails() {
         use crate::ui::preload::helper_pid;
-        const DIR: &str = "COCKPIT_TEST_FONTS";
+        const DIR: &str = "FILESPACE_TEST_FONTS";
         let Some(dir) = std::env::var_os(DIR).map(std::path::PathBuf::from) else {
             let tmp = tempfile::tempdir().unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -762,7 +762,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(DIR, tmp.path())
-                .env("COCKPIT_PRELOAD_HELPER", "1")
+                .env("FILESPACE_PRELOAD_HELPER", "1")
                 .status()
                 .unwrap();
             assert!(status.success());

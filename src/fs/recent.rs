@@ -186,7 +186,7 @@ mod tests {
     use super::*;
     #[test]
     fn recent_scan_excludes_directories_hidden_and_symlinks() {
-        let root = std::env::temp_dir().join(format!("cockpit-recent-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("filespace-recent-{}", std::process::id()));
         std::fs::create_dir_all(root.join("nested")).unwrap();
         std::fs::write(root.join("nested/fresh.txt"), "file").unwrap();
         std::fs::write(root.join(".hidden"), "hidden").unwrap();
@@ -226,7 +226,7 @@ mod filtering_tests {
     #[test]
     fn hidden_visibility_never_includes_application_storage_or_build_output() {
         let root =
-            std::env::temp_dir().join(format!("cockpit-recent-filter-{}", std::process::id()));
+            std::env::temp_dir().join(format!("filespace-recent-filter-{}", std::process::id()));
         let keep = [
             "Pictures/screenshot.png",
             "Documents/report.txt",

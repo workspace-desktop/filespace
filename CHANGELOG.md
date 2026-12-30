@@ -11,7 +11,7 @@ First public version (0.1.0), not yet tagged.
 
 - egui file manager for Linux: split panels with tabs, GoTo, command palette,
   flattened search (Expand), Recent and Starred collections, and session restore.
-- Cockpit's own folder icon in the desktop accent color, with nine fixed colors and the
+- Filespace's own folder icon in the desktop accent color, with nine fixed colors and the
   desktop theme's folder as options (Options → Appearance → Folder icons).
 - File icons in the style of the folder icon, for 26 kinds of files and 40 languages and
   formats, with the desktop theme's as an option.
@@ -21,7 +21,7 @@ First public version (0.1.0), not yet tagged.
 - Without rounded corners (Options → Appearance → Rounded corners), rows, buttons and
   selections are square as well.
 - Details, List, Icons, Tree and Columns views with per-folder view preferences.
-- `cockpit --select FILE…` opens the folder of a file with the file selected, for other programs that
+- `filespace --select FILE…` opens the folder of a file with the file selected, for other programs that
   show where something is. If the files are in several folders, each folder gets a tab.
 - Optional accent highlight for new and renamed entries in open folders, with a command-palette toggle.
 - Per-folder Manual sort with drag or keyboard reordering in Details, List and Icons.
@@ -40,7 +40,7 @@ First public version (0.1.0), not yet tagged.
   discovery of nearby and installed banks, and a built-in synth with percussion.
 - Media from the web in the Inspector: type an address in the location bar to play HLS
   streams, internet radio, cameras (RTSP), RTMP, SRT, UDP and RTP streams, video and audio, or
-  to show pictures, text and Markdown. Cockpit asks before connecting (Options → Layout →
+  to show pictures, text and Markdown. Filespace asks before connecting (Options → Layout →
   Media from the web), never connects just because a file is selected, and shows a globe
   while something comes from the web.
 - Song and channel lists (`.m3u`, `.m3u8`, `.pls`) show their entries in the Inspector, with
@@ -59,8 +59,8 @@ First public version (0.1.0), not yet tagged.
   exact re-encode.
 - **Keep view when switching files** setting (Options → Layout) preserving audio zoom/follow,
   image zoom/pan, and 3D camera state across file switches.
-- Isolated `cockpit-preload` and `cockpit-media` helper processes for content decoding,
-  preloading, and active media playback, keeping the main `cockpit` process lean and making
+- Isolated `filespace-cache` and `filespace-media` helper processes for content decoding,
+  preloading, and active media playback, keeping the main `filespace` process lean and making
   memory attribution clear in system monitors and the Performance overlay.
 - **Options → Cache & Preloading** tab with an editable **Keep max content in RAM** budget
   (dynamically scaling preload depth) and toggles for alternate audio views, neighboring
@@ -97,20 +97,20 @@ First public version (0.1.0), not yet tagged.
 - A copied file or folder gets its name once it is whole. A crash used to leave a part of it
   behind that looked finished. What a crash leaves under a temporary name is shown now.
 - On phones and cameras, a file no longer replaces another one without a question. A phone takes
-  `photo.jpg` and `Photo.jpg` for the same name, and Cockpit didn't know that: copying the second one
+  `photo.jpg` and `Photo.jpg` for the same name, and Filespace didn't know that: copying the second one
   there replaced the first, and renaming `photo.jpg` to `Photo.jpg` deleted it. Moving a file to another
   folder on the phone could replace one there, too, if it got another name on the way.
 - What is moved to a phone, or to a Windows share that GNOME shows as a folder, no longer stays on the
   computer as well, and copies there end without a warning for each file. Folders on a phone can be
   renamed if `gio` is installed. A phone keeps neither the permissions nor the dates of files. Archives
-  can't be extracted there, and Cockpit says so at once.
-- Overwrite works on phones and in GNOME's network folders. They have no Trash, so Cockpit asks about
+  can't be extracted there, and Filespace says so at once.
+- Overwrite works on phones and in GNOME's network folders. They have no Trash, so Filespace asks about
   deleting the old file for good.
 - Renaming or moving a file on a drive mounted with sshfs no longer leaves the old name there, too.
 - A link that is copied to a drive mounted with sshfs no longer changes the date of the file it leads
   to, one that leads nowhere can be moved there, and links on a Mac's drive can be renamed.
 - What another computer, or a program on the server, has just saved on a network drive no longer gets
-  lost when Cockpit gives that file another name, moves it to another drive, or replaces or deletes it
+  lost when Filespace gives that file another name, moves it to another drive, or replaces or deletes it
   for good.
 - Moving a file over another one on a Samba share, or exchanging the names of two there, no longer
   hides it from Windows.
@@ -156,12 +156,12 @@ First public version (0.1.0), not yet tagged.
 - A RAR archive behind a program that extracts it only goes to `unrar` or 7-Zip now, like the others.
   `bsdtar` doesn't compare its checksums.
 - One wrong bit can make the name of a file in a ZIP that of another one. The programs then replaced
-  one of them with the other and didn't mention it. Cockpit compares the two places that have the
+  one of them with the other and didn't mention it. Filespace compares the two places that have the
   name, and takes the program for which no file is lost, or says that the ZIP is damaged.
 - Some programs change the names in a ZIP: `bsdtar` makes `a/b` of `a\b`, for example, and `unzip`
   makes `a` of `a;1`. If two files had the same name then, one of them was gone. Another program
   extracts such a ZIP now, and also one with a file that a program would take for a folder or for the
-  name of a drive. And Cockpit counts what came out: if a file is missing, that is an error.
+  name of a drive. And Filespace counts what came out: if a file is missing, that is an error.
 - A ZIP is an error if `unzip` made an empty file because it doesn't know how that one is compressed,
   or made a path shorter because it was too long. It only calls that a warning.
 - A ZIP with more than 3.5 million files and folders isn't extracted, as the list of them would fill
@@ -201,7 +201,7 @@ First public version (0.1.0), not yet tagged.
   panels too. The columns next to it change, and the others keep their width.
 - The edges of the sidebar, the Inspector and its properties can be dragged from both sides,
   and the sidebar and Inspector sizes in Options take effect.
-- A hostile font can no longer end Cockpit: the preview helper draws its letters, as it does with
+- A hostile font can no longer end Filespace: the preview helper draws its letters, as it does with
   pictures. Half-transparent parts of previews are no longer too dark.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - In a list of a Markdown file, each paragraph starts on a new line, and what comes after a code block
@@ -214,8 +214,8 @@ First public version (0.1.0), not yet tagged.
   copy their paths. Before, only the menu did.
 - While a dialog is open, the keys are for the dialog. Escape closes it instead of clearing the
   selection behind it, and a question that comes up by itself no longer finishes a half-typed name.
-- A damaged `file://` address on the command line no longer ends Cockpit.
-- On a Workspace desktop whose windows are light, Cockpit is light as well.
+- A damaged `file://` address on the command line no longer ends Filespace.
+- On a Workspace desktop whose windows are light, Filespace is light as well.
 - In a narrow panel, the buttons above and below the files no longer cover each other. Those that
   don't fit are left out; the view button and the panel menu are always there.
 - In a narrow path bar, Home shrinks to its icon before the names of folders are cut off.

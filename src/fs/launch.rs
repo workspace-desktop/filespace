@@ -164,7 +164,7 @@ fn looks_like_text(path: &Path) -> bool {
     head_of(path, 1 << 16).is_some_and(|head| is_utf8(&head) || head.iter().all(usual))
 }
 
-/// What Cockpit runs itself instead of looking for an application: `*.AppImage` (any case), and
+/// What Filespace runs itself instead of looking for an application: `*.AppImage` (any case), and
 /// compiled programs whose name doesn't claim to be another kind of file. (A program called
 /// `photo.jpg` opens like any `.jpg`. For scripts see [`is_script`].)
 fn is_program(path: &Path) -> bool {
@@ -368,7 +368,7 @@ fn parse_launcher(text: &str, path: &Path) -> Option<Launcher> {
 fn run_open_file(f: &std::fs::File, path: &Path) -> Result<(), String> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
-    // above the standard descriptors, which the spawn points at /dev/null (if Cockpit was
+    // above the standard descriptors, which the spawn points at /dev/null (if Filespace was
     // started with one closed, the file itself could have been opened as 0, 1 or 2)
     // SAFETY: F_DUPFD_CLOEXEC on a valid descriptor returns a new one we own
     let dup = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
@@ -649,7 +649,7 @@ pub fn open_in_app(path: &Path, failed: impl FnOnce(String) + Send + 'static) {
 
 /// `xdg-open` has the desktop open a file, but only the desktops it knows. On others it tries just
 /// the applications for the very type, without a terminal if they need one, and then the web
-/// browser. So Cockpit looks for the application there, and for launchers on all of them.
+/// browser. So Filespace looks for the application there, and for launchers on all of them.
 fn find_and_open(path: &Path) -> Result<(), String> {
     let launcher = may_be_launcher(path);
     if desktop_opens_files() && !launcher {
@@ -916,7 +916,7 @@ fn terminal_template_argv(configured: &str, dir: &Path) -> Result<Vec<OsString>,
         .collect())
 }
 
-/// Start a new Cockpit process showing `dir`.
+/// Start a new Filespace process showing `dir`.
 pub fn new_window(dir: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
@@ -1075,7 +1075,7 @@ fn term_kind(prog: &str) -> TermKind {
     }
 }
 
-/// The shell for Cockpit's own scripts. Never looked for in $PATH, which can lead into the folder that a
+/// The shell for Filespace's own scripts. Never looked for in $PATH, which can lead into the folder that a
 /// command runs in.
 const SH: &str = "/bin/sh";
 
@@ -1234,7 +1234,7 @@ fn find_terminal() -> Option<Terminal> {
 }
 
 /// The terminal to run a command in: that of the user's template (see [`open_terminal`]) if it is one
-/// Cockpit knows to hand a command to, or else the one found.
+/// Filespace knows to hand a command to, or else the one found.
 fn command_terminal(own: &str) -> Option<Terminal> {
     let own = split_command(own).ok().and_then(|v| v.into_iter().next());
     let own = own.and_then(|own| {
@@ -2038,7 +2038,7 @@ fn look_for(programs: &[Program]) -> Option<HashMap<Program, bool>> {
     let asked = Mutex::new(asked.into_iter());
     let there = move |_: &Path| {
         let (folder, name) = lock(&asked).next()?;
-        // (it starts in Cockpit's own if that one isn't there)
+        // (it starts in Filespace's own if that one isn't there)
         let folder = Some(folder).filter(|folder| folder.is_dir());
         find_from(&folder.unwrap_or_default(), &name)
     };
@@ -2235,7 +2235,7 @@ fn load_mimeapps(files: &[PathBuf], aliases: &HashMap<String, String>) -> MimeAp
     ma
 }
 
-/// Many types have several names. Like the desktops, Cockpit takes them all for the same.
+/// Many types have several names. Like the desktops, Filespace takes them all for the same.
 fn real_type(aliases: &HashMap<String, String>, mime: &str) -> String {
     // (desktops know the type that [`mime_of`] gives shell scripts only by its other names)
     let known = match mime {
@@ -2482,9 +2482,9 @@ mod tests {
         [
             "/tmp/it's here.txt",
             "/tmp/say \"hi\".txt",
-            "/tmp/a; touch /tmp/cockpit-pwned; .txt",
-            "/tmp/$(touch /tmp/cockpit-pwned).txt",
-            "/tmp/`touch /tmp/cockpit-pwned`.txt",
+            "/tmp/a; touch /tmp/filespace-pwned; .txt",
+            "/tmp/$(touch /tmp/filespace-pwned).txt",
+            "/tmp/`touch /tmp/filespace-pwned`.txt",
             "/tmp/line\nbreak.txt",
             "/tmp/$HOME & | > < * ? \\ ~.txt",
         ]
@@ -2550,7 +2550,7 @@ mod tests {
                 );
             }
         }
-        assert!(!Path::new("/tmp/cockpit-pwned").exists());
+        assert!(!Path::new("/tmp/filespace-pwned").exists());
     }
 
     #[test]
@@ -2631,7 +2631,7 @@ mod tests {
 
     #[test]
     fn special_files_are_not_opened() {
-        let d = std::env::temp_dir().join(format!("cockpit-fifo-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("filespace-fifo-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let fifo = d.join("pipe");
         let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
@@ -2955,7 +2955,7 @@ mod tests {
 
     #[test]
     fn executable_appimage_runs_directly_with_literal_path_and_parent_cwd() {
-        let dir = std::env::temp_dir().join(format!("cockpit-appimage-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-appimage-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let app = dir.join(OsStr::from_bytes(
             b"My app $(not-a-command); 'caf\xe9'.aPpImAgE",
@@ -3061,7 +3061,7 @@ mod tests {
     fn programs_are_told_by_name_and_contents() {
         const NOW: Option<u64> = Some(1);
         const NOW_PIE: Option<u64> = Some(0x0800_0001);
-        let dir = std::env::temp_dir().join(format!("cockpit-programs-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-programs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let program = |name: &str, bytes: &[u8]| {
             let path = dir.join(name);
@@ -3435,7 +3435,7 @@ mod tests {
 
     #[test]
     fn a_terminal_never_waits_for_a_drive_that_is_gone() {
-        const DIR: &str = "COCKPIT_TEST_TERMINAL";
+        const DIR: &str = "FILESPACE_TEST_TERMINAL";
         if let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) {
             let start = std::time::Instant::now();
             let terminal = Terminal {
@@ -3466,7 +3466,7 @@ mod tests {
 
     #[test]
     fn a_terminal_is_the_one_that_was_found_and_a_launcher_runs_in_the_folder_shown() {
-        const DIR: &str = "COCKPIT_TEST_RELATIVE_TERMINAL";
+        const DIR: &str = "FILESPACE_TEST_RELATIVE_TERMINAL";
         if let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) {
             let kitty = dir.join("tools/kitty").to_str().unwrap().to_owned();
             for own in ["./tools/kitty", "kitty", "kitty {dir}"] {
@@ -3887,7 +3887,7 @@ mod tests {
 
     #[test]
     fn program_approval_is_per_file_identity() {
-        let dir = std::env::temp_dir().join(format!("cockpit-approve-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-approve-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let app = dir.join("tool.AppImage");
         std::fs::write(&app, "#!/bin/sh\n").unwrap();
@@ -3914,7 +3914,7 @@ mod tests {
             approved
         );
 
-        // A path that JSON can't hold counts until Cockpit is closed; the others are still saved.
+        // A path that JSON can't hold counts until Filespace is closed; the others are still saved.
         let mut odd = approved.clone();
         let other = program(ProgramStamp {
             path: dir.join(OsStr::from_bytes(b"caf\xe9.AppImage")),
@@ -4023,7 +4023,7 @@ mod tests {
 
     #[test]
     fn mime_detection() {
-        let d = std::env::temp_dir().join(format!("cockpit-mime-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("filespace-mime-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         assert_eq!(mime_of(&d), "inode/directory");
         std::fs::write(d.join("a.png"), b"\x89PNG").unwrap();

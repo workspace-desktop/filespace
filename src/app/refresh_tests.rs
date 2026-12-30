@@ -2,7 +2,7 @@ use super::*;
 use std::os::unix::ffi::OsStrExt;
 use std::{fs, process::Command};
 
-fn until(app: &mut CockpitApp, ready: impl Fn(&CockpitApp) -> bool) {
+fn until(app: &mut FilespaceApp, ready: impl Fn(&FilespaceApp) -> bool) {
     let start = Instant::now();
     loop {
         app.process_events();
@@ -34,7 +34,7 @@ fn released(mut events: Vec<egui::Event>) -> Vec<egui::Event> {
 
 #[test]
 fn typing_while_a_free_placement_folder_shrinks() {
-    const PROFILE: &str = "COCKPIT_TEST_FREE_TYPING";
+    const PROFILE: &str = "FILESPACE_TEST_FREE_TYPING";
     let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -49,7 +49,7 @@ fn typing_while_a_free_placement_folder_shrinks() {
             .env("XDG_DATA_HOME", tmp.path().join("data"))
             .env("XDG_CACHE_HOME", tmp.path().join("cache"))
             .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
             .status()
             .unwrap();
         assert!(status.success());
@@ -62,7 +62,7 @@ fn typing_while_a_free_placement_folder_shrinks() {
         fs::write(dir.join(name), "x").unwrap();
     }
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
     let prefs = &mut app.ws.tab_mut().prefs;
     prefs.mode = crate::model::ViewMode::Grid;
     prefs.free_placement = true;
@@ -96,10 +96,10 @@ fn typing_while_a_free_placement_folder_shrinks() {
     }
 }
 
-/// `cockpit --select FILE…`: each file is selected in the folder that it is in.
+/// `filespace --select FILE…`: each file is selected in the folder that it is in.
 #[test]
 fn files_are_selected_at_the_start() {
-    const PROFILE: &str = "COCKPIT_TEST_SELECT_AT_START";
+    const PROFILE: &str = "FILESPACE_TEST_SELECT_AT_START";
     let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -114,7 +114,7 @@ fn files_are_selected_at_the_start() {
             .env("XDG_DATA_HOME", tmp.path().join("data"))
             .env("XDG_CACHE_HOME", tmp.path().join("cache"))
             .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
             .status()
             .unwrap();
         assert!(status.success());
@@ -150,7 +150,7 @@ fn files_are_selected_at_the_start() {
     let start = crate::launch_args::Start::new(args.concat().into_iter());
     assert_eq!(start.folder.as_ref(), Some(&one));
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), start.folder, false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), start.folder, false);
     app.select_at_start(start.select);
     until(&mut app, |a| {
         a.ws.all_tabs().all(|t| t.pending_select.is_empty())
@@ -184,7 +184,7 @@ fn files_are_selected_at_the_start() {
     assert!(app.user.recents.is_empty());
 
     // a slow folder doesn't change what the user has selected meanwhile, there or in another folder
-    let ask_for = |app: &mut CockpitApp, file: &Path| {
+    let ask_for = |app: &mut FilespaceApp, file: &Path| {
         app.select_at_start(vec![file.into()]);
         let panel = app.ws.focused_panel_mut();
         panel.active = panel.tabs.len() - 1;
@@ -213,7 +213,7 @@ fn files_are_selected_at_the_start() {
     app.cfg.show_inspector = false;
     let mut time = 0.;
     // whether it is on the screen after these events, and as long as the order still changes for so many frames
-    let mut frames = |app: &mut CockpitApp, count, height, mut events| {
+    let mut frames = |app: &mut FilespaceApp, count, height, mut events| {
         let (mut last_gen, mut same, mut is_there) = (0, 0, false);
         while same < count {
             time += 0.02;
@@ -240,12 +240,12 @@ fn files_are_selected_at_the_start() {
         }
         is_there
     };
-    let sort = |app: &mut CockpitApp, key, ascending| {
+    let sort = |app: &mut FilespaceApp, key, ascending| {
         let tab = app.ws.tab_mut();
         tab.prefs.sort = crate::model::SortSpec { key, ascending };
         tab.visible_dirty = true;
     };
-    let place = |app: &CockpitApp| {
+    let place = |app: &FilespaceApp| {
         let tab = app.ws.tab();
         let is_it = |i: &usize| tab.listing.entries[*i].name == "n199";
         tab.visible.order.iter().position(is_it).unwrap()
@@ -347,7 +347,7 @@ fn files_are_selected_at_the_start() {
 /// Themes of the Workspace desktop in the whole window.
 #[test]
 fn borders_are_where_a_theme_has_them() {
-    const PROFILE: &str = "COCKPIT_TEST_THEME_BORDERS";
+    const PROFILE: &str = "FILESPACE_TEST_THEME_BORDERS";
     let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -362,17 +362,17 @@ fn borders_are_where_a_theme_has_them() {
             .env("XDG_DATA_HOME", tmp.path().join("data"))
             .env("XDG_CACHE_HOME", tmp.path().join("cache"))
             .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
             .status()
             .unwrap();
         assert!(status.success());
         return;
     };
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(profile), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(profile), false);
     let size = egui::vec2(1100.0, 650.0);
     let mut time = 0.0;
-    let mut draw = |app: &mut CockpitApp| {
+    let mut draw = |app: &mut FilespaceApp| {
         time += 1.0;
         let input = egui::RawInput {
             time: Some(time),
@@ -471,7 +471,7 @@ fn borders_are_where_a_theme_has_them() {
 fn watched_and_owned_changes_preserve_open_views() {
     // The controller normally reads the desktop profile. Isolate that initialization
     // in a child test process, without mutating the parallel test runner's environment.
-    const PROFILE: &str = "COCKPIT_TEST_OPEN_VIEWS";
+    const PROFILE: &str = "FILESPACE_TEST_OPEN_VIEWS";
     let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -486,7 +486,7 @@ fn watched_and_owned_changes_preserve_open_views() {
             .env("XDG_DATA_HOME", tmp.path().join("data"))
             .env("XDG_CACHE_HOME", tmp.path().join("cache"))
             .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
             .status()
             .unwrap();
         assert!(status.success());
@@ -500,7 +500,7 @@ fn watched_and_owned_changes_preserve_open_views() {
     fs::create_dir_all(&sub).unwrap();
     fs::write(&keep, "old").unwrap();
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
     app.egui_fonts = true; // exercise egui's arrival tracking without a window
     let first = app.ws.tab().id;
     let prefs = app.ws.tab().prefs.clone();
@@ -534,7 +534,7 @@ fn watched_and_owned_changes_preserve_open_views() {
     });
     tree.scroll_to_cursor = false;
     crate::ui::install_fonts(&ctx);
-    let frame = |app: &mut CockpitApp| {
+    let frame = |app: &mut FilespaceApp| {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -602,12 +602,12 @@ fn watched_and_owned_changes_preserve_open_views() {
     // The column of `dir` may still be loading, and what a first load finds is not new. A
     // refresh replaces that load, so both files below count as arrivals however late it is.
     app.refresh_tab(first);
-    let in_root = dir.join("from-cockpit.txt");
+    let in_root = dir.join("from-filespace.txt");
     app.execute(
         &ctx,
         Action::CreateFile {
             dir: dir.clone(),
-            name: "from-cockpit.txt".into(),
+            name: "from-filespace.txt".into(),
         },
     );
     let nested = sub.join("nested.txt");
@@ -764,7 +764,7 @@ fn watched_and_owned_changes_preserve_open_views() {
 /// opened is meant, even if both keys arrive at once because the window was busy.
 #[test]
 fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
-    const PROFILE: &str = "COCKPIT_TEST_CLIPBOARD_KEYS";
+    const PROFILE: &str = "FILESPACE_TEST_CLIPBOARD_KEYS";
     let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -779,7 +779,7 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
             .env("XDG_DATA_HOME", tmp.path().join("data"))
             .env("XDG_CACHE_HOME", tmp.path().join("cache"))
             .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
             .status()
             .unwrap();
         assert!(status.success());
@@ -794,7 +794,7 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     fs::write(to.join("here"), "x").unwrap();
     let ctx = egui::Context::default();
     crate::ui::install_fonts(&ctx);
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(to.clone()), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(to.clone()), false);
     app.egui_fonts = true;
     until(&mut app, |a| a.ws.tab().visible.order.len() == 1);
     app.bindings = app.cfg.keymap.bindings();
@@ -809,7 +809,7 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
     let paste = key(egui::Key::V, ctrl);
     let none = egui::Modifiers::NONE;
-    let frame = |app: &mut CockpitApp, events: Vec<egui::Event>| {
+    let frame = |app: &mut FilespaceApp, events: Vec<egui::Event>| {
         let events = released(events);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -902,7 +902,7 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     let copy = released(vec![key(egui::Key::C, ctrl), egui::Event::Copy]);
     for arrow in [false, true] {
         let at = std::cell::Cell::new(egui::Pos2::ZERO);
-        let run = |app: &mut CockpitApp, events: Vec<egui::Event>| {
+        let run = |app: &mut FilespaceApp, events: Vec<egui::Event>| {
             let input = egui::RawInput {
                 events,
                 ..Default::default()
@@ -958,7 +958,7 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
 
 #[test]
 fn keys_are_for_the_dialog_in_front() {
-    const PROFILE: &str = "COCKPIT_TEST_DIALOG_KEYS";
+    const PROFILE: &str = "FILESPACE_TEST_DIALOG_KEYS";
     let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -973,7 +973,7 @@ fn keys_are_for_the_dialog_in_front() {
             .env("XDG_DATA_HOME", tmp.path().join("data"))
             .env("XDG_CACHE_HOME", tmp.path().join("cache"))
             .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
             .status()
             .unwrap();
         assert!(status.success());
@@ -988,7 +988,7 @@ fn keys_are_for_the_dialog_in_front() {
     }
     let [first, second, .., last] = files;
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir), false);
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir), false);
     until(&mut app, |a| a.ws.tab().visible.order.len() == 9);
     app.egui_fonts = true;
     crate::ui::install_fonts(&ctx);
@@ -1003,7 +1003,7 @@ fn keys_are_for_the_dialog_in_front() {
     let passes = std::cell::Cell::new(1);
     // (is it this window that has the keyboard?)
     let focused = std::cell::Cell::new(true);
-    let keys = |app: &mut CockpitApp, events: Vec<egui::Event>| {
+    let keys = |app: &mut FilespaceApp, events: Vec<egui::Event>| {
         let input = egui::RawInput {
             screen_rect: Some(screen.get()),
             focused: focused.get(),
@@ -1023,7 +1023,7 @@ fn keys_are_for_the_dialog_in_front() {
         std::mem::take(&mut app.actions)
     };
     let frame =
-        |app: &mut CockpitApp, event: Option<egui::Event>| keys(app, event.into_iter().collect());
+        |app: &mut FilespaceApp, event: Option<egui::Event>| keys(app, event.into_iter().collect());
     let press = |key| egui::Event::Key {
         key,
         physical_key: None,
@@ -1037,12 +1037,12 @@ fn keys_are_for_the_dialog_in_front() {
             message: String::new(),
         }))
     };
-    let open = |app: &mut CockpitApp| {
+    let open = |app: &mut FilespaceApp| {
         app.popup = message();
         frame(app, None);
         assert!(frame(app, None).is_empty());
     };
-    let close = |app: &mut CockpitApp| {
+    let close = |app: &mut FilespaceApp| {
         assert!(frame(app, Some(press(Key::Escape))).is_empty());
         assert!(app.popup.is_none(), "Escape closes the dialog");
         frame(app, None);
@@ -1079,7 +1079,7 @@ fn keys_are_for_the_dialog_in_front() {
     assert_eq!(renamed[..], [(second, "new.txt".to_string())]);
 
     // nor do its Escape and Enter close the path field or go there
-    let path = |app: &CockpitApp| app.ws.tab().location_edit.clone().unwrap_or_default().0;
+    let path = |app: &FilespaceApp| app.ws.tab().location_edit.clone().unwrap_or_default().0;
     app.ws.tab_mut().location_edit = Some(("/".into(), true));
     frame(&mut app, None);
     frame(&mut app, text("/tm"));
@@ -1692,7 +1692,7 @@ fn keys_are_for_the_dialog_in_front() {
 /// questions of a running job.
 #[test]
 fn offers_to_delete_wait_and_need_a_click() {
-    const PROFILE: &str = "COCKPIT_TEST_OFFERS";
+    const PROFILE: &str = "FILESPACE_TEST_OFFERS";
     let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -1707,7 +1707,7 @@ fn offers_to_delete_wait_and_need_a_click() {
             .env("XDG_DATA_HOME", tmp.path().join("data"))
             .env("XDG_CACHE_HOME", tmp.path().join("cache"))
             .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
             .status()
             .unwrap();
         assert!(status.success());
@@ -1715,8 +1715,8 @@ fn offers_to_delete_wait_and_need_a_click() {
     };
 
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(profile.clone()), false);
-    let offered = |app: &CockpitApp| match &app.popup {
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(profile.clone()), false);
+    let offered = |app: &FilespaceApp| match &app.popup {
         Some(Popup::Dialog(Dialog::Confirm {
             then: Action::DeletePaths(s),
             enter: false,
@@ -1746,7 +1746,7 @@ fn offers_to_delete_wait_and_need_a_click() {
     app.bindings = app.cfg.keymap.bindings();
     let mut time = 0.;
     // draws the app; returns the actions and where which text is
-    let mut frame = |app: &mut CockpitApp, wait: f64, event: Option<egui::Event>| {
+    let mut frame = |app: &mut FilespaceApp, wait: f64, event: Option<egui::Event>| {
         time += wait;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -1810,7 +1810,7 @@ fn offers_to_delete_wait_and_need_a_click() {
         sources: names.map(|name| src.join(name)).to_vec(),
         dest_dir: dst.clone(),
     });
-    let asked = |app: &CockpitApp, about: Option<&str>| {
+    let asked = |app: &FilespaceApp, about: Option<&str>| {
         let start = Instant::now();
         loop {
             let jobs = app.ops.jobs();
@@ -1933,7 +1933,7 @@ fn clicks_count_only_in_the_folder_they_were_in() {
 #[test]
 fn a_double_click_opens_a_file_in_any_column() {
     use egui::{Event, Pos2};
-    const PROFILE: &str = "COCKPIT_TEST_COLUMNS";
+    const PROFILE: &str = "FILESPACE_TEST_COLUMNS";
     let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -1948,7 +1948,7 @@ fn a_double_click_opens_a_file_in_any_column() {
             .env("XDG_DATA_HOME", tmp.path().join("data"))
             .env("XDG_CACHE_HOME", tmp.path().join("cache"))
             .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
             .status()
             .unwrap();
         assert!(status.success());
@@ -1966,7 +1966,7 @@ fn a_double_click_opens_a_file_in_any_column() {
     crate::ui::install_fonts(&ctx);
     let mut time = 0.;
     // draws the app; returns the files that are to be opened, and where which text is
-    let mut frame = |app: &mut CockpitApp, wait: f64, events: Vec<Event>| {
+    let mut frame = |app: &mut FilespaceApp, wait: f64, events: Vec<Event>| {
         time += wait;
         let size = egui::vec2(1100.0, 650.0);
         let input = egui::RawInput {
@@ -2010,12 +2010,12 @@ fn a_double_click_opens_a_file_in_any_column() {
     };
     // a file in the folder that is selected in the current one, and one beside the current folder
     for (file, current) in [(&below, &dir), (&above, &inner)] {
-        let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
+        let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
         app.egui_fonts = true;
         app.cfg.show_inspector = false;
         app.cfg.show_sidebar = false;
         app.ws.tab_mut().prefs.mode = crate::model::ViewMode::Columns;
-        let mut find = |app: &mut CockpitApp, text: &str| {
+        let mut find = |app: &mut FilespaceApp, text: &str| {
             let start = Instant::now();
             loop {
                 let (_, texts) = frame(app, 0.05, vec![]);

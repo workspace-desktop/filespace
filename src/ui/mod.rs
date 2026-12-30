@@ -604,7 +604,7 @@ impl Shared<'_> {
     pub fn run(&mut self, id: CommandId) {
         self.actions.push(Action::Run(id));
     }
-    /// Drop files dragged inside Cockpit into `dest_dir`: modifiers or the "When dropping files"
+    /// Drop files dragged inside Filespace into `dest_dir`: modifiers or the "When dropping files"
     /// option pick the operation, otherwise a Move / Copy / Link menu opens at the pointer.
     pub fn drop_paths(
         &mut self,
@@ -682,12 +682,12 @@ fn navigated_tab_rejects_drop_on_old_chip() {
 
 /// Visible tab chips recorded by the last paint pass.
 pub fn drop_tab_id() -> egui::Id {
-    egui::Id::new("cockpit_tab_under_pointer")
+    egui::Id::new("filespace_tab_under_pointer")
 }
 
 /// egui temp-memory key holding a panel's on-screen rect (set by `workspace_view`).
 pub fn panel_rect_id(panel: PanelId) -> egui::Id {
-    egui::Id::new(("cockpit_panel_rect", panel))
+    egui::Id::new(("filespace_panel_rect", panel))
 }
 
 /// Payload for dragging a tab (egui `dnd_set_drag_payload`).

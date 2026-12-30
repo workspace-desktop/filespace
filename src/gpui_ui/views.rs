@@ -39,7 +39,7 @@ fn rows(
     }
     rows
 }
-impl Cockpit {
+impl Filespace {
     pub(super) fn files(
         &mut self,
         id: PanelId,

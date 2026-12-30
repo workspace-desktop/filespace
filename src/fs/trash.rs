@@ -485,7 +485,7 @@ pub(super) fn mount_points() -> io::Result<Vec<PathBuf>> {
         .collect();
     // (scripts/file-safety-test.sh must not touch the real drives)
     #[cfg(test)]
-    if let Some(root) = std::env::var_os("COCKPIT_FILE_TEST") {
+    if let Some(root) = std::env::var_os("FILESPACE_FILE_TEST") {
         v.retain(|dir| dir.starts_with(&root));
     }
     v.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
@@ -979,7 +979,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let d =
-            std::env::temp_dir().join(format!("cockpit-trash-{tag}-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("filespace-trash-{tag}-{}-{n}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         d
     }
@@ -1638,7 +1638,7 @@ mod tests {
         // another file system than the chosen trash (EXDEV): refused, not copied
         let shm = Path::new("/dev/shm");
         if shm.is_dir() && fs::metadata(shm).unwrap().dev() != fs::metadata(&base).unwrap().dev() {
-            let other = shm.join(format!("cockpit-trash-put-{}", std::process::id()));
+            let other = shm.join(format!("filespace-trash-put-{}", std::process::id()));
             fs::create_dir_all(other.join("tree")).unwrap();
             fs::write(other.join("tree/x"), "x").unwrap();
             assert!(!can_put_with(

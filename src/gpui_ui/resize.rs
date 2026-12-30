@@ -10,7 +10,7 @@ pub(super) enum Resize {
         initial: f32,
     },
 }
-impl Cockpit {
+impl Filespace {
     pub(super) fn resizing(
         &mut self,
         event: &MouseMoveEvent,

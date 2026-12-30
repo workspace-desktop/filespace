@@ -978,7 +978,7 @@ pub(crate) fn test_module_xm(title: &str) -> Vec<u8> {
     let mut out = b"Extended Module: ".to_vec();
     out.extend(padded(title, 20, b' '));
     out.push(0x1A);
-    out.extend(padded("cockpit test", 20, b' '));
+    out.extend(padded("filespace test", 20, b' '));
     out.extend(0x0104u16.to_le_bytes());
     out.extend(276u32.to_le_bytes());
     let orders = [0u8, 1, 0];
@@ -1051,7 +1051,7 @@ mod tests {
         let info = stream.info();
         assert_eq!(info.title, "night bus");
         assert!(info.format.contains("FastTracker"), "{}", info.format);
-        assert_eq!(info.tracker, "cockpit test");
+        assert_eq!(info.tracker, "filespace test");
         assert_eq!((info.channels, info.patterns), (8, 2));
         assert_eq!(info.orders, [Some(0), Some(1), Some(0)]);
         assert!(info.volume_column);
@@ -1107,7 +1107,7 @@ mod tests {
 
     fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "cockpit-tracker-{}-{:?}",
+            "filespace-tracker-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

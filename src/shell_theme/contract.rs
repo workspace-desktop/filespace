@@ -3,7 +3,7 @@
 //! and a part of CSS.
 //!
 //! [`Contract::look`] is what a theme makes of one part: its colors, gradients, borders,
-//! corners and shadows. Sizes, fonts and transitions stay Cockpit's own, and as in Workspace,
+//! corners and shadows. Sizes, fonts and transitions stay Filespace's own, and as in Workspace,
 //! whatever can not be read is left out without breaking the rest.
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -259,7 +259,7 @@ struct Compound {
     classes: Vec<String>,
     states: Vec<String>,
     not: Vec<Compound>,
-    /// It has something that no part of Cockpit has, such as an id.
+    /// It has something that no part of Filespace has, such as an id.
     never: bool,
 }
 

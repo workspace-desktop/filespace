@@ -129,9 +129,9 @@ def run(binary, folder, names, output, args):
     (output / "workload.json").write_text(json.dumps({"commands": commands, "phases": phases}, indent=2))
     if args.dry_run:
         return None
-    env = dict(os.environ, COCKPIT_CONFIG_DIR=str(config), COCKPIT_COMMANDS="",
-               COCKPIT_COMMANDS_JSON=json.dumps(commands), COCKPIT_BENCHMARK="1")
-    for key in ("COCKPIT_SCREENSHOT", "COCKPIT_EXIT", "COCKPIT_TIMING"):
+    env = dict(os.environ, FILESPACE_CONFIG_DIR=str(config), FILESPACE_COMMANDS="",
+               FILESPACE_COMMANDS_JSON=json.dumps(commands), FILESPACE_BENCHMARK="1")
+    for key in ("FILESPACE_SCREENSHOT", "FILESPACE_EXIT", "FILESPACE_TIMING"):
         env.pop(key, None)
     samples, marks = [], {}
     with (output / "app.log").open("w") as log, (output / "samples.jsonl").open("w") as raw:
@@ -174,8 +174,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--music", type=Path, default=Path.home() / "Music", help="Folder of audio files")
     p.add_argument("--videos", type=Path, default=Path.home(), help="Direct video files in this folder")
-    p.add_argument("--egui", type=Path, default=Path("target/release/cockpit"))
-    p.add_argument("--gpui", type=Path, default=Path("target/release/cockpit-gpui"))
+    p.add_argument("--egui", type=Path, default=Path("target/release/filespace"))
+    p.add_argument("--gpui", type=Path, default=Path("target/release/filespace-gpui"))
     p.add_argument("--trials", type=int, default=3)
     p.add_argument("--cycles", type=int, default=3)
     p.add_argument("--files", type=int, default=12)
@@ -187,7 +187,7 @@ def main():
     args = p.parse_args()
     if min(args.trials, args.cycles, args.files, args.dwell_ms) < 1 or args.interval <= 0 or not args.recovery or args.recovery != sorted(set(args.recovery)) or args.recovery[0] < 1:
         p.error("counts must be positive; recovery times must be positive and strictly increasing")
-    output = (args.output or Path(tempfile.mkdtemp(prefix="cockpit-media-benchmark-"))).resolve()
+    output = (args.output or Path(tempfile.mkdtemp(prefix="filespace-media-benchmark-"))).resolve()
     output.mkdir(parents=True, exist_ok=True)
     cases = []
     for label, folder, extensions in [("music", args.music, AUDIO), ("videos", args.videos, VIDEO)]:

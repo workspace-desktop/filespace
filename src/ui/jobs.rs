@@ -57,7 +57,7 @@ pub fn show(ctx: &egui::Context, ops: &mut OpService, theme: &Theme) {
         .collect();
     let hidden = jobs.len().saturating_sub(MAX_CARDS);
 
-    egui::Area::new(Id::new("cockpit-jobs"))
+    egui::Area::new(Id::new("filespace-jobs"))
         .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-12.0, -40.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {

@@ -424,10 +424,10 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
 
     let just_opened = std::mem::replace(&mut state.just_opened, false);
     if std::mem::take(&mut state.cursor_to_end) {
-        palette::set_text_cursor(ctx, Id::new("cockpit_goto").with("q"), &state.text, false);
+        palette::set_text_cursor(ctx, Id::new("filespace_goto").with("q"), &state.text, false);
     }
     let scroll = std::mem::replace(&mut state.scroll, false);
-    let id = Id::new("cockpit_goto");
+    let id = Id::new("filespace_goto");
     let mut clicked: Option<(usize, Modifiers)> = None;
     let mut up_clicked = false;
     let (_, outside) = palette::popup_shell(ctx, id, &theme, palette::POPUP_WIDTH, |ui| {
@@ -1220,8 +1220,8 @@ mod tests {
         assert_eq!(resolve_input("$HOME/a/b", b), home().join("a/b"));
         // unknown variables stay literal (relative to base)
         assert_eq!(
-            resolve_input("$NO_SUCH_VAR_COCKPIT/x", b),
-            PathBuf::from("/base/$NO_SUCH_VAR_COCKPIT/x")
+            resolve_input("$NO_SUCH_VAR_FILESPACE/x", b),
+            PathBuf::from("/base/$NO_SUCH_VAR_FILESPACE/x")
         );
     }
 
@@ -1278,7 +1278,7 @@ mod tests {
 
     #[test]
     fn background_completion_latest_wins() {
-        let dir = std::env::temp_dir().join(format!("cockpit-goto-bg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-goto-bg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Apple")).unwrap();
         std::fs::create_dir_all(dir.join("Banana")).unwrap();
@@ -1375,7 +1375,7 @@ mod tests {
 
     #[test]
     fn dir_cache_ttl() {
-        let dir = std::env::temp_dir().join(format!("cockpit-goto-cache-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-goto-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut c = DirCache::default();
@@ -1400,7 +1400,7 @@ mod tests {
 
     #[test]
     fn case_correction() {
-        let dir = std::env::temp_dir().join(format!("cockpit-goto-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-goto-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("MixedCase/Inner")).unwrap();
         let typed = dir.join("mixedcase/inner");
         assert_eq!(correct_case(&typed), Some(dir.join("MixedCase/Inner")));

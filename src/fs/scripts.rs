@@ -1,8 +1,8 @@
 //! Nautilus-compatible user scripts ("Scripts ▸" menu).
 //!
-//! Scripts live in `$XDG_DATA_HOME/cockpit/scripts` and `$XDG_DATA_HOME/nautilus/scripts`
-//! (both are scanned, Cockpit's first; an entry with the same relative path in the Nautilus
-//! folder is shadowed by the Cockpit one, folders with the same name are merged). Every
+//! Scripts live in `$XDG_DATA_HOME/filespace/scripts` and `$XDG_DATA_HOME/nautilus/scripts`
+//! (both are scanned, Filespace's first; an entry with the same relative path in the Nautilus
+//! folder is shadowed by the Filespace one, folders with the same name are merged). Every
 //! executable regular file (or symlink to one) is a script; sub-folders become submenus;
 //! hidden files and `*~` backups are skipped. Folders come first, then natural name order.
 //!
@@ -13,7 +13,7 @@
 //! - `NAUTILUS_SCRIPT_SELECTED_FILE_PATHS`: newline-terminated absolute paths;
 //! - `NAUTILUS_SCRIPT_SELECTED_URIS`: newline-terminated `file://` URIs;
 //! - `NAUTILUS_SCRIPT_CURRENT_URI`: `file://` URI of the current folder;
-//! - `COCKPIT_SELECTED_FILES`: same as `NAUTILUS_SCRIPT_SELECTED_FILE_PATHS`.
+//! - `FILESPACE_SELECTED_FILES`: same as `NAUTILUS_SCRIPT_SELECTED_FILE_PATHS`.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -41,7 +41,7 @@ pub struct ScriptNode {
 
 const MAX_DEPTH: usize = 8;
 
-/// The script folders in priority order: `$XDG_DATA_HOME/cockpit/scripts`, then
+/// The script folders in priority order: `$XDG_DATA_HOME/filespace/scripts`, then
 /// `$XDG_DATA_HOME/nautilus/scripts`. They are returned whether or not they exist (the first
 /// one is the place to create new scripts in).
 static CACHE: std::sync::Mutex<Option<std::sync::Arc<Vec<ScriptNode>>>> =
@@ -70,7 +70,7 @@ pub fn scripts_dirs() -> Vec<PathBuf> {
             .join(".local/share")
     });
     vec![
-        data.join("cockpit").join("scripts"),
+        data.join("filespace").join("scripts"),
         data.join("nautilus").join("scripts"),
     ]
 }
@@ -243,7 +243,7 @@ impl Invocation {
                 "NAUTILUS_SCRIPT_CURRENT_URI",
                 OsString::from(file_uri(current_dir)),
             ),
-            ("COCKPIT_SELECTED_FILES", paths),
+            ("FILESPACE_SELECTED_FILES", paths),
         ];
         Invocation { args, env }
     }
@@ -279,8 +279,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let d =
-            std::env::temp_dir().join(format!("cockpit-scripts-{tag}-{}-{n}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "filespace-scripts-{tag}-{}-{n}",
+            std::process::id()
+        ));
         fs::create_dir_all(&d).unwrap();
         d
     }
@@ -300,7 +302,7 @@ mod tests {
     #[test]
     fn scan_merges_and_filters() {
         let root = tmpdir("scan");
-        let a = root.join("cockpit");
+        let a = root.join("filespace");
         let b = root.join("nautilus");
         script(&a.join("item10"), "#!/bin/sh\n");
         script(&a.join("item2"), "#!/bin/sh\n");
@@ -345,7 +347,7 @@ mod tests {
     fn dirs_order() {
         let d = scripts_dirs();
         assert_eq!(d.len(), 2);
-        assert!(d[0].ends_with("cockpit/scripts"));
+        assert!(d[0].ends_with("filespace/scripts"));
         assert!(d[1].ends_with("nautilus/scripts"));
     }
 
@@ -378,7 +380,7 @@ mod tests {
         let get = |k: &str| inv.env.iter().find(|(n, _)| *n == k).unwrap().1.clone();
         let paths = "/home/u/dir/a b.txt\n/home/u/dir/sub/c\n/etc/x\n/home/u/dir/rel\n";
         assert_eq!(get("NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"), os(paths));
-        assert_eq!(get("COCKPIT_SELECTED_FILES"), os(paths));
+        assert_eq!(get("FILESPACE_SELECTED_FILES"), os(paths));
         assert_eq!(
             get("NAUTILUS_SCRIPT_SELECTED_URIS"),
             os(

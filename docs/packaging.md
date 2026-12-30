@@ -1,25 +1,23 @@
 # Packaging & Release Guide
 
-This document explains how Cockpit is built and packaged across Linux distributions for public releases.
+This document explains how Filespace is built and packaged across Linux distributions for public releases.
 
-## 1. Naming & Binary Layout (Important)
+## 1. Naming & Binary Layout
 
-Debian, Ubuntu, Fedora, RHEL, openSUSE, and Arch Linux all ship Red Hat's web-based server administration console under the package names **`cockpit`** and **`cockpit-files`**. Red Hat's packages install `/usr/bin/cockpit-bridge`, `/usr/bin/cockpit-desktop`, and `/usr/share/cockpit/files/`, **not** `/usr/bin/cockpit`.
-
-To avoid conflicting with Red Hat Cockpit in distribution repositories:
+All package formats use the same names:
 
 | Artifact | Value |
 |---|---|
-| Distribution package name (`.deb`, `.rpm`, AUR, Nix) | `cockpit-file-manager` |
-| Installed executable | `/usr/bin/cockpit` (or `~/.local/bin/cockpit` for user installs) |
-| Desktop entry | `cockpit.desktop` (`StartupWMClass=cockpit`, `Icon=cockpit`) |
-| Scalable icon | `/usr/share/icons/hicolor/scalable/apps/cockpit.svg` |
-| Accent-colored icons | `cockpit-<accent>.svg` next to it, for `blue`, `teal`, `green`, `yellow`, `orange`, `red`, `pink`, `purple` and `slate`. A desktop can pick the one matching its accent. `scripts/accent-icons.py` writes them |
-| AppStream / Flatpak ID | `io.github.silas_vogt_softwaresystem.Cockpit` |
+| Distribution package name (`.deb`, `.rpm`, AUR, Nix) | `filespace` |
+| Installed executable | `/usr/bin/filespace` (or `~/.local/bin/filespace` for user installs) |
+| Desktop entry | `filespace.desktop` (`StartupWMClass=filespace`, `Icon=filespace`) |
+| Scalable icon | `/usr/share/icons/hicolor/scalable/apps/filespace.svg` |
+| Accent-colored icons | `filespace-<accent>.svg` next to it, for `blue`, `teal`, `green`, `yellow`, `orange`, `red`, `pink`, `purple` and `slate`. A desktop can pick the one matching its accent. `scripts/accent-icons.py` writes them |
+| AppStream / Flatpak ID | `org.workspacedesktop.Filespace` |
 
 ## 2. Minimal Runtime Dependencies & glibc Baseline
 
-The primary `egui` binary (`target/release/cockpit`) links only standard C/GCC runtime libraries:
+The primary `egui` binary (`target/release/filespace`) links only standard C/GCC runtime libraries:
 
 - `libc.so.6`
 - `libm.so.6`
@@ -34,7 +32,7 @@ Because of this, a single release binary compiled on **Ubuntu 22.04 (glibc 2.35)
 
 ### Optional Runtime Helpers (Recommends / optdepends)
 
-Everything in Cockpit works without these; installing them enables optional previews and media editing:
+Everything in Filespace works without these; installing them enables optional previews and media editing:
 
 | Feature | Debian / Ubuntu | Fedora / RPM | Arch Linux |
 |---|---|---|---|
@@ -47,12 +45,12 @@ Everything in Cockpit works without these; installing them enables optional prev
 
 ## 3. Automated GitHub Releases
 
-Pushing a semver tag (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml) on `ubuntu-22.04`, which validates `cockpit.desktop` and `cockpit.metainfo.xml`, builds the stripped release binary, and publishes:
+Pushing a semver tag (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml) on `ubuntu-22.04`, which validates `filespace.desktop` and `filespace.metainfo.xml`, builds the stripped release binary, and publishes:
 
-- `cockpit-file-manager-<ver>-linux-x86_64.tar.gz` — portable archive with binary, desktop entry, icon, metainfo, and license
-- `cockpit-file-manager_<ver>_amd64.deb` — Debian / Ubuntu / Mint / Pop!_OS package (`dpkg-deb`)
-- `cockpit-file-manager-<ver>-1.x86_64.rpm` — Fedora / RHEL / openSUSE package (`rpmbuild`)
-- `cockpit-file-manager-<ver>-x86_64.AppImage` — zero-install portable AppImage
+- `filespace-<ver>-linux-x86_64.tar.gz` — portable archive with binary, desktop entry, icon, metainfo, and license
+- `filespace_<ver>_amd64.deb` — Debian / Ubuntu / Mint / Pop!_OS package (`dpkg-deb`)
+- `filespace-<ver>-1.x86_64.rpm` — Fedora / RHEL / openSUSE package (`rpmbuild`)
+- `filespace-<ver>-x86_64.AppImage` — zero-install portable AppImage
 - `SHA256SUMS.txt` — checksums for all artifacts
 
 You can also trigger a dry run manually via **Actions → Release → Run workflow** to build and inspect the workflow artifacts without creating a GitHub Release.
@@ -63,8 +61,8 @@ You can also trigger a dry run manually via **Actions → Release → Run workfl
 
 Two ready-to-publish `PKGBUILD` files are included:
 
-- [`packaging/arch/PKGBUILD`](../packaging/arch/PKGBUILD) — `cockpit-file-manager` (builds from the tagged source archive)
-- [`packaging/arch/PKGBUILD-bin`](../packaging/arch/PKGBUILD-bin) — `cockpit-file-manager-bin` (installs the prebuilt GitHub Release tarball)
+- [`packaging/arch/PKGBUILD`](../packaging/arch/PKGBUILD) — `filespace` (builds from the tagged source archive)
+- [`packaging/arch/PKGBUILD-bin`](../packaging/arch/PKGBUILD-bin) — `filespace-bin` (installs the prebuilt GitHub Release tarball)
 
 After tagging a release on GitHub:
 1. Update `pkgver` and replace `'SKIP'` with real SHA-256 checksums (`updpkgsums`).
@@ -72,24 +70,24 @@ After tagging a release on GitHub:
 
 ### Debian & Ubuntu (`.deb` / APT / PPA)
 
-- Direct install from GitHub Releases: `sudo apt install ./cockpit-file-manager_<ver>_amd64.deb`
-- Local build: `./packaging/deb/build-deb.sh 0.1.0 target/release/cockpit dist amd64`
+- Direct install from GitHub Releases: `sudo apt install ./filespace_<ver>_amd64.deb`
+- Local build: `./packaging/deb/build-deb.sh 0.1.0 target/release/filespace dist amd64`
 - For automatic updates later: host a signed static APT repository (e.g. via GitHub Pages or Open Build Service) or a Launchpad PPA once Rust >= 1.95 is available in the target build environment.
 
 ### Fedora & openSUSE (`.rpm` / COPR / OBS)
 
-- Direct install from GitHub Releases: `sudo dnf install ./cockpit-file-manager-<ver>-1.x86_64.rpm`
-- Local build: `./packaging/rpm/build-rpm.sh 0.1.0 target/release/cockpit dist x86_64`
-- For automatic updates later: publish [`packaging/rpm/cockpit.spec`](../packaging/rpm/cockpit.spec) on **Fedora COPR** (or openSUSE **OBS**, which can simultaneously build RPMs and DEBs for multiple distros).
+- Direct install from GitHub Releases: `sudo dnf install ./filespace-<ver>-1.x86_64.rpm`
+- Local build: `./packaging/rpm/build-rpm.sh 0.1.0 target/release/filespace dist x86_64`
+- For automatic updates later: publish [`packaging/rpm/filespace.spec`](../packaging/rpm/filespace.spec) on **Fedora COPR** (or openSUSE **OBS**, which can simultaneously build RPMs and DEBs for multiple distros).
 
 ### Portable AppImage
 
-- Download `cockpit-file-manager-<ver>-x86_64.AppImage`, `chmod +x`, and run directly on any distro with glibc >= 2.35.
-- Local build: `./packaging/appimage/build-appimage.sh 0.1.0 target/release/cockpit dist x86_64`
+- Download `filespace-<ver>-x86_64.AppImage`, `chmod +x`, and run directly on any distro with glibc >= 2.35.
+- Local build: `./packaging/appimage/build-appimage.sh 0.1.0 target/release/filespace dist x86_64`
 
 ### Flatpak / Flathub
 
-A manifest template is provided at [`packaging/flatpak/io.github.silas_vogt_softwaresystem.Cockpit.yml`](../packaging/flatpak/io.github.silas_vogt_softwaresystem.Cockpit.yml).
+A manifest template is provided at [`packaging/flatpak/org.workspacedesktop.Filespace.yml`](../packaging/flatpak/org.workspacedesktop.Filespace.yml).
 
 Before submitting to Flathub:
 1. Generate offline Rust crate sources with `flatpak-cargo-generator Cargo.lock -o packaging/flatpak/cargo-sources.json` and uncomment `- cargo-sources.json` in the manifest.
@@ -107,7 +105,7 @@ nix run ./packaging/nix
 
 ## 5. Pre-Release Checklist
 
-1. Bump `version` in `Cargo.toml`, update `Cargo.lock` (`cargo check`), and update the `<release>` entry in `packaging/cockpit.metainfo.xml`, `CHANGELOG.md`, and `packaging/arch/PKGBUILD*`.
+1. Bump `version` in `Cargo.toml`, update `Cargo.lock` (`cargo check`), and update the `<release>` entry in `packaging/filespace.metainfo.xml`, `CHANGELOG.md`, and `packaging/arch/PKGBUILD*`.
 2. Ensure CI (`Rust 1.95.0`, `Rust 1.96.0`, `Dependencies`) is green on `main`.
 3. Run a dry-run of the `Release` workflow via `workflow_dispatch` and test the resulting `.deb`, `.rpm`, and `.AppImage` on clean VMs/containers.
 4. Make the repository public (required for free GitHub Pages marketing site deployment and public GitHub Release downloads).

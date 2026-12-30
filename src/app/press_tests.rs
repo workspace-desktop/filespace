@@ -7,7 +7,7 @@ use std::{fs, process::Command};
 const SIZE: egui::Vec2 = vec2(1100., 650.);
 
 struct Screen {
-    app: CockpitApp,
+    app: FilespaceApp,
     ctx: egui::Context,
     time: f64,
     /// What the desktop was told to do with the window.
@@ -19,7 +19,7 @@ struct Screen {
 /// Start the test `name` again in a process of its own, with settings of its own in a new folder.
 /// Returns that folder in there.
 fn own_profile(name: &str) -> Option<PathBuf> {
-    const PROFILE: &str = "COCKPIT_TEST_PRESSES";
+    const PROFILE: &str = "FILESPACE_TEST_PRESSES";
     if let Some(profile) = std::env::var_os(PROFILE) {
         return Some(profile.into());
     }
@@ -36,9 +36,9 @@ fn own_profile(name: &str) -> Option<PathBuf> {
         .env("XDG_DATA_HOME", tmp.path().join("data"))
         .env("XDG_CACHE_HOME", tmp.path().join("cache"))
         .env("XDG_STATE_HOME", tmp.path().join("state"))
-        .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+        .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
         // (with these, only the desktop moves the window)
-        .env_remove("COCKPIT_SYSTEM_DECORATIONS")
+        .env_remove("FILESPACE_SYSTEM_DECORATIONS")
         .status()
         .unwrap();
     assert!(status.success());
@@ -48,7 +48,7 @@ fn own_profile(name: &str) -> Option<PathBuf> {
 impl Screen {
     fn new(folder: PathBuf) -> Screen {
         let ctx = egui::Context::default();
-        let mut app = CockpitApp::new_with_context(ctx.clone(), Some(folder), false);
+        let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(folder), false);
         app.egui_fonts = true;
         app.cfg.confirm_trash = false;
         app.ws.tab_mut().prefs.mode = ViewMode::Details;

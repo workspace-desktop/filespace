@@ -232,7 +232,7 @@ impl DirService {
             let shared = stats.clone();
             let out = out.clone();
             let _ = std::thread::Builder::new()
-                .name(format!("cockpit-dirstats-{i}"))
+                .name(format!("filespace-dirstats-{i}"))
                 .spawn(move || stats_worker(&shared, &out));
         }
 
@@ -247,7 +247,7 @@ impl DirService {
             let (wtx, wrx) = unbounded::<HashSet<PathBuf>>();
             let w = watched.clone();
             let spawned = std::thread::Builder::new()
-                .name("cockpit-dirwatch-set".into())
+                .name("filespace-dirwatch-set".into())
                 .spawn(move || watch_loop(watcher, &wrx, &w))
                 .is_ok();
             if spawned {
@@ -255,7 +255,7 @@ impl DirService {
                 let watched = watched.clone();
                 let out = out.clone();
                 let _ = std::thread::Builder::new()
-                    .name("cockpit-dirwatch".into())
+                    .name("filespace-dirwatch".into())
                     .spawn(move || debounce_loop(&nrx, &watched, &out));
             }
         }
@@ -458,7 +458,7 @@ fn start_load_worker(
 ) {
     let (jobs, out, shared) = (jobs.clone(), out.clone(), loads.clone());
     let started = std::thread::Builder::new()
-        .name("cockpit-dirload".into())
+        .name("filespace-dirload".into())
         .spawn(move || {
             loop {
                 let job = match idle {
@@ -1046,7 +1046,7 @@ mod tests {
     impl TempDir {
         fn new(tag: &str) -> TempDir {
             let p = std::env::temp_dir().join(format!(
-                "cockpit-dirload-{tag}-{}-{}",
+                "filespace-dirload-{tag}-{}-{}",
                 std::process::id(),
                 crate::workspace::next_id()
             ));
@@ -1109,8 +1109,8 @@ mod tests {
     fn plain_listing() {
         let t = TempDir::new("plain");
         tree(&t.0);
-        // (the process with that number is not Cockpit)
-        let leftover = format!(".top.txt.cockpit-{}-7", parent_id());
+        // (the process with that number is not Filespace)
+        let leftover = format!(".top.txt.filespace-{}-7", parent_id());
         fs::write(t.0.join(&leftover), b"123").unwrap();
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(1), 1, &t.0, false));
@@ -1176,13 +1176,13 @@ mod tests {
     fn flatten_listing() {
         let t = TempDir::new("flat");
         tree(&t.0);
-        // left behind by a process with this number, which is not Cockpit
-        let leftover = &format!(".photos.cockpit-{}-7", parent_id());
+        // left behind by a process with this number, which is not Filespace
+        let leftover = &format!(".photos.filespace-{}-7", parent_id());
         fs::create_dir(t.0.join("a").join(leftover)).unwrap();
         fs::write(t.0.join("a").join(leftover).join("photo"), "").unwrap();
         // one of a copy that is still being made
         let id = std::process::id();
-        fs::write(t.0.join(format!("a/.new.cockpit-{id}-{}", u64::MAX)), "").unwrap();
+        fs::write(t.0.join(format!("a/.new.filespace-{id}-{}", u64::MAX)), "").unwrap();
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(2), 7, &t.0, true));
         let evs = wait_for(

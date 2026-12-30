@@ -75,14 +75,14 @@ jobs:
       - name: Test with an isolated profile
         if: matrix.toolchain == '1.96.0'
         env:
-          XDG_CONFIG_HOME: ${{ runner.temp }}/cockpit/config
-          XDG_DATA_HOME: ${{ runner.temp }}/cockpit/data
-          XDG_CACHE_HOME: ${{ runner.temp }}/cockpit/cache
-          XDG_STATE_HOME: ${{ runner.temp }}/cockpit/state
-          COCKPIT_CONFIG_DIR: ${{ runner.temp }}/cockpit/profile
+          XDG_CONFIG_HOME: ${{ runner.temp }}/filespace/config
+          XDG_DATA_HOME: ${{ runner.temp }}/filespace/data
+          XDG_CACHE_HOME: ${{ runner.temp }}/filespace/cache
+          XDG_STATE_HOME: ${{ runner.temp }}/filespace/state
+          FILESPACE_CONFIG_DIR: ${{ runner.temp }}/filespace/profile
         run: |
           mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" \
-            "$XDG_STATE_HOME" "$COCKPIT_CONFIG_DIR"
+            "$XDG_STATE_HOME" "$FILESPACE_CONFIG_DIR"
           git --version
           hg --version
           jj --version

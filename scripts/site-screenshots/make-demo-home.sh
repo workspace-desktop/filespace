@@ -3,8 +3,8 @@
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-H=/tmp/cockpit-demo/home/demo
-rm -rf /tmp/cockpit-demo; mkdir -p "$H"
+H=/tmp/filespace-demo/home/demo
+rm -rf /tmp/filespace-demo; mkdir -p "$H"
 cd "$H"
 mkdir -p Projects/website Projects/dotfiles Documents/Invoices Documents Downloads Music Pictures/Iceland Pictures/Studio Projects/aurora/src Projects/aurora/assets Templates Videos Desktop .config
 # Photos: flat synthetic landscapes
@@ -28,7 +28,7 @@ for i in range(N):
     for j in range(M):
         a=i*M+j; b=((i+1)%N)*M+j; c=((i+1)%N)*M+(j+1)%M; d=i*M+(j+1)%M
         f.append((a+1,b+1,c+1)); f.append((a+1,c+1,d+1))
-with open("/tmp/cockpit-demo/home/demo/Projects/aurora/assets/torus.obj","w") as o:
+with open("/tmp/filespace-demo/home/demo/Projects/aurora/assets/torus.obj","w") as o:
     o.write("# synthetic torus\n")
     o.writelines(f"v {x:.5f} {y:.5f} {z:.5f}\n" for x,y,z in v)
     o.writelines(f"f {a} {b} {c}\n" for a,b,c in f)
@@ -59,11 +59,11 @@ printf 'demo\n' > Desktop/todo.txt
 touch -d '2 hours ago' Pictures/Iceland/*; touch -d '3 days ago' Documents/*
 # Bookmarks push the sidebar's Drives section (real mounts) below the fold.
 V=$(grep -oE 'const SCHEMA_VERSION: u32 = [0-9]+' "$REPO/src/config.rs" | grep -oE '[0-9]+$')
-mkdir -p /tmp/cockpit-demo/cfg/cockpit
+mkdir -p /tmp/filespace-demo/cfg/filespace
 python3 -I - "$V" <<'PY'
 import json, sys
 H = "/home/demo"
 bm = [f"{H}/Projects/aurora", f"{H}/Projects/website", f"{H}/Projects/dotfiles", f"{H}/Pictures/Iceland", f"{H}/Pictures/Studio", f"{H}/Documents/Invoices"]
-json.dump({"schema_version": int(sys.argv[1]), "bookmarks": [{"path": p, "label": None} for p in bm]}, open("/tmp/cockpit-demo/cfg/cockpit/userdata.json", "w"), indent=1)
+json.dump({"schema_version": int(sys.argv[1]), "bookmarks": [{"path": p, "label": None} for p in bm]}, open("/tmp/filespace-demo/cfg/filespace/userdata.json", "w"), indent=1)
 PY
-echo done; du -sh /tmp/cockpit-demo
+echo done; du -sh /tmp/filespace-demo

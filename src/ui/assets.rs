@@ -73,7 +73,7 @@ const MAX_FAILED: usize = 4096;
 const FOLDER_SCAN_LIMIT: usize = 100_000;
 const FOLDER_CANDIDATES: usize = 8;
 const MAX_FOLDERS: usize = 4096;
-/// Cap on GPU textures retained in the main `cockpit` process when `cockpit-preload` holds
+/// Cap on GPU textures retained in the main `filespace` process when `filespace-cache` holds
 /// the full configured RAM cache. Active on-screen textures are never evicted.
 const MAIN_GPU_BUDGET_CAP_MB: u32 = 48;
 
@@ -335,9 +335,9 @@ impl AssetCache {
             client.set_budget(budget_mb);
             budget_mb.clamp(16, MAIN_GPU_BUDGET_CAP_MB)
         } else {
-            // In-process fallback (unit tests or COCKPIT_PRELOAD_IN_PROCESS): spawn local workers.
+            // In-process fallback (unit tests or FILESPACE_PRELOAD_IN_PROCESS): spawn local workers.
             let _ = std::thread::Builder::new()
-                .name("cockpit-thumb-registry".into())
+                .name("filespace-thumb-registry".into())
                 .spawn(|| {
                     thumbnailer::registry();
                 });
@@ -346,7 +346,7 @@ impl AssetCache {
                 let tx = tx.clone();
                 let ctx = ctx.clone();
                 let _ = std::thread::Builder::new()
-                    .name(format!("cockpit-thumb-{i}"))
+                    .name(format!("filespace-thumb-{i}"))
                     .spawn(move || worker(q, tx, ctx));
             }
             for i in 0..EXTERNAL_WORKERS {
@@ -354,7 +354,7 @@ impl AssetCache {
                 let tx = tx.clone();
                 let ctx = ctx.clone();
                 let _ = std::thread::Builder::new()
-                    .name(format!("cockpit-thumbext-{i}"))
+                    .name(format!("filespace-thumbext-{i}"))
                     .spawn(move || external_worker(q, tx, ctx));
             }
             budget_mb.max(16)
@@ -2091,7 +2091,7 @@ mod tests {
         assert!(resolve("image/svg+xml", gzip(plain)).is_some());
         assert!(resolve("image/svg+xml", gzip(&gzip(plain))).is_none());
 
-        let dir = std::env::temp_dir().join(format!("cockpit-svg-limits-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("filespace-svg-limits-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (mem, cancel) = (MemBudget::new(INFLIGHT_BUDGET), AtomicBool::new(false));
         let file = dir.join("double.svg");
@@ -2237,7 +2237,7 @@ mod tests {
 
     #[test]
     fn a_decoder_that_crashes_fails_one_file() {
-        let file = std::env::temp_dir().join(format!("cockpit-crash-{}.svg", std::process::id()));
+        let file = std::env::temp_dir().join(format!("filespace-crash-{}.svg", std::process::id()));
         std::fs::write(
             &file,
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
@@ -2280,7 +2280,7 @@ mod tests {
 
     #[test]
     fn svg_rerasterizes_for_zoom_and_preserves_intrinsic_size() {
-        let path = std::env::temp_dir().join(format!("cockpit-svg-{}.svg", std::process::id()));
+        let path = std::env::temp_dir().join(format!("filespace-svg-{}.svg", std::process::id()));
         std::fs::write(&path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#ff0000" fill-opacity="0.5"/></svg>"##).unwrap();
         let mem = MemBudget::new(INFLIGHT_BUDGET);
         let cancel = AtomicBool::new(false);
@@ -2350,7 +2350,8 @@ mod tests {
     }
 
     fn tmp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cockpit-assets-{name}-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("filespace-assets-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -2629,12 +2630,12 @@ mod tests {
     }
 
     /// End-to-end through the worker threads with a temporary cache:
-    /// `COCKPIT_THUMB_DIR=/dir/with/media cargo test end_to_end -- --ignored --nocapture`
+    /// `FILESPACE_THUMB_DIR=/dir/with/media cargo test end_to_end -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn end_to_end_thumbnails_and_folder_preview() {
         let d = tmp_dir("e2e");
-        let media = std::env::var("COCKPIT_THUMB_DIR")
+        let media = std::env::var("FILESPACE_THUMB_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
                 for i in 0..3 {

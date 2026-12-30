@@ -1,17 +1,17 @@
 [package]
-name = "cockpit"
+name = "filespace"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Silas Vogt"]
 description = "A fast, keyboard- and mouse-friendly file manager for Linux"
 license = "Apache-2.0"
-repository = "https://github.com/Silas-Vogt-Softwaresystem/Cockpit"
+repository = "https://github.com/workspace-desktop/filespace"
 readme = "README.md"
 keywords = ["file-manager", "egui", "linux", "desktop", "files"]
 categories = ["filesystem", "gui"]
 publish = false
-default-run = "cockpit"
+default-run = "filespace"
 
 [features]
 default = []
@@ -19,8 +19,8 @@ default = []
 gpui-ui = ["dep:gpui", "dep:gpui-component", "dep:anyhow"]
 
 [[bin]]
-name = "cockpit-gpui"
-path = "src/bin/cockpit-gpui.rs"
+name = "filespace-gpui"
+path = "src/bin/filespace-gpui.rs"
 required-features = ["gpui-ui"]
 
 [dependencies]
