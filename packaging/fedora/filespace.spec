@@ -13,6 +13,8 @@ Source0:        filespace-v%{upstream}.tar.zst
 ExclusiveArch:  x86_64 aarch64
 
 BuildRequires:  cargo >= 1.95 gcc zstd
+# (openSUSE refuses a package with a folder that no installed package owns, here that of the icons)
+BuildRequires:  hicolor-icon-theme
 
 # The program loads these itself, so rpm doesn't find them, and without them it can't open a
 # window. By library, as openSUSE's packages have other names.
