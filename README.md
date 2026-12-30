@@ -301,7 +301,8 @@ Any other system for x86_64 with glibc 2.35 or newer, such as Debian 12 and 13, 
 open it. It doesn't update itself. `sha256sum --ignore-missing -c SHA256SUMS.txt` checks a
 download.
 
-To have other programs open folders with Filespace:
+To have other programs open folders with Filespace (with a package only, as the AppImage doesn't add
+it to the menu):
 
 ```sh
 xdg-mime default filespace.desktop inode/directory
