@@ -566,7 +566,7 @@ impl Cockpit {
                 c.key.eq_ignore_ascii_case(key)
                     && c.ctrl == m.control
                     && c.alt == m.alt
-                    && c.shift == m.shift
+                    && (c.shift == m.shift || c.ignores_shift())
             })
             .map(|(_, id)| *id)
         {

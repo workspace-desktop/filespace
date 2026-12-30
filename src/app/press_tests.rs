@@ -1459,3 +1459,68 @@ fn only_its_slider_changes_the_size_of_a_panel() {
     }
     assert_eq!(sizes(&screen), [zoom, 240., 280.]);
 }
+
+/// What is pressed runs what the options say, and no other command.
+#[test]
+fn keys_and_mouse_buttons_run_their_own_command() {
+    let Some(profile) = own_profile("keys_and_mouse_buttons_run_their_own_command") else {
+        return;
+    };
+    let [outer, inner] = ["files", "files/inner"].map(|name| profile.join(name));
+    fs::create_dir_all(&inner).unwrap();
+    let mut screen = Screen::new(inner.clone());
+    let keys = vec!["Ctrl+Mouse4".to_string(), "Ctrl+Shift+Plus".to_string()];
+    let overrides = &mut screen.app.cfg.keymap.overrides;
+    overrides.insert(CommandId::ToggleHidden, keys);
+    screen.app.apply_config(&screen.ctx.clone());
+    screen.shows(&[]);
+
+    let back = |modifiers| {
+        let button = |pressed| Event::PointerButton {
+            pos: Pos2::ZERO,
+            button: PointerButton::Extra1,
+            pressed,
+            modifiers,
+        };
+        vec![button(true), button(false)]
+    };
+    let here = Destination::CurrentTab;
+    screen.app.navigate(None, outer.clone(), here);
+    screen.shows(&[&inner]);
+    let hidden = screen.app.cfg.show_hidden;
+    let both = Modifiers::CTRL | Modifiers::SHIFT;
+    for (events, folder, is_other) in [
+        (back(Modifiers::CTRL), &outer, true),
+        (back(both), &outer, true),
+        // (with and without Shift, as some keyboards need it for a "+")
+        (key(Key::Plus, Modifiers::CTRL), &outer, false),
+        (key(Key::Plus, both), &outer, true),
+        (back(Modifiers::NONE), &inner, true),
+    ] {
+        screen.frame(events.clone());
+        screen.frame(vec![]);
+        assert_eq!(&screen.app.current_dir(), folder, "{events:?}");
+        assert_eq!(screen.app.cfg.show_hidden != hidden, is_other, "{events:?}");
+    }
+
+    // Alt+Up in "Go to" goes to the folder above, and Up alone to another row.
+    screen.app.cfg.breadcrumb_popup = true;
+    screen.app.run(&screen.ctx.clone(), CommandId::GoTo);
+    let text = |screen: &mut Screen| {
+        screen.frame(vec![]);
+        match &screen.app.popup {
+            Some(Popup::GoTo(state)) => state.text.clone(),
+            _ => panic!("closed"),
+        }
+    };
+    let set = |screen: &mut Screen, to: &Path| match &mut screen.app.popup {
+        Some(Popup::GoTo(state)) => state.text = format!("{}/", to.display()),
+        _ => panic!("closed"),
+    };
+    set(&mut screen, &inner);
+    let before = text(&mut screen);
+    screen.frame(key(Key::ArrowUp, Modifiers::NONE));
+    assert_eq!(text(&mut screen), before);
+    screen.frame(key(Key::ArrowUp, Modifiers::ALT));
+    assert_eq!(text(&mut screen), "~/files/");
+}

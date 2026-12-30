@@ -375,6 +375,8 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
+    // Alt+Up: go to the typed folder's parent. (before the list, which takes any Up)
+    let go_parent = palette::take_chord(ctx, false, false, true, egui::Key::ArrowUp);
     let keys = palette::list_keys(ctx, &mut state.selected, state.items.len());
     if keys.moved {
         state.scroll = true;
@@ -382,8 +384,6 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
     if keys.escape {
         return false;
     }
-    // Alt+Up: go to the typed folder's parent.
-    let go_parent = palette::take_chord(ctx, false, false, true, egui::Key::ArrowUp);
     if go_parent {
         parent_text(state);
     }

@@ -2694,7 +2694,7 @@ impl CockpitApp {
                         let hit = bindings.iter().find(|(c, _)| {
                             c.ctrl == ctrl
                                 && c.alt == modifiers.alt
-                                && (c.shift == modifiers.shift || shift_insensitive(*key))
+                                && (c.shift == modifiers.shift || c.ignores_shift())
                                 && key_matches(&c.key, *key)
                         });
                         let widget_activation = trim_widget_focused
@@ -2717,17 +2717,22 @@ impl CockpitApp {
                     egui::Event::PointerButton {
                         button,
                         pressed: true,
+                        modifiers,
                         ..
                     } if !restricted => {
+                        let ctrl = modifiers.ctrl || modifiers.command;
                         let name = match button {
                             egui::PointerButton::Extra1 => "Mouse4",
                             egui::PointerButton::Extra2 => "Mouse5",
                             _ => "",
                         };
                         if !name.is_empty()
-                            && let Some((_, id)) = bindings
-                                .iter()
-                                .find(|(c, _)| !c.ctrl && !c.alt && !c.shift && c.key == name)
+                            && let Some((_, id)) = bindings.iter().find(|(c, _)| {
+                                c.ctrl == ctrl
+                                    && c.alt == modifiers.alt
+                                    && c.shift == modifiers.shift
+                                    && c.key == name
+                            })
                         {
                             fired.push(*id);
                         }
@@ -3788,11 +3793,6 @@ fn repeatable(id: CommandId) -> bool {
         id,
         CommandId::ZoomIn | CommandId::ZoomOut | CommandId::NextTab | CommandId::PrevTab
     )
-}
-
-/// Keys whose glyph needs Shift on some layouts ("+" is Shift+= on US keyboards).
-fn shift_insensitive(key: egui::Key) -> bool {
-    matches!(key, egui::Key::Plus | egui::Key::Equals | egui::Key::Minus)
 }
 
 fn set_cursor_if_present(t: &mut Tab, path: &Path) {

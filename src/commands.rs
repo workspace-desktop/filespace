@@ -371,7 +371,14 @@ impl Chord {
         if s.ends_with("++") || s == "+" {
             c.key = "Plus".into();
         }
+        c.shift &= !c.ignores_shift();
         if c.key.is_empty() { None } else { Some(c) }
+    }
+
+    /// Keys that need Shift on some keyboards only: "+" is Shift+= on US ones. With and without it, they are the same.
+    pub fn ignores_shift(&self) -> bool {
+        let keys = ["Plus", "Equals", "Minus", "=", "-"];
+        keys.iter().any(|key| self.key.eq_ignore_ascii_case(key))
     }
 
     pub fn display(&self) -> String {
@@ -538,5 +545,17 @@ mod tests {
         let c = Chord::parse("Ctrl+Shift+T").unwrap();
         assert!(c.ctrl && c.shift && !c.alt && c.key == "T");
         assert_eq!(c.display(), "Ctrl+Shift+T");
+    }
+
+    #[test]
+    fn plus_is_the_same_key_with_shift() {
+        let mut k = Keymap::default();
+        k.overrides
+            .insert(CommandId::NewTab, vec!["Ctrl+Shift+Plus".into()]);
+        assert_eq!(
+            k.conflicts(CommandId::NewTab),
+            [("Ctrl+Plus".to_string(), CommandId::ZoomIn)]
+        );
+        assert_eq!(k.working_keys(CommandId::ZoomIn), ["Ctrl+Equals"]);
     }
 }

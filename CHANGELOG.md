@@ -85,6 +85,9 @@ First public version (0.1.0), not yet tagged.
   switched off have theirs, too, and the one of a tab no longer stays when the pointer moves to its X.
 - If you give the keys of one command to another, menus, tooltips and the Command Palette no longer show
   them for the first one.
+- Alt+Up in "Go to" goes to the folder above. Until now, it only chose another row of the list.
+- A mouse button with Ctrl, Alt or Shift runs the command that you gave it, and no longer that of the
+  button alone.
 - Bookmarks, stars, folder views and open tabs are saved, also if one of them, or a folder visited
   lately, has a name that isn't UTF-8 (old ones in Latin-1, for example). Until now, that was an error
   and nothing was saved any more.
