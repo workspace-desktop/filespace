@@ -588,8 +588,48 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
 
 /// Give an egui panel another width or height than the one egui remembers.
 pub fn set_panel_size(ctx: &egui::Context, panel: &str, size: f32) {
+    give_panel_size(ctx, Id::new(panel), panel_state(size));
+}
+
+fn panel_state(size: f32) -> PanelState {
     let outer_rect = Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(size));
-    ctx.data_mut(|d| d.insert_persisted(Id::new(panel), PanelState { outer_rect }));
+    PanelState { outer_rect }
+}
+
+fn give_panel_size(ctx: &egui::Context, panel: Id, state: PanelState) {
+    ctx.data_mut(|d| {
+        d.insert_temp(panel.with("given"), ());
+        d.insert_persisted(panel, state);
+    });
+}
+
+/// Show `panel`, whose id is `name`, and return its width or height: the one it was given last, by
+/// its edge or by [`set_panel_size`], and `first` before that. A window that is too small for it
+/// draws it smaller, but only for as long as it is.
+pub fn docked<R>(
+    ui: &mut Ui,
+    name: &str,
+    dock: Dock,
+    first: f32,
+    panel: egui::Panel,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> f32 {
+    let ctx = ui.ctx().clone();
+    let id = Id::new(name);
+    let own = id.with("own size");
+    let given = ctx.data_mut(|d| d.remove_temp::<()>(id.with("given")));
+    let kept = ctx.data(|d| d.get_temp(own)).unwrap_or(first);
+    if given.is_none() {
+        ctx.data_mut(|d| d.insert_persisted(id, panel_state(kept)));
+    }
+    let drawn = panel.show(ui, contents).response.rect;
+    let size = match dock {
+        _ if given.is_none() => kept,
+        Dock::Bottom => drawn.height(),
+        Dock::Left | Dock::Right => drawn.width(),
+    };
+    ctx.data_mut(|d| d.insert_temp(own, size));
+    size
 }
 
 /// Where a panel is docked.
@@ -658,7 +698,7 @@ pub fn panel_edge(ui: &Ui, theme: &Theme, panel: &str, dock: Dock, reach: [f32; 
             Dock::Right => rect.min.x = to.x.min(rect.max.x),
             Dock::Bottom => rect.min.y = to.y.min(rect.max.y),
         }
-        ui.ctx().data_mut(|d| d.insert_persisted(id, state));
+        give_panel_size(ui.ctx(), id, state);
         ui.ctx().request_repaint();
     }
 }

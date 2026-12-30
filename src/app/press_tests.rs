@@ -14,6 +14,7 @@ struct Screen {
     grabs: Vec<ViewportCommand>,
     /// Something asks for one more pass in each frame, such as a new layout.
     again: bool,
+    size: egui::Vec2,
 }
 
 /// Start the test `name` again in a process of its own, with settings of its own in a new folder.
@@ -59,6 +60,7 @@ impl Screen {
             time: 0.,
             grabs: vec![],
             again: false,
+            size: SIZE,
         }
     }
 
@@ -66,7 +68,7 @@ impl Screen {
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
         self.time += 0.3;
         let mut input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE)),
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             ..Default::default()
@@ -1591,6 +1593,41 @@ fn only_its_slider_changes_the_size_of_a_panel() {
         settle(&mut screen);
     }
     assert_eq!(sizes(&screen), [zoom, 240., 280.]);
+}
+
+/// In a small window the panels are smaller, but it isn't what somebody has set.
+#[test]
+fn a_small_window_squeezes_the_panels_only_for_a_while() {
+    let name = "a_small_window_squeezes_the_panels_only_for_a_while";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let mut screen = Screen::new(profile);
+    screen.app.cfg.show_inspector = true;
+    let mut sizes = |size: egui::Vec2, events: Vec<Vec<Event>>| {
+        screen.size = size;
+        for events in events.into_iter().chain([vec![], vec![], vec![]]) {
+            screen.frame(events);
+        }
+        let edge = |panel| egui::Id::new(panel).with("edge");
+        let line = |panel| screen.ctx.read_response(edge(panel)).unwrap().rect.left() + 2.;
+        let drawn = [line("sidebar"), size.x - line("inspector-right")];
+        let cfg = &screen.app.cfg;
+        (drawn, [cfg.sidebar_width, cfg.inspector_size])
+    };
+    let small = vec2(700., 500.);
+    let own = [200., 340.];
+    assert_eq!(sizes(SIZE, vec![]), (own, own));
+    assert_eq!(sizes(small, vec![]), ([116., 264.], own));
+    assert_eq!(sizes(SIZE, vec![]), (own, own));
+    // Somebody who drags an edge in the small window means it.
+    sizes(small, vec![]);
+    let [there, press, _] = click(pos2(436., 300.));
+    let [to, _, release] = click(pos2(456., 300.));
+    let own = [200., 244.];
+    let dragged = sizes(small, vec![there, press, to, release]);
+    assert_eq!(dragged, ([116., 244.], own));
+    assert_eq!(sizes(SIZE, vec![]), (own, own));
 }
 
 /// What is pressed runs what the options say, and no other command.
