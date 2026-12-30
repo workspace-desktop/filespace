@@ -8,7 +8,7 @@
 //! and a failure leaves the item where it was.
 #![allow(dead_code)]
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::ops::{is_own, open_dir};
-use super::ops_ident::{Ident, TAKEN, remove_dir_tree_while};
+use super::ops_ident::{Ident, MOVED, TAKEN, remove_dir_tree_while};
 use chrono::{Local, NaiveDateTime, TimeZone};
 use parking_lot::Mutex;
 
@@ -42,6 +42,8 @@ pub struct TrashItem {
     pub is_dir: bool,
     /// What was there when it was listed.
     pub found: Option<Ident>,
+    /// Its `.trashinfo` file. An item that is restored and trashed again gets another one.
+    pub record: Ident,
 }
 
 /// Parsed content of a `.trashinfo` file.
@@ -56,12 +58,9 @@ pub fn list() -> Result<Vec<TrashItem>, String> {
     list_with(&mut Vec::new())
 }
 
-/// [`list`], with a message in `unknown` for each folder that may be another one.
+/// [`list`], with a message in `unknown` for each folder that may be another one, and for what can't be read.
 fn list_with(unknown: &mut Vec<String>) -> Result<Vec<TrashItem>, String> {
-    let mounts = drives()?;
-    let mut out: Vec<TrashItem> = record_paths(&mounts, false, unknown)
-        .filter_map(|(folder, info)| item_from_info(&folder, &info))
-        .collect();
+    let mut out = items_of(record_paths(false, unknown)?, unknown);
     out.sort_by(|a, b| {
         b.deleted_at
             .cmp(&a.deleted_at)
@@ -70,40 +69,69 @@ fn list_with(unknown: &mut Vec<String>) -> Result<Vec<TrashItem>, String> {
     Ok(out)
 }
 
+fn items_of(records: Vec<(PathBuf, PathBuf)>, unknown: &mut Vec<String>) -> Vec<TrashItem> {
+    let mut out = Vec::new();
+    for (folder, info) in records {
+        match item_from_info(&folder, &info) {
+            Ok(item) => out.extend(item),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => unknown.push(unreadable(&info, &e)),
+        }
+    }
+    out
+}
+
+fn unreadable(path: &Path, e: &io::Error) -> String {
+    let why = super::ops::io_msg(e);
+    format!("“{}” could not be read: {why}", path.display())
+}
+
 /// The path of every record in the user's trash folders, and where its item came from. On a drive
 /// that is mounted in several places, for each of them.
 pub fn records() -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    Ok(record_paths(&drives()?, true, &mut Vec::new())
+    Ok(record_paths(true, &mut Vec::new())?
+        .into_iter()
         .filter_map(|(folder, info)| {
-            let original = read_info(&folder, &info)?.original_path;
+            let original = read_info(&folder, &info).ok()??.original_path;
             Some((info, original))
         })
         .collect())
 }
 
-fn drives() -> Result<Vec<PathBuf>, String> {
-    mount_points().map_err(|e| format!("Could not read the Trash: {e}"))
-}
-
-/// Every trash folder with each of its `.trashinfo` files. For the rest see [`trash_folders`]. (A drive that takes long
-/// doesn't hold up those before it.)
+/// Every trash folder with each of its `.trashinfo` files. For the rest see [`list_with`] and [`trash_folders`].
 fn record_paths(
-    mounts: &[PathBuf],
     all_paths: bool,
     unknown: &mut Vec<String>,
-) -> impl Iterator<Item = (PathBuf, PathBuf)> {
-    trash_folders(home_trash(), mounts, uid(), all_paths, unknown)
-        .flat_map(|folder| records_in(&folder).map(move |info| (folder.clone(), info)))
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mounts = mount_points().map_err(|e| format!("Could not read the Trash: {e}"))?;
+    let mut out = Vec::new();
+    for folder in trash_folders(home_trash(), &mounts, uid(), all_paths, unknown) {
+        let infos = records_in(&folder, unknown).into_iter();
+        out.extend(infos.map(|info| (folder.clone(), info)));
+    }
+    Ok(out)
 }
 
 /// The `.trashinfo` files in the trash folder `trash`.
-fn records_in(trash: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    let all = fs::read_dir(trash.join("info")).into_iter().flatten();
-    all.filter_map(|e| Some(e.ok()?.path())).filter(|info| {
+fn records_in(trash: &Path, unknown: &mut Vec<String>) -> Vec<PathBuf> {
+    let folder = trash.join("info");
+    let mut out = Vec::new();
+    let all = match fs::read_dir(&folder) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return out,
+        all => all.map_or_else(|e| vec![Err(e)], Iterator::collect),
+    };
+    for item in all {
+        match item {
+            Ok(item) => out.push(item.path()),
+            Err(e) => unknown.push(unreadable(&folder, &e)),
+        }
+    }
+    out.retain(|info| {
         // (the item of one called `...trashinfo` would be the trash folder itself)
         info.extension().is_some_and(|e| e == "trashinfo")
             && info.file_stem().is_some_and(|s| s != "." && s != "..")
-    })
+    });
+    out
 }
 
 /// Restore `items` to their original locations. Nothing is ever overwritten: an item whose
@@ -538,7 +566,7 @@ fn percent_encode_path(p: &Path) -> String {
     if out.is_empty() { "/".into() } else { out }
 }
 
-/// All that Empty Trash deletes, with a message for each folder that may be another one.
+/// All that Empty Trash deletes, with a message for each folder that may be another one, and for what can't be read.
 pub type Contents = Result<(Vec<TrashItem>, Vec<String>), String>;
 
 pub fn contents() -> Contents {
@@ -572,9 +600,9 @@ impl Drop for Busy {
     }
 }
 
-/// Permanently delete `item` (its file or folder and its `.trashinfo` record), if it is still what was listed. `gone` is
-/// told of everything in a folder that has been deleted. Once `go_on` says no, the rest of a folder stays, and it is an
-/// error.
+/// Permanently delete `item` (its file or folder and its `.trashinfo` record), if both are still what was listed. `gone`
+/// is told of everything in a folder that has been deleted. Once `go_on` says no, the rest of a folder stays, and it is
+/// an error.
 pub fn purge(
     item: &TrashItem,
     gone: &dyn Fn(&fs::Metadata),
@@ -584,25 +612,36 @@ pub fn purge(
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         found => found.map(Some),
     };
-    let path = &item.trashed_path;
+    let (path, info) = (&item.trashed_path, &item.info_path);
+    let infos = info.parent().ok_or(ErrorKind::InvalidInput)?;
+    let folder = infos.parent().ok_or(ErrorKind::InvalidInput)?;
+    // (some drives only know the second in which it was written)
+    let has_record = || {
+        let is_same = look(info)?.is_some_and(|now| item.record.unchanged(&now));
+        let now = is_same.then(|| read_info(folder, info)).transpose()?;
+        let is_its = |now: TrashInfo| {
+            (now.original_path, now.deleted_at) == (item.original_path.clone(), item.deleted_at)
+        };
+        Ok::<_, io::Error>(now.flatten().is_some_and(is_its))
+    };
     let is_it = |now: &fs::Metadata| item.found.is_some_and(|listed| listed.unchanged(now));
     if let Some(now) = look(path)? {
         let _busy = Busy::with(&now)?;
-        if !is_it(&now) {
+        if !is_it(&now) || !has_record()? {
             return Err(io::Error::other(TAKEN));
         }
         // (other programs can restore it, too)
-        let lost = Cell::new(None);
+        let lost = RefCell::new(None);
         let go_on = || {
             let is_there = || match look(path) {
                 Ok(Some(now)) if is_it(&now) => true,
                 now => {
-                    const MOVED: &str = "Another program has moved or deleted it meanwhile; a part of it can be gone";
-                    lost.set(Some(now.err().unwrap_or_else(|| io::Error::other(MOVED))));
+                    lost.replace(Some(now.err().unwrap_or_else(|| io::Error::other(MOVED))));
                     false
                 }
             };
-            go_on() && is_there()
+            // (not every step ends all of it)
+            lost.borrow().is_none() && go_on() && is_there()
         };
         let deleted = if now.is_dir() {
             remove_dir_tree_while(path, (now.dev(), now.ino()), gone, &go_on)
@@ -614,17 +653,18 @@ pub fn purge(
             Err(e) if e.kind() == ErrorKind::NotFound && look(path)?.is_none() => {}
             result => result?,
         }
+    } else {
+        // (or the whole drive is gone, with everything on it)
+        look(infos)?.ok_or_else(|| {
+            io::Error::other("Its Trash isn't there any more; nothing was deleted")
+        })?;
     }
     // (once an item is gone, another one can get its name)
-    let info = &item.info_path;
-    let folder = info.parent().and_then(Path::parent);
-    let is_its = |now: TrashInfo| {
-        (now.original_path, now.deleted_at) == (item.original_path.clone(), item.deleted_at)
-    };
-    if !folder.is_some_and(|folder| read_info(folder, info).is_some_and(is_its)) {
-        return Ok(());
-    }
-    match fs::remove_file(info) {
+    let removed = has_record().and_then(|has| match has {
+        true => fs::remove_file(info),
+        false => Ok(()),
+    });
+    match removed {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(io::Error::other(format!(
             "It is deleted, but its record in the Trash is not: {}",
             super::ops::io_msg(&e)
@@ -650,7 +690,8 @@ pub fn item_for_trashed_path(path: &Path) -> Option<TrashItem> {
     let trash_root = files.parent()?;
     let mut info_name = path.file_name()?.to_os_string();
     info_name.push(".trashinfo");
-    item_from_info(trash_root, &trash_root.join("info").join(info_name))
+    let item = item_from_info(trash_root, &trash_root.join("info").join(info_name));
+    item.ok().flatten()
 }
 
 /// Parse `.trashinfo` content. Relative `Path=` values are resolved against `topdir` (the
@@ -787,31 +828,42 @@ fn topdir_of(trash_root: &Path) -> Option<&Path> {
     None
 }
 
-fn read_info(trash_root: &Path, info_path: &Path) -> Option<TrashInfo> {
+fn read_info(trash_root: &Path, info_path: &Path) -> io::Result<Option<TrashInfo>> {
     // (reading a pipe somebody has put there would never end)
     let file = fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(info_path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+        .open(info_path);
+    let file = match file {
+        // (a link, or a socket)
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) => return Ok(None),
+        file => file?,
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
     }
     // (a path takes some kilobytes at most)
     const MOST: usize = 1 << 16;
     let mut text = Vec::new();
-    file.take(MOST as u64 + 1).read_to_end(&mut text).ok()?;
+    file.take(MOST as u64 + 1).read_to_end(&mut text)?;
     if text.len() > MOST {
         // (the last line can be a part of a path, which would be another one)
         let end = text.iter().rposition(|c| *c == b'\n');
         text.truncate(end.unwrap_or(0));
     }
-    parse_trashinfo(&String::from_utf8_lossy(&text), topdir_of(trash_root))
+    let text = String::from_utf8_lossy(&text);
+    Ok(parse_trashinfo(&text, topdir_of(trash_root)))
 }
 
-fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
-    let info = read_info(trash_root, info_path)?;
-    let stem = info_path.file_stem()?;
+fn item_from_info(trash_root: &Path, info_path: &Path) -> io::Result<Option<TrashItem>> {
+    // (first, so that one that comes in its place meanwhile is another one)
+    let record = Ident::lstat(info_path)?;
+    let Some(info) = read_info(trash_root, info_path)? else {
+        return Ok(None);
+    };
+    let Some(stem) = info_path.file_stem() else {
+        return Ok(None);
+    };
     let trashed_path = trash_root.join("files").join(stem);
     let meta = fs::symlink_metadata(&trashed_path).ok();
     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
@@ -821,7 +873,7 @@ fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Some(TrashItem {
+    Ok(Some(TrashItem {
         info_path: info_path.to_path_buf(),
         trashed_path,
         name,
@@ -830,7 +882,8 @@ fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
         size,
         is_dir,
         found: meta.as_ref().map(Ident::of),
-    })
+        record,
+    }))
 }
 
 /// All of the user's trash folders. One that is reachable through several mounts (a bind mount)
@@ -842,19 +895,20 @@ fn trash_folders(
     uid: u32,
     all_paths: bool,
     unknown: &mut Vec<String>,
-) -> impl Iterator<Item = PathBuf> {
+) -> Vec<PathBuf> {
     let (mut paths, mut folders) = (HashSet::new(), HashSet::new());
     home.into_iter()
         .map(Ok)
-        .chain(mounts.iter().flat_map(move |top| volume_trashes(top, uid)))
+        .chain(mounts.iter().flat_map(|top| volume_trashes(top, uid)))
         .filter_map(|t| t.map_err(|why| unknown.push(why)).ok())
-        .filter(move |t| {
+        .filter(|t| {
             fs::metadata(t).is_ok_and(|m| {
                 let new = folders.insert((m.dev(), m.ino()));
                 // (mounts can also be stacked in one place)
                 m.is_dir() && paths.insert(t.clone()) && (new || all_paths)
             })
         })
+        .collect()
 }
 
 fn conflict_msg(it: &TrashItem, blocking: &Path) -> String {
@@ -984,9 +1038,7 @@ mod tests {
         let alias = t.join("the same drive");
         std::os::unix::fs::symlink(&usb, &alias).unwrap();
         let mounts = [usb.clone(), t.join("gone"), alias.clone(), usb.clone()];
-        let folders = || -> Vec<_> {
-            trash_folders(Some(home.clone()), &mounts, uid(), false, &mut vec![]).collect()
-        };
+        let folders = || trash_folders(Some(home.clone()), &mounts, uid(), false, &mut vec![]);
         // a shared folder without the sticky bit is not trusted
         assert_eq!(folders(), [home.clone(), own.clone()]);
         fs::set_permissions(usb.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
@@ -996,7 +1048,7 @@ mod tests {
         assert_eq!(folders(), [home.clone(), own.clone()]);
         fs::remove_file(shared.join("files")).unwrap();
         // Undo looks for the path that an item was moved from, which can be any of them.
-        let all: Vec<_> = trash_folders(None, &mounts, uid(), true, &mut vec![]).collect();
+        let all = trash_folders(None, &mounts, uid(), true, &mut vec![]);
         let tops: Vec<_> = all.iter().map(|trash| topdir_of(trash).unwrap()).collect();
         assert_eq!(tops, [&usb, &usb, &alias, &alias]);
 
@@ -1012,17 +1064,23 @@ mod tests {
         {
             let info = own.join(format!("info/{i}.trashinfo"));
             fs::write(&info, text).unwrap();
-            assert_eq!(read_info(&own, &info), None, "{text:?}");
+            assert_eq!(read_info(&own, &info).unwrap(), None, "{text:?}");
         }
         let info = own.join("info/good.trashinfo");
         for rest in ["", "\nDeletionDa"] {
             fs::write(&info, format!("[Trash Info]\nPath=a{rest}")).unwrap();
-            assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
+            assert_eq!(
+                read_info(&own, &info).unwrap().unwrap().original_path,
+                usb.join("a")
+            );
         }
         // nor does something that isn't a file hold anything up, or one that is larger than the memory
         let file = fs::File::options().write(true).open(&info).unwrap();
         file.set_len(1 << 40).unwrap();
-        assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
+        assert_eq!(
+            read_info(&own, &info).unwrap().unwrap().original_path,
+            usb.join("a")
+        );
         // the last path of a long one is whole, or it doesn't count
         for (more, found) in [(0, None), (6, Some("b"))] {
             let start = "[Trash Info]\n";
@@ -1030,7 +1088,9 @@ mod tests {
             let length = (1 << 16) - start.len() - path.len() + 1;
             let comment = "#".repeat(length - more) + "\n";
             fs::write(&info, format!("{start}{comment}Path=b%2Fc\nX=y")).unwrap();
-            let read = read_info(&own, &info).map(|info| info.original_path);
+            let read = read_info(&own, &info)
+                .unwrap()
+                .map(|info| info.original_path);
             assert_eq!(read, found.map(|name| usb.join(name).join("c")), "{more}");
         }
         let pipe = own.join("info/pipe.trashinfo");
@@ -1040,8 +1100,27 @@ mod tests {
         let link = own.join("info/link.trashinfo");
         std::os::unix::fs::symlink(&info, &link).unwrap();
         for other in [&pipe, &link, &own.join("info")] {
-            assert_eq!(read_info(&own, other), None, "{}", other.display());
+            assert_eq!(read_info(&own, other).unwrap(), None, "{}", other.display());
         }
+        // Empty Trash has to say which ones it doesn't know, but not those that are gone meanwhile.
+        fs::set_permissions(&info, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&info).is_ok() {
+            return eprintln!("skipped: root can read everything");
+        }
+        let mut unknown = vec![];
+        let records = [&info, &link, &own.join("info/gone.trashinfo")];
+        let records = records.map(|info| (own.clone(), info.clone())).to_vec();
+        assert_eq!(items_of(records, &mut unknown), []);
+        let infos = own.join("info");
+        let mode = |mode| fs::set_permissions(&infos, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        assert!(records_in(&own, &mut unknown).is_empty());
+        mode(0o700);
+        let told = [&info, &infos].map(|path| {
+            let path = path.display();
+            format!("“{path}” could not be read: Permission denied")
+        });
+        assert_eq!(unknown, told);
         fs::remove_dir_all(&t).unwrap();
     }
 
@@ -1065,9 +1144,8 @@ mod tests {
                 vol.join(format!(".Trash-{me}"))
             };
             let mounts = [vol.clone(), PathBuf::from("/")];
-            let folders = |unknown: &mut Vec<String>| -> Vec<_> {
-                trash_folders(None, &mounts, me, false, unknown).collect()
-            };
+            let folders =
+                |unknown: &mut Vec<String>| trash_folders(None, &mounts, me, false, unknown);
             let full = |now: bool| {
                 let mut all = super::super::ops::FULL.lock();
                 all.retain(|dir| *dir != trash);
@@ -1141,7 +1219,9 @@ mod tests {
             let info = root.join(format!("info/{odd}.trashinfo"));
             fs::write(info, "[Trash Info]\nPath=x\n").unwrap();
         }
-        let infos: Vec<PathBuf> = records_in(&root).collect();
+        let mut unknown = vec![];
+        let infos = records_in(&root, &mut unknown);
+        assert!(records_in(&root.join("missing"), &mut unknown).is_empty() && unknown.is_empty());
         assert_eq!(infos, [root.join("info/a b.txt.trashinfo")]);
         fs::create_dir_all(root.join("files/dir/inner/locked")).unwrap();
         fs::set_permissions(
@@ -1231,10 +1311,11 @@ mod tests {
             assert!(path.exists() && info.exists());
             // (a record that belongs to something else)
             fs::rename(&path, vol.join("elsewhere")).unwrap();
+            fs::rename(&info, vol.join("record")).unwrap();
             fs::write(&info, "[Trash Info]\nPath=new\n").unwrap();
             purge(&old, &|_| (), &|| true).unwrap();
             assert!(info.exists());
-            fs::write(&info, "[Trash Info]\nPath=old\n").unwrap();
+            fs::rename(vol.join("record"), &info).unwrap();
             purge(&old, &|_| (), &|| true).unwrap();
             assert!(!info.exists());
             for path in ["restored", "elsewhere"].map(|name| vol.join(name)) {
@@ -1388,7 +1469,9 @@ mod tests {
             fs::read_to_string(home.join("files/a b%.txt")).unwrap(),
             "a"
         );
-        let it = item_from_info(&home, &home.join("info/a b%.txt.trashinfo")).unwrap();
+        let it = item_from_info(&home, &home.join("info/a b%.txt.trashinfo"))
+            .unwrap()
+            .unwrap();
         assert_eq!(it.original_path, base.join("a b%.txt"));
         assert!(
             fs::read_to_string(&it.info_path)
@@ -1420,7 +1503,7 @@ mod tests {
             .map(|e| e.path())
             .find(|p| p.as_os_str().len() > 200)
             .unwrap();
-        let it = item_from_info(&home, &info).unwrap();
+        let it = item_from_info(&home, &info).unwrap().unwrap();
         assert_eq!(it.original_path, long);
         restore(std::slice::from_ref(&it)).unwrap();
         assert_eq!(fs::read_to_string(&long).unwrap(), "long");
@@ -1441,7 +1524,9 @@ mod tests {
         let moved = base.join("mounted elsewhere");
         fs::rename(&vol, &moved).unwrap();
         let vt = moved.join(format!(".Trash-{me}"));
-        let it = item_from_info(&vt, &vt.join("info/d.trashinfo")).unwrap();
+        let it = item_from_info(&vt, &vt.join("info/d.trashinfo"))
+            .unwrap()
+            .unwrap();
         restore(std::slice::from_ref(&it)).unwrap();
         assert!(moved.join("d/sub").is_dir() && !vol.exists());
 

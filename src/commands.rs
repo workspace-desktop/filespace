@@ -337,6 +337,7 @@ impl Action {
     pub fn can_be_confirmed(&self) -> bool {
         match self {
             Action::TrashPaths(items) | Action::DeletePaths(items) => items.recorded(),
+            Action::EmptyTrashNow(items) => items.recorded(),
             _ => true,
         }
     }

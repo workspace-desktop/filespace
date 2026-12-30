@@ -292,20 +292,21 @@ pub fn made_dir(p: &Path) -> io::Result<(File, (u64, u64))> {
 /// moment: the folder is opened once, and checked and deleted through the open folder. Refused
 /// if another file system is mounted in it. `force`: read-only folders in it don't prevent it.
 pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    clear(p, expected, force, &|_, _| true, &|_| (), &|| true)?;
+    clear(p, expected, force, &|_, _| true, &|_| (), &|| true, false)?;
     // (never removes a folder that has something in it)
     fs::remove_dir(p)
 }
 
 /// [`remove_dir_tree`] with `force`, but asked `go_on` before each look at an item: if not, nothing more is done, and this
-/// is an [`ErrorKind::Interrupted`]. `gone` is told of what has been deleted in it.
+/// is an [`ErrorKind::Interrupted`]. `gone` is told of what has been deleted in it. A folder in it that another program
+/// moves somewhere else keeps the rest, too.
 pub fn remove_dir_tree_while(
     p: &Path,
     expected: (u64, u64),
     gone: &dyn Fn(&fs::Metadata),
     go_on: &dyn Fn() -> bool,
 ) -> io::Result<()> {
-    clear(p, Some(expected), true, &|_, _| true, gone, go_on)?;
+    clear(p, Some(expected), true, &|_, _| true, gone, go_on, true)?;
     fs::remove_dir(p)
 }
 
@@ -323,7 +324,7 @@ pub fn clear_own_tree(
     expected: (u64, u64),
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
 ) -> io::Result<()> {
-    clear(p, Some(expected), true, is_ours, &|_| (), &|| true)
+    clear(p, Some(expected), true, is_ours, &|_| (), &|| true, false)
 }
 
 /// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it and what is there. If
@@ -337,7 +338,7 @@ pub fn remove_own_tree(
     expected: (u64, u64),
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
 ) -> io::Result<()> {
-    clear(p, Some(expected), true, is_ours, &|_| (), &|| true)?;
+    clear(p, Some(expected), true, is_ours, &|_| (), &|| true, false)?;
     fs::remove_dir(p)
 }
 
@@ -348,6 +349,7 @@ fn clear(
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
     gone: &dyn Fn(&fs::Metadata),
     go_on: &dyn Fn() -> bool,
+    only_here: bool,
 ) -> io::Result<()> {
     let (dir, inside) = pin_dir(p)?;
     let m = dir.metadata()?;
@@ -366,7 +368,8 @@ fn clear(
         make_dirs_writable(&dir, &inside, on, Path::new(""), is_ours, go_on);
         super::ops::refuse_other_fs(p, &inside, go_on)?;
     }
-    empty_dir(&inside, on, Path::new(""), is_ours, gone, go_on)
+    let here = only_here.then_some(p);
+    empty_dir(&inside, on, Path::new(""), is_ours, gone, go_on, here)
 }
 
 /// Where a folder is: on which file system, and in which mount. A bind mount has the device
@@ -393,7 +396,8 @@ impl Place {
 /// Delete everything that `is_ours` in the open folder that `inside` leads to (see [`pin_dir`]), which is
 /// at `rel` in the whole tree. Every folder in
 /// it is opened from the one around it and must be in the same place `on`: whatever names are
-/// exchanged or drives are mounted meanwhile, nothing on another drive is deleted.
+/// exchanged or drives are mounted meanwhile, nothing on another drive is deleted. `here`: the path at which it has to
+/// stay, or the rest isn't deleted.
 fn empty_dir(
     inside: &Path,
     on: Place,
@@ -401,14 +405,29 @@ fn empty_dir(
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
     gone: &dyn Fn(&fs::Metadata),
     go_on: &dyn Fn() -> bool,
+    here: Option<&Path>,
 ) -> io::Result<()> {
+    let this = here.map(|_| fs::metadata(inside)).transpose()?;
+    let may_go_on = || {
+        may_go_on(go_on)?;
+        let (Some(here), Some(this)) = (here, &this) else {
+            return Ok(());
+        };
+        match fs::symlink_metadata(here) {
+            Ok(now) if (now.dev(), now.ino()) == (this.dev(), this.ino()) => Ok(()),
+            // (this path can be too long, and the one through the open folder not)
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => Ok(()),
+            Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Err(e),
+            _ => Err(io::Error::other(MOVED)),
+        }
+    };
     let unless_gone = |r: io::Result<()>| match r {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         r => r,
     };
     let mut folders = Vec::new();
     for e in fs::read_dir(inside)? {
-        may_go_on(go_on)?;
+        may_go_on()?;
         let e = e?;
         let rel = rel.join(e.file_name());
         let meta = match e.metadata() {
@@ -426,7 +445,7 @@ fn empty_dir(
         }
     }
     for (folder, rel) in folders {
-        may_go_on(go_on)?;
+        may_go_on()?;
         let (dir, path) = match pin_dir(&folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             r => r?,
@@ -440,7 +459,10 @@ fn empty_dir(
         if !is_ours(&rel, &meta) {
             continue;
         }
-        empty_dir(&path, on, &rel, is_ours, gone, go_on)?;
+        let sub = here.zip(folder.file_name());
+        let sub = sub.map(|(here, name)| here.join(name));
+        empty_dir(&path, on, &rel, is_ours, gone, go_on, sub.as_deref())?;
+        may_go_on()?;
         match unless_gone(fs::remove_dir(&folder)) {
             // (what others have put there, so the rest can still go)
             Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {}
@@ -470,6 +492,8 @@ pub fn open_path(dir: &File) -> std::path::PathBuf {
 }
 
 pub const TAKEN: &str = "Another item has taken its place";
+pub const MOVED: &str =
+    "Another program has moved or deleted it meanwhile; a part of it can be gone";
 
 /// Set the permissions of the folder `p`, but not of a folder that a symlink in its place leads to.
 pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
@@ -1417,6 +1441,29 @@ pub mod tests {
         KINDS.lock().unwrap().push((dir, kind));
     }
 
+    /// It can get too long by a move to the Trash.
+    #[test]
+    fn a_folder_with_a_path_that_is_too_long_is_deleted() {
+        let name = format!("cockpit-long-{}-{}", std::process::id(), "x".repeat(100));
+        let dir = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        // (it can still be read through the open folder)
+        let name = "x".repeat(201);
+        let mut at = pin_dir(&dir).unwrap();
+        for _ in 0..20 {
+            fs::create_dir(at.1.join(&name)).unwrap();
+            at = pin_dir(&at.1.join(&name)).unwrap();
+            fs::write(at.1.join("file"), "").unwrap();
+        }
+        let found = fs::metadata(&dir).unwrap();
+        let gone = std::cell::Cell::new(0);
+        let count = |_: &fs::Metadata| gone.set(gone.get() + 1);
+        remove_dir_tree_while(&dir, (found.dev(), found.ino()), &count, &|| true).unwrap();
+        assert_eq!(gone.get(), 2 * 20);
+        assert!(!dir.exists());
+    }
+
     /// On a slow drive, even a look at the rest of a large folder can take minutes.
     #[test]
     fn a_folder_is_not_looked_at_any_further_once_the_user_cancels() {
@@ -1459,10 +1506,10 @@ pub mod tests {
                 assert!(!dir.exists());
                 assert_eq!(*deleted.borrow(), all);
                 // It looks at everything in it for another drive, for closed folders, for another drive in those, and
-                // to delete it, and then at the folders again.
+                // to delete it, and then at the folders again, before and after it empties them.
                 let inside = made - 1;
                 let folders = inside - 3 * 5;
-                assert_eq!(asked.get(), 4 * inside + folders);
+                assert_eq!(asked.get(), 4 * inside + 2 * folders);
                 return;
             }
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
