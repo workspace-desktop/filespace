@@ -1692,7 +1692,7 @@ pub mod tests {
     }
 
     /// Stand in for what another computer does to a file each time its folder is listed.
-    static MEANWHILE: std::sync::Mutex<Vec<Deed>> = std::sync::Mutex::new(vec![]);
+    pub static MEANWHILE: std::sync::Mutex<Vec<Deed>> = std::sync::Mutex::new(vec![]);
     type Deed = (PathBuf, fn(&Path));
 
     const LONG: Duration = Duration::from_secs(60);

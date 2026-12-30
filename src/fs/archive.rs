@@ -43,7 +43,7 @@ use std::time::Duration;
 
 use crate::fs::launch::find_in_path;
 use crate::fs::ops::{CHANGED_MSG, rename_noreplace, temp_name};
-use crate::fs::ops_ident::{Drive, Ident, WriteCheck, access_acl, written};
+use crate::fs::ops_ident::{Drive, Ident, LastLook, WriteCheck, access_acl, written};
 use crate::fs::templates;
 
 /// Error string returned by [`extract`] / [`compress`] when `cancel` was set.
@@ -771,8 +771,9 @@ fn compress_with(
     };
     // (If a program has left something out, that can be gone by now, and the next one wouldn't miss it.)
     let can_go_on = || {
-        let mut items = items.iter();
-        clear() && !items.any(|item| !cancel.load(Ordering::Relaxed) && is_gone(&parent, item))
+        let (mut items, mut look) = (items.iter(), LastLook::default());
+        let is_canceled = || cancel.load(Ordering::Relaxed);
+        clear() && !items.any(|item| !is_canceled() && is_gone(&mut look, &parent, item))
     };
     let failed = |e: io::Error| {
         let why = super::ops::io_msg(&e);
@@ -2929,12 +2930,22 @@ enum Check {
     AreThere,
 }
 
-/// Whether the `item` of [`look_at_all`] in the folder `around` isn't there any more, or is something else.
-fn is_gone(around: &Path, item: &[u8]) -> bool {
+/// Whether the `item` of [`look_at_all`] in the folder `around` isn't there any more, or is something else. On a
+/// network drive, another computer can have moved it, and this one doesn't always know that for some seconds.
+fn is_gone(look: &mut LastLook, around: &Path, item: &[u8]) -> bool {
     // (with a "/" behind it, a link to a folder would be one)
     let folder = item.strip_suffix(b"/");
     let path = around.join(OsStr::from_bytes(folder.unwrap_or(item)));
-    !fs::symlink_metadata(path).is_ok_and(|now| now.is_dir() == folder.is_some())
+    !look
+        .at(&path)
+        .is_ok_and(|now| now.is_dir() == folder.is_some())
+}
+
+fn unless_canceled(cancel: &AtomicBool) -> Result<(), ToolErr> {
+    match cancel.load(Ordering::Relaxed) {
+        true => Err(ToolErr::Canceled),
+        false => Ok(()),
+    }
 }
 
 /// One way to run a tool.
@@ -3072,7 +3083,7 @@ impl Plan {
         };
         missing.sort();
         let Some(first) = missing.first() else {
-            return Ok(());
+            return unless_canceled(cancel);
         };
         let name = String::from_utf8_lossy(first.strip_suffix(b"/").unwrap_or(first));
         let more = match missing.len() - 1 {
@@ -3086,17 +3097,16 @@ impl Plan {
     }
     fn are_there(&self, cancel: &AtomicBool) -> Result<(), ToolErr> {
         let around = self.cwd.as_deref().unwrap_or(Path::new("/"));
+        let mut look = LastLook::default();
         for item in self.items.iter() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(ToolErr::Canceled);
-            }
-            if is_gone(around, item) {
+            unless_canceled(cancel)?;
+            if is_gone(&mut look, around, item) {
                 let name = String::from_utf8_lossy(item.strip_suffix(b"/").unwrap_or(item));
                 let why = format!("“{name}” was moved, replaced or deleted in the meantime");
                 return Err(ToolErr::Failed(why));
             }
         }
-        Ok(())
+        unless_canceled(cancel)
     }
     fn tool(&self) -> String {
         Path::new(&self.argv[0])
@@ -3455,7 +3465,7 @@ fn file_at(p: &Path) -> Option<FileId> {
 
 /// Is the file `made` still the one that is called `p`? For the last look before that is removed.
 fn is_still(p: &Path, made: FileId) -> bool {
-    let now = super::ops_ident::LastLook::default().at_last(p);
+    let now = LastLook::default().at_last(p);
     now.is_ok_and(|now| now.is_file() && (now.dev(), now.ino()) == made)
 }
 
@@ -3505,7 +3515,7 @@ fn remove_output(out: &Path, file: File, made: FileId) {
 
 /// (Also if that can't be found out.)
 fn is_on_sshfs(p: &Path) -> bool {
-    let drive = super::ops_ident::LastLook::default().is_on_sshfs(p);
+    let drive = LastLook::default().is_on_sshfs(p);
     drive.unwrap_or(true)
 }
 
@@ -6259,6 +6269,58 @@ mod tests {
                 .collect();
             assert_eq!(used.len(), hidden, "{used:?}");
             assert!(!used.iter().any(|p| p.contains([':', '?'])), "{used:?}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// On a network drive, this computer can go by what it knew some seconds ago.
+    #[test]
+    fn what_another_computer_moves_away_is_missed() {
+        use crate::fs::ops_ident::tests::{MEANWHILE, OUTDATED, stand_in};
+        let d = fs::canonicalize(tmpdir("far")).unwrap();
+        for file in ["near/a", "far/a"].map(|name| d.join(name)) {
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(file, "x").unwrap();
+        }
+        fs::write(d.join("old"), "x").unwrap();
+        stand_in(d.join("far"), "fuse.sshfs");
+        let no = AtomicBool::new(false);
+        let mut plan = Plan::new(Path::new("true"), &[]).cwd(&d);
+        plan.check = Check::AreThere;
+        plan.items = Rc::new(vec![b"near/a".into(), b"far/a".into()]);
+        assert!(run_tool(&plan, &no).is_ok());
+        // If the job is canceled while it looks at the last item, it isn't done either.
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let stop = |_: &Path| STOP.store(true, Ordering::Relaxed);
+        MEANWHILE.lock().unwrap().push((d.join("far/a/x"), stop));
+        assert!(matches!(run_tool(&plan, &STOP), Err(ToolErr::Canceled)));
+
+        for (item, other, change) in [
+            // (it finds out as soon as it asks)
+            ("near/a", "gone", "exit 1"),
+            // (with sshfs, that takes more)
+            ("far/a", "old", "mv \"$d/far/a\" \"$d/far/moved\"; exit 1"),
+        ] {
+            let outdated = (d.join(item), d.join(other), usize::MAX);
+            OUTDATED.lock().unwrap().push(outdated);
+            let tools = Tools {
+                zip: program(&d, "zip", change),
+                sevenz: program(&d, "7z", "echo x > \"$d/used\""),
+                ..Default::default()
+            };
+            let (from, to) = ([d.join(item)], d.join("a.zip"));
+            let got = compress_with(&tools, &from, &to, ArchiveFormat::Zip, &no);
+            assert_eq!(got, Err("zip failed (exit code 1)".into()), "{item}");
+            assert!(!d.join("used").exists(), "{item}");
+            let Err(ToolErr::Failed(why)) = run_tool(&plan, &no) else {
+                panic!("{item}")
+            };
+            let gone = "was moved, replaced or deleted in the meantime";
+            assert_eq!(why, format!("“{item}” {gone}"));
+            OUTDATED
+                .lock()
+                .unwrap()
+                .retain(|(name, ..)| *name != d.join(item));
         }
         fs::remove_dir_all(&d).unwrap();
     }
