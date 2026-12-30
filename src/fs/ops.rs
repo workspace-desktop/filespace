@@ -2349,9 +2349,27 @@ impl<'a> Runner<'a> {
                     }
                     // (on a phone, it can have another number after that)
                     let pinned = on_device.then(|| {
-                        pin(&backup).and_then(|file| file.metadata().map(|now| (file, now)))
+                        #[cfg(test)]
+                        tests::hidden(&backup);
+                        let file = pin(&backup)?;
+                        let now = file.metadata()?;
+                        let is_same = match now.is_dir() {
+                            true => now.modified()? == dmeta.modified()?,
+                            // (gvfs can have copied it, and then it has another date)
+                            false => now.len() == dmeta.len(),
+                        };
+                        match is_same && now.file_type() == dmeta.file_type() {
+                            true => Ok((file, now)),
+                            false => Err(io::Error::other(
+                                "The item to be replaced changed in the meantime; nothing was replaced",
+                            )),
+                        }
                     });
-                    if let Err(e) = rename_noreplace(tmp, dst) {
+                    let (pinned, placed) = match pinned.transpose() {
+                        Ok(pinned) => (pinned, rename_noreplace(tmp, dst)),
+                        Err(e) => (None, Err(e)),
+                    };
+                    if let Err(e) = placed {
                         if rename_noreplace(&backup, dst).is_ok() {
                             return Err(e);
                         }
@@ -2365,19 +2383,13 @@ impl<'a> Runner<'a> {
                     }
                     #[cfg(test)]
                     tests::before_removal(&backup);
-                    let is_same = |now: &fs::Metadata| {
-                        let is_kind = now.file_type() == dmeta.file_type();
-                        is_kind && (now.is_dir() || now.len() == dmeta.len())
-                    };
                     let expected = match &pinned {
                         None => Ok(*old),
-                        Some(Ok((file, now))) if is_same(now) => match is_pinned(&backup, file) {
+                        Some((file, now)) => match is_pinned(&backup, file) {
                             Ok(true) => Ok(Ident::of(now)),
                             Ok(false) => Err(io::Error::other(ident::TAKEN)),
                             Err(e) => Err(e),
                         },
-                        Some(Ok(_)) => Err(io::Error::other(ident::TAKEN)),
-                        Some(Err(e)) => Err(io::Error::new(e.kind(), e.to_string())),
                     };
                     // (already out of sight, so read-only folders in it must not keep it)
                     let removed = expected.and_then(|old| remove_tree(&backup, Some(old), true));
@@ -9269,6 +9281,65 @@ pub mod tests {
         if dirs.iter().any(|dir| p.starts_with(dir)) {
             fs::remove_file(p).unwrap();
             write(p, "theirs");
+        }
+    }
+
+    /// Something else with this text takes the place of what is to be replaced in the folder, just before that gets a
+    /// hidden name.
+    static REPLACED_THERE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
+    pub(super) fn hidden(p: &Path) {
+        let there = REPLACED_THERE.lock().unwrap();
+        if let Some((_, text)) = there.iter().find(|(dir, _)| p.starts_with(dir)) {
+            if p.is_dir() {
+                fs::remove_dir_all(p).unwrap();
+                write(&p.join("y"), text);
+            } else {
+                fs::remove_file(p).unwrap();
+                write(p, text);
+            }
+        }
+    }
+
+    /// Another window can do that, because this takes several steps on a phone.
+    #[test]
+    fn what_others_have_replaced_meanwhile_is_not_removed() {
+        for (file, other, is_replaced) in [
+            ("notrash", None, true),
+            ("notrash", Some("theirs"), false),
+            // (without `gio`, gvfs makes a copy of the file)
+            ("notrash", Some("old"), true),
+            ("notrash/y", None, true),
+            ("notrash/y", Some("theirs"), false),
+            ("notrash/y", Some("old"), false),
+        ] {
+            let t = TempDir::new("replaced-meanwhile");
+            let phone = phone(&t.0, Phone::Usual);
+            write(&phone.join(file), "old");
+            write(&t.p("notrash"), "new");
+            let item = File::open(phone.join("notrash")).unwrap();
+            let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
+            item.set_modified(an_hour_ago).unwrap();
+            if let Some(text) = other {
+                let there = (phone.clone(), text.to_owned());
+                REPLACED_THERE.lock().unwrap().push(there);
+            }
+            let mut s = svc();
+            let id = s.submit(OpRequest::Copy {
+                sources: vec![t.p("notrash")],
+                dest_dir: phone.clone(),
+            });
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false)]);
+            let errors: Vec<_> = d.status.errors.iter().map(|(_, e)| e.clone()).collect();
+            if is_replaced {
+                assert!(errors.is_empty(), "{file}, {other:?}: {errors:?}");
+                assert_eq!(read(&phone.join("notrash")), "new");
+            } else {
+                let why = "The item to be replaced changed in the meantime; nothing was replaced";
+                assert_eq!(errors, [why], "{file}, {other:?}");
+                assert_eq!(read(&phone.join(file)), other.unwrap());
+            }
+            let left = fs::read_dir(&phone).unwrap().count();
+            assert_eq!(left, 1, "{file}, {other:?}");
         }
     }
 

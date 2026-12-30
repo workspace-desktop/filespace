@@ -60,13 +60,15 @@ fn is_changed(c: char) -> bool {
 /// The same text for all names that a phone takes for one. (And for some more: they aren't all alike.)
 fn key(name: &OsStr) -> String {
     let name = name.to_string_lossy();
-    let name: String = name.chars().filter(|c| !is_ignored(*c)).collect();
-    // ("é" can be one character, or an "e" and an accent)
-    let name = DecomposingNormalizerBorrowed::new_nfd().normalize(&name);
+    let name = name.chars().filter(|c| !is_ignored(*c));
     // (the upper case of "ß" is "SS")
-    let lower = name.chars().flat_map(char::to_lowercase);
-    let upper = lower.flat_map(char::to_uppercase);
+    let upper = name
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase);
     let key: String = upper.flat_map(char::to_lowercase).collect();
+    // ("é" can be one character, or an "e" and an accent. That comes last, as in Linux: the Greek "ͅ" is an accent,
+    // but becomes a letter, and then the accents behind it belong to that one.)
+    let key = DecomposingNormalizerBorrowed::new_nfd().normalize(&key);
     let key = key.trim_start_matches(' ');
     key.trim_end_matches(['.', ' ']).to_owned()
 }
@@ -110,9 +112,10 @@ fn known() -> MutexGuard<'static, Known> {
 }
 
 /// How long the names in a folder are remembered. Another program or the phone itself can add something in that time,
-/// so it is only as long as it has to be for the lists to take a twentieth of the time at most.
+/// and MTP can't be told not to replace it. While the folder is listed, that can happen as well, so it wouldn't help
+/// much to look again even sooner. (The first list takes long. For the next ones, gvfs still knows the old files.)
 fn how_long(took: Duration) -> Duration {
-    (took * 20).clamp(Duration::from_millis(100), Duration::from_secs(10))
+    took.clamp(Duration::from_millis(50), Duration::from_secs(10))
 }
 
 /// Forget what was in the folders for which `is_old` is true.
@@ -490,8 +493,9 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<bool> {
         && let Err(e) = rename_in(&dir, name, new)
     {
         // (it can have got another name by that)
-        if !has(&dir, name).unwrap_or(true) {
-            return Err(e);
+        if !has(&dir, name).unwrap_or(false) {
+            let (why, dir) = (super::ops::io_msg(&e), dir.display());
+            return Err(io::Error::other(format!("{why}. It is in “{dir}” now")));
         }
         // (gvfs still finds it at its old path, too, and wouldn't put it there)
         let _ = list(&source);
@@ -518,7 +522,8 @@ fn is_called(e: &io::Error, name: &OsStr, dirs: [&Path; 2]) -> io::Error {
     io::Error::other(now)
 }
 
-/// Rename `old` in the folder `dir` to `new`, which is free.
+/// Rename `old` in the folder `dir` to `new`, which is free. (`gio` and gvfs don't look at that again, but the phone
+/// refuses a name that something has in exactly this way of writing.)
 fn rename_in(dir: &Path, old: &OsStr, new: &OsStr) -> io::Result<()> {
     let from = dir.join(old);
     // (`gio` takes a name with a dash in front for an option)
@@ -546,14 +551,24 @@ fn rename_in(dir: &Path, old: &OsStr, new: &OsStr) -> io::Result<()> {
                 Ok(m) if m.is_dir() => Err(io::Error::other(&**why)),
                 _ => by_gvfs(&from, &dir.join(new)),
             };
-            forget(|at| at == dir);
+            // (another folder can have had the new name before)
+            forget(|at| at.starts_with(dir));
             // (either of them can have done it, but say that it hasn't)
             match done {
                 Ok(()) => taken(dir, new),
-                Err(e) if has(dir, old).unwrap_or(true) => return Err(e),
-                Err(e) => match taken(dir, new) {
-                    Ok(None) => return Err(e),
-                    now => now,
+                Err(e) => match has(dir, old) {
+                    Ok(true) => return Err(e),
+                    Ok(false) => match taken(dir, new) {
+                        Ok(None) => return Err(e),
+                        now => now,
+                    },
+                    // (the device doesn't answer any more)
+                    Err(_) => {
+                        let why = super::ops::io_msg(&e);
+                        let [old, new] = [old, new].map(OsStr::to_string_lossy);
+                        let now = format!("{why}. It is called “{old}” or “{new}” now");
+                        return Err(io::Error::other(now));
+                    }
                 },
             }
         }
@@ -584,7 +599,7 @@ static LEFT: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 fn move_to(dir: &Path, to: &Path, name: &OsStr) -> io::Result<()> {
     if let Err(e) = by_gvfs(&dir.join(name), &to.join(name)) {
         // (if the phone can move things, gvfs can have done it, but says that it hasn't)
-        forget(|at| at == dir || at == to);
+        forget(|at| at.starts_with(dir) || at.starts_with(to));
         let is_moved = !has(dir, name).unwrap_or(true) && has(to, name).unwrap_or(false);
         if !is_moved {
             return Err(e);
@@ -673,6 +688,8 @@ pub mod tests {
         MovesChanges,
         /// It moves nothing to another folder.
         Stuck,
+        /// It renames things in the folder "B", says that it hasn't, and doesn't answer any more.
+        Mute,
     }
     /// Stand in for phones, and note what they have renamed.
     static PHONES: Mutex<Vec<StandIn>> = Mutex::new(vec![]);
@@ -729,7 +746,7 @@ pub mod tests {
             let (is_full, is_silent) = (phone.kind == Phone::Full, phone.is_silent);
             drop(phones);
             if is_full {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_secs(1));
             }
             if is_silent {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
@@ -807,12 +824,14 @@ pub mod tests {
         let phone = phones
             .iter_mut()
             .find(|phone| from.starts_with(&phone.folder))?;
+        let is_mute = phone.kind == Phone::Mute && from.parent().unwrap().ends_with("B");
+        phone.is_silent |= is_mute;
         let (status, stderr) = match phone.kind {
             Phone::NoGio | Phone::ChangesNoGio | Phone::Unsure => {
                 return Some(Err(ErrorKind::NotFound.into()));
             }
             Phone::Fixed => (256, "gio: libmtp error:  could not set object string.\n"),
-            Phone::Late => (256, "gio: libmtp error:  no answer.\n"),
+            _ if is_mute || phone.kind == Phone::Late => (256, "gio: libmtp error:  no answer.\n"),
             _ => (0, ""),
         };
         if phone.kind != Phone::Fixed {
@@ -942,7 +961,7 @@ pub mod tests {
             known().folders.insert(dir.clone(), (until, vec![]));
             assert_eq!(is_free(&new), free, "{seconds}");
         }
-        for (took, remembered) in [(0, 100), (4, 100), (50, 1000), (3000, 10_000)] {
+        for (took, remembered) in [(0, 50), (4, 50), (160, 160), (30_000, 10_000)] {
             let took = how_long(Duration::from_millis(took));
             assert_eq!(took.as_millis(), remembered);
         }
@@ -996,6 +1015,33 @@ pub mod tests {
         fs::rename(&music, &other).unwrap();
         fs::rename(&old, &music).unwrap();
         assert_eq!(are_free(), [true; 2]);
+    }
+
+    /// The phone has given it that name, but says that it hasn't.
+    #[test]
+    fn what_was_in_a_folder_is_not_in_the_next_one_after_an_error() {
+        for (from, kind) in [
+            ("A", Phone::Late),
+            ("Other", Phone::Late),
+            ("Other", Phone::Silent),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let phone = phone(dir.path(), kind).canonicalize().unwrap();
+            let music = phone.join("A/Music");
+            let other = phone.join(from).join("x");
+            for folder in [&other, &phone.join("A")] {
+                fs::create_dir_all(folder).unwrap();
+            }
+            fs::write(other.join("photo.jpg"), "text").unwrap();
+            // (a moment ago, an empty folder had that name)
+            let until = Instant::now() + Duration::from_secs(60);
+            known().folders.insert(music.clone(), (until, vec![]));
+            let done = rename(&other, &music);
+            assert_eq!(done.is_ok(), kind == Phone::Late, "{from}: {done:?}");
+            assert!(!known().folders.contains_key(&music), "{from}, {kind:?}");
+            // (if it doesn't answer, `make` says so)
+            assert_eq!(is_free(&music.join("Photo.jpg")), done.is_err());
+        }
     }
 
     /// It has one name in both folders while it is moved, and nothing else loses that.
@@ -1154,6 +1200,34 @@ pub mod tests {
             assert!(e.contains("/A” or “") && e.ends_with("/B” now"), "{e}");
             let text = |name: &str| fs::read_to_string(b.join(name)).unwrap();
             assert_eq!([text(&names[0].1), text("x")], ["it", "theirs"]);
+        }
+    }
+
+    #[test]
+    fn both_names_are_told_if_it_can_have_each_of_them() {
+        for (from, is_dir) in [("A/x", false), ("B/x", false), ("A/x", true), ("B/x", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let phone = phone(dir.path(), Phone::Mute).canonicalize().unwrap();
+            for folder in ["A", "B"] {
+                fs::create_dir(phone.join(folder)).unwrap();
+            }
+            // (so it can't have the new name before it is there)
+            fs::write(phone.join("A/y"), "").unwrap();
+            match is_dir {
+                true => fs::create_dir(phone.join(from)).unwrap(),
+                false => fs::write(phone.join(from), "").unwrap(),
+            }
+            let e = rename(&phone.join(from), &phone.join("B/y")).unwrap_err();
+            let e = e.to_string().replace(phone.to_str().unwrap(), "");
+            let (old, place) = match renamed(&phone).as_slice() {
+                [(old, _)] => (old.clone(), ""),
+                [_, (hidden, _)] => (hidden.clone(), ". It is in “/B” now"),
+                names => panic!("{names:?}"),
+            };
+            let now = format!(". It is called “{old}” or “y” now{place}");
+            assert!(e.ends_with(&now), "{from}, {is_dir}: {e}");
+            assert_eq!(place.is_empty(), from == "B/x");
+            assert!(phone.join("B/y").exists());
         }
     }
 
@@ -1397,6 +1471,10 @@ pub mod tests {
             ("  x", "x"),
             ("end.\u{200b}", "end"),
             ("a\u{301}\u{200d}\u{323}", "a\u{323}\u{301}"),
+            // (some signs of Greek are a letter and an accent)
+            ("\u{3b1}\u{345}\u{301}", "\u{3b1}\u{3b9}\u{301}"),
+            ("\u{1fc2}\u{5b0}", "\u{1fca}\u{399}\u{5b0}"),
+            ("\u{1f80}", "\u{1f08}\u{399}"),
         ] {
             assert!(same(a, b), "{a:?}, {b:?}");
         }

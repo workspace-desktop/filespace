@@ -147,7 +147,11 @@ fn wipe(dir: &Path) {
             wipe(&p);
             let _ = fs::remove_dir(&p); // (stays if a drive is mounted there)
         } else {
-            let _ = fs::remove_file(&p);
+            // (Windows doesn't remove read-only files)
+            if fs::remove_file(&p).is_err() && e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o644));
+                let _ = fs::remove_file(&p);
+            }
         }
     }
 }
@@ -732,7 +736,11 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
                     .keys()
                     .any(|old| name_of(p).starts_with(&name_of(old)))
             };
-            let names = ["/.other program ", "/.links.cockpit-"];
+            let names = [
+                "/.other program ",
+                "/.links.cockpit-",
+                "/first of .links.cockpit-",
+            ];
             let others = names.iter().any(|own| name.contains(own)) && (disturbed || was_there());
             assert!(!temporary || others, "{log}\n  LEFT BEHIND {p:?}");
             if is_archive(p) {
