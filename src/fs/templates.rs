@@ -4,6 +4,7 @@
 //! without its extension; creating copies the template into the target folder under the
 //! template's file name, made unique ("Name (2).ext") if it already exists.
 
+use super::devices;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -101,21 +102,32 @@ pub fn instantiate(template: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "template has no file name"))?;
     let mut src = fs::File::open(template)?;
     // create_new guards against a racing creator; retry with the next free name.
+    let mut new = OpenOptions::new();
+    new.write(true).create_new(true);
     for _ in 0..1000 {
         let dest = unique_name(dest_dir, &name);
-        let mut out = match OpenOptions::new().write(true).create_new(true).open(&dest) {
+        let out = match devices::make(&dest, || new.open(&dest)) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
-        let res = io::copy(&mut src, &mut out)
-            .and_then(|_| out.set_permissions(meta.permissions()))
+        let permissions = |_| match out.set_permissions(meta.permissions()) {
+            Err(e) if super::ops_ident::has_no_perms(&e) => Ok(()),
+            result => result,
+        };
+        let res = io::copy(&mut src, &mut &out)
+            .and_then(permissions)
             .and_then(|()| super::ops_ident::written(&out));
         if let Err(e) = res {
             // (another program can have saved something under that name by now)
             let drive = super::ops_ident::Drive::of(dest_dir);
-            let _ = super::ops::remove_unfinished(&dest, out, drive);
-            return Err(e);
+            let Err(stays) = super::ops::remove_unfinished(&dest, out, drive) else {
+                return Err(e);
+            };
+            let [e, stays] = [&e, &stays].map(super::ops::io_msg);
+            return Err(io::Error::other(format!(
+                "{e}. The incomplete file could not be removed: {stays}"
+            )));
         }
         return Ok(dest);
     }
@@ -148,10 +160,6 @@ pub fn split_name(name: &str) -> (&str, &str) {
     }
 }
 
-fn exists_nofollow(p: &Path) -> bool {
-    fs::symlink_metadata(p).is_ok()
-}
-
 /// `stem` + `tag` + `ext`, shortened before the tag if it would be too long for a file name.
 pub fn tagged(stem: &str, tag: &str, ext: &str) -> String {
     const MAX: usize = 255; // (bytes)
@@ -168,13 +176,13 @@ pub fn tagged(stem: &str, tag: &str, ext: &str) -> String {
 /// `dir/name` if free, else `dir/stem (2).ext`, `(3)`, ... (`.tar.gz`-style double extensions kept together).
 pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
     let first = dir.join(name);
-    if !exists_nofollow(&first) {
+    if devices::is_free(&first) {
         return first;
     }
     let (stem, ext) = split_name(name);
     for n in 2u64.. {
         let cand = dir.join(tagged(stem, &format!(" ({n})"), ext));
-        if !exists_nofollow(&cand) {
+        if devices::is_free(&cand) {
             return cand;
         }
     }
@@ -333,6 +341,14 @@ mod tests {
         let b = instantiate(&tpl, &dest).unwrap();
         assert_eq!(b, dest.join("Script (2).sh"));
         assert!(instantiate(&tpl_dir, &dest).is_err());
+
+        // A phone can give it another name.
+        let phone = devices::tests::phone(&d, devices::tests::Phone::Changes);
+        let odd = tpl_dir.join("what?.txt");
+        fs::write(&odd, "text").unwrap();
+        let e = instantiate(&odd, &phone).unwrap_err().to_string();
+        assert!(e.contains("“what_.txt”"), "{e}");
+        assert!(fs::read_dir(&phone).unwrap().next().is_none());
         fs::remove_dir_all(&d).unwrap();
     }
 }

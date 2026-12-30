@@ -1012,6 +1012,12 @@ pub fn lacks_unix_perms(p: &Path) -> bool {
     )
 }
 
+/// Does this error say that a drive has no permissions? That is so for phones and SMB in GNOME's network
+/// folders.
+pub fn has_no_perms(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EOPNOTSUPP)
+}
+
 /// Is the file system holding `p` a program (FUSE)?
 pub fn is_fuse(p: &Path) -> bool {
     fs_kind(p) == Some(FUSE_SUPER_MAGIC)
@@ -1034,6 +1040,18 @@ pub fn dates_follow_links(dir: &Path) -> bool {
     if fs_kind(dir).is_some_and(|kind| kind != FUSE_SUPER_MAGIC) {
         return false;
     }
+    mounted_as(dir).is_none_or(|kind| {
+        ["fuse.sshfs", "fuse.gvfsd-fuse", "fuse.kio-fuse"].contains(&kind.as_str())
+    })
+}
+
+/// Which program (FUSE) provides the drive with the folder `dir`, such as "fuse.sshfs".
+pub fn fuse_kind(dir: &Path) -> Option<String> {
+    is_fuse(dir).then(|| mounted_as(dir)).flatten()
+}
+
+/// What the drive with the folder `dir` was mounted as, if the system says so.
+fn mounted_as(dir: &Path) -> Option<String> {
     let kind = fs::metadata(dir).ok();
     let kind = kind.and_then(|m| super::mounts::fs_type(m.dev()));
     #[cfg(test)]
@@ -1041,9 +1059,7 @@ pub fn dates_follow_links(dir: &Path) -> bool {
         Some(known) => Some(known.to_owned()).filter(|kind| !kind.ends_with('?')),
         None => kind,
     };
-    kind.is_none_or(|kind| {
-        ["fuse.sshfs", "fuse.gvfsd-fuse", "fuse.kio-fuse"].contains(&kind.as_str())
-    })
+    kind
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1465,12 +1481,14 @@ pub mod tests {
     /// Stand in for folders on drives of another kind ("fuse…", or NFS).
     static KINDS: std::sync::Mutex<Vec<(PathBuf, &str)>> = std::sync::Mutex::new(vec![]);
     pub(super) fn kind(p: &Path) -> Option<&'static str> {
+        let real = fs::canonicalize(p).unwrap_or_default();
         let kinds = KINDS.lock().unwrap();
         // (the way into an open folder)
         let open = p.parent().filter(|dir| dir.starts_with("/proc/self/fd"));
         let open = open.and_then(|dir| fs::read_link(dir).ok());
         let p = open.as_deref().unwrap_or(p);
-        let known = kinds.iter().find(|(dir, _)| p.starts_with(dir));
+        let is_in = |dir: &PathBuf| p.starts_with(dir) || real.starts_with(dir);
+        let known = kinds.iter().find(|(dir, _)| is_in(dir));
         known.map(|(_, kind)| *kind)
     }
     pub fn stand_in(dir: PathBuf, kind: &'static str) {

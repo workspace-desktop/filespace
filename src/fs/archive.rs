@@ -287,6 +287,12 @@ fn extract_with(
         let inside = file.map(|file| kind_inside(file, cancel)).transpose();
         let inside = inside.map_err(failed)?.flatten();
         let kind = inside.unwrap_or(kind);
+        // (Cockpit itself makes the file if it is only one)
+        if !matches!(kind, Kind::Single(_)) && super::devices::is_on_device(&dest_parent) {
+            return Err(format!(
+                "“{display}” can't be extracted on this device. Extract it on the computer, and copy the folder"
+            ));
+        }
         let mut tools = tools.clone();
         // bsdtar and unzip read only one volume, and don't mention the others if it ends between two files. And
         // bsdtar doesn't mention that what is in a RAR archive is damaged.
@@ -3732,6 +3738,7 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::devices::tests::{Phone, phone};
     use std::time::Instant;
 
     fn extract(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
@@ -7455,6 +7462,35 @@ mod tests {
             unrar: its(&all.unrar, "unrar"),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_archive_on_a_phone_never_replaces_another_one() {
+        let (d, no) = (tmpdir("on-a-phone"), AtomicBool::new(false));
+        let phone = phone(&d, Phone::Usual);
+        fs::write(d.join("file"), "text").unwrap();
+        fs::write(phone.join("A.ZIP"), "theirs").unwrap();
+        let (from, to) = ([d.join("file")], phone.join("a.zip"));
+        let made = compress_with(available_tools(), &from, &to, ArchiveFormat::Zip, &no).unwrap();
+        assert_eq!(made, phone.join("a (2).zip"));
+        assert_eq!(fs::read_to_string(phone.join("A.ZIP")).unwrap(), "theirs");
+        // What the programs extract can't get its dates there.
+        let failed = extract_with(available_tools(), &made, &phone, &no).unwrap_err();
+        assert!(
+            failed.contains("can't be extracted on this device"),
+            "{failed}"
+        );
+        assert_eq!(names(&phone), ["A.ZIP", "a (2).zip"]);
+        // (a single file gets none)
+        if available_tools().gzip.is_some() {
+            let mut packed = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            io::Write::write_all(&mut packed, b"text").unwrap();
+            fs::write(d.join("a.zip.gz"), packed.finish().unwrap()).unwrap();
+            let got = extract_with(available_tools(), &d.join("a.zip.gz"), &phone, &no).unwrap();
+            assert_eq!(got, phone.join("a (3).zip"));
+            assert_eq!(fs::read_to_string(got).unwrap(), "text");
+        }
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// Some programs take "*", "?" or "[" in the name of an archive for a pattern.

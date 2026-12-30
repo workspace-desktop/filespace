@@ -96,6 +96,14 @@ First public version (0.1.0), not yet tagged.
   and nothing was saved any more.
 - A copied file or folder gets its name once it is whole. A crash used to leave a part of it
   behind that looked finished. What a crash leaves under a temporary name is shown now.
+- On phones and cameras, a file no longer replaces another one without a question. A phone takes
+  `photo.jpg` and `Photo.jpg` for the same name, and Cockpit didn't know that: copying the second one
+  there replaced the first, and renaming `photo.jpg` to `Photo.jpg` deleted it.
+- What is moved to a phone, or to a Windows share that GNOME shows as a folder, no longer stays on the
+  computer as well, and copies there end without a warning for each file. Folders on a phone can be
+  renamed if `gio` is installed. A phone keeps neither the permissions nor the dates of files.
+- Overwrite works on phones and in GNOME's network folders. They have no Trash, so Cockpit asks about
+  deleting the old file for good.
 - Renaming or moving a file on a drive mounted with sshfs no longer leaves the old name there, too.
 - A link that is copied to a drive mounted with sshfs no longer changes the date of the file it leads
   to, one that leads nowhere can be moved there, and links on a Mac's drive can be renamed.

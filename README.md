@@ -313,6 +313,9 @@ of 200,000 name records and 24 MiB of encoded names and folder paths.
   under such a name is shown like any other file. On a network drive it can also belong to a
   copy that another computer is still making. Where things can't be renamed, on phones for
   example, a copy has its name from the start.
+- Phones and cameras take `photo.jpg` and `Photo.jpg` for the same name, and replace the first with
+  the second without a word. Cockpit asks before that. It knows them if GNOME's gvfs shows their
+  files, and renames things there with `gio`.
 - Overwritten items go to the trash, so Undo can bring them back.
 - Undo checks the identity, size and modification time captured when a file was
   created and skips changed files.

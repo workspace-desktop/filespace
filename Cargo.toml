@@ -41,6 +41,8 @@ egui_commonmark = { version = "0.25", default-features = false, features = ["pul
 pulldown-cmark = { version = "0.13", default-features = false }
 egui-phosphor = { version = "0.14.0", features = ["regular", "fill"] }
 flate2 = "1"
+# Which names a phone takes for the same; already in the locked graph.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
 zstd = "0.14"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm", "hdr", "exr", "dds", "ff", "rayon"] }
