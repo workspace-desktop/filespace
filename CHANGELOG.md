@@ -21,6 +21,8 @@ First public version (0.1.0), not yet tagged.
 - Without rounded corners (Options → Appearance → Rounded corners), rows, buttons and
   selections are square as well.
 - Details, List, Icons, Tree and Columns views with per-folder view preferences.
+- `cockpit --select FILE…` opens the folder of a file with the file selected, for other programs that
+  show where something is. If the files are in several folders, each folder gets a tab.
 - Optional accent highlight for new and renamed entries in open folders, with a command-palette toggle.
 - Per-folder Manual sort with drag or keyboard reordering in Details, List and Icons.
 - Free placement in Icons, with optional snapping, spatial keyboard navigation and cleanup.
@@ -78,6 +80,9 @@ First public version (0.1.0), not yet tagged.
 
 ### Fixed
 
+- Bookmarks, stars, folder views and open tabs are saved, also if one of them, or a folder visited
+  lately, has a name that isn't UTF-8 (old ones in Latin-1, for example). Until now, that was an error
+  and nothing was saved any more.
 - A copied file or folder gets its name once it is whole. A crash used to leave a part of it
   behind that looked finished. What a crash leaves under a temporary name is shown now.
 - Renaming or moving a file on a drive mounted with sshfs no longer leaves the old name there, too.

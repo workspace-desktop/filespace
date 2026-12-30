@@ -369,6 +369,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     egui::ScrollArea::vertical()
         .id_salt(("details", tab.id))
         .auto_shrink([false, false])
+        // (or egui would still scroll to where it was after its place has changed)
+        .animated(!tab.reveal)
         .show_viewport(ui, |ui, vp| {
             let origin = ui.max_rect().min;
             let width = ui.max_rect().width().max(avail - 2.0);

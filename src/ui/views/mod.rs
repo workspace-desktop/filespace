@@ -1589,7 +1589,15 @@ pub fn drag_autoscroll(ui: &mut Ui, env: &ViewEnv, clip: Rect) {
 
 // ============================================================================ scrolling
 
-/// Scroll the cursor item into view when requested (`rect_of` gives content-space rects).
+/// Whether a view of this size has to scroll to the cursor item, which is at this place in it: when requested, or if one
+/// of the two has changed since. (That is only asked for [`Tab::reveal`].)
+fn wants_scroll(tab: &mut Tab, place: Rect, view: Vec2) -> bool {
+    let now = Some((place, view));
+    let moved = std::mem::replace(&mut tab.revealed_at, now) != now;
+    std::mem::take(&mut tab.scroll_to_cursor) || moved
+}
+
+/// Scroll the cursor item into view when necessary (`rect_of` gives content-space rects).
 pub fn scroll_to_cursor(
     ui: &Ui,
     tab: &mut Tab,
@@ -1597,13 +1605,15 @@ pub fn scroll_to_cursor(
     origin: Pos2,
     rect_of: &dyn Fn(usize) -> Rect,
 ) {
-    if !tab.scroll_to_cursor {
+    if !tab.scroll_to_cursor && !tab.reveal {
         return;
     }
     match cursor_pos(tab, items) {
         Some(k) => {
-            ui.scroll_to_rect(rect_of(k).translate(origin.to_vec2()), None);
-            tab.scroll_to_cursor = false;
+            let place = rect_of(k);
+            if wants_scroll(tab, place, ui.clip_rect().size()) {
+                ui.scroll_to_rect(place.translate(origin.to_vec2()), None);
+            }
         }
         None => {
             let loading = matches!(tab.listing.state, ScanState::Loading | ScanState::Partial);

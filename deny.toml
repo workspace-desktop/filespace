@@ -8,7 +8,6 @@ all-features = true
 version = 2
 ignore = [
     { id = "RUSTSEC-2026-0197", reason = "cgmath 0.18.0 is required transitively by truck-base 0.5.0 with no patched release; Cockpit never calls Matrix::swap_columns and STEP meshing runs in an isolated helper process." },
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5 is required transitively by accesskit_unix, ashpd, atspi and oo7 with no patched 5.x release; Cockpit offers no D-Bus service, and only its connections for screen readers (and for portals in the GPUI edition) can be cut off (issue #73)." },
 ]
 
 [licenses]

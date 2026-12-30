@@ -193,6 +193,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     };
     scroll
         .auto_shrink([false, false])
+        .animated(!tab.reveal)
         .show_viewport(ui, |ui, vp| {
             let origin = ui.max_rect().min;
             let total_h = PAD * 2.0 + n_rows as f32 * tile_h + tile_h * 0.5;

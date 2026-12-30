@@ -147,16 +147,16 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                 _ => {}
                             }
                             let mut scroll = egui::ScrollArea::vertical();
+                            let view = vec2(258., height - 35.);
                             if index == active
-                                && tab.scroll_to_cursor
-                                && let Some(row) = items
-                                    .iter()
-                                    .position(|e| tab.cursor.as_ref() == Some(&e.path))
+                                && (tab.scroll_to_cursor || tab.reveal)
+                                && let Some(row) = cursor_pos(tab, &items)
+                                && let top = row as f32 * step
+                                && let size = vec2(258., row_h)
+                                && let place = Rect::from_min_size(egui::pos2(0., top), size)
+                                && wants_scroll(tab, place, view)
                             {
-                                scroll = scroll.vertical_scroll_offset(
-                                    (row as f32 * step - (height - 35.) / 2.).max(0.),
-                                );
-                                tab.scroll_to_cursor = false;
+                                scroll = scroll.vertical_scroll_offset((top - view.y / 2.).max(0.));
                             }
                             scroll
                                 .id_salt(("finder-column", tab.id, &column.path))

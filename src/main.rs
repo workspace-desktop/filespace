@@ -18,8 +18,6 @@ mod ui;
 mod window;
 mod workspace;
 
-use std::path::PathBuf;
-
 fn main() -> eframe::Result {
     ui::configure_allocator();
     // The Inspector meshes STEP files and plays media in child processes running this binary.
@@ -38,18 +36,8 @@ fn main() -> eframe::Result {
     let address = std::env::args_os()
         .nth(1)
         .and_then(|a| fs::web::Address::parse(&a.to_string_lossy()));
-    let start: Option<PathBuf> = std::env::args_os()
-        .nth(1)
-        .filter(|_| address.is_none())
-        .map(launch_args::arg_to_path)
-        .map(|p| {
-            let p = if p.is_relative() {
-                std::env::current_dir().unwrap_or_default().join(p)
-            } else {
-                p
-            };
-            app::normalize(&p)
-        });
+    let args = std::env::args_os().skip(1);
+    let start = launch_args::Start::new(args.filter(|_| address.is_none()));
 
     let options = eframe::NativeOptions {
         // client-side decorations: the header bar draws the window controls (see ui::chrome)
@@ -68,7 +56,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             ui::install_fonts(&cc.egui_ctx);
-            let mut app = app::CockpitApp::new(cc, start);
+            let mut app = app::CockpitApp::new(cc, start.folder);
+            app.select_at_start(start.select);
             if let Some(address) = address {
                 app.open_web(address);
             }
