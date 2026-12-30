@@ -4641,6 +4641,7 @@ pub(crate) fn temp_name_owner(name: &str) -> Option<(u32, u64)> {
 
 /// The same with what is in front of the numbers. (Before its first release, Filespace was called Cockpit.)
 fn temp_name_parts(name: &str) -> Option<(&'static str, u32, u64)> {
+    let name = name.strip_prefix('.')?;
     [".filespace-", COCKPIT].into_iter().find_map(|mark| {
         let (_, numbers) = name.rsplit_once(mark)?;
         let (pid, n) = numbers.split_once('-')?;
@@ -9839,6 +9840,21 @@ pub mod tests {
                 let flags = if on_purpose { 0x22 } else { 0x20 };
                 check(&format!("dst/{name}"), flags, 0o644);
             }
+        }
+        // A name that only ends like a temporary one is somebody's own.
+        for (from, to) in [
+            ("a.filespace-1-2", "a"),
+            ("a.cockpit-1-2", "b"),
+            (".filespace-1-2", "c"),
+            ("a", ".cockpit-1-2"),
+        ] {
+            put(&format!("dst/{from}"), 0x22, 0o644);
+            let request = OpRequest::Rename {
+                items: vec![(t.p("dst").join(from), to.into())],
+            };
+            let d = run(&mut s, request);
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+            check(&format!("dst/{to}"), 0x22, 0o644);
         }
         assert!(!items_set_aside().iter().any(|(p, _)| p.starts_with(&t.0)));
         for folder in ["src/folder", "copied/folder"] {
