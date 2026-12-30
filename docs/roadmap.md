@@ -20,15 +20,15 @@ that has it, wherever it is.
 - People tag in the window, scripts and agents with a command.
 - Tags are kept in a database (SQLite), so that a tag with thousands of files opens at once.
 - A file keeps its tags when it is moved or renamed, also by another program. To decide: how a file is recognized
-  again. Its path changes, its number on the drive (inode) changes when an editor saves by replacing it, and
-  attributes on the file (`user.xdg.tags`, which Dolphin uses) don't exist on every drive and get lost in the same way.
-  It probably takes two of them together.
+  again. Its path changes, its number on the drive (inode) changes when it moves to another drive or an editor saves
+  by replacing it, and attributes on the file (`user.xdg.tags`, which Dolphin uses) don't exist on every drive and can
+  get lost in the same ways. It probably takes two of them together.
 - To decide: whether tags also go onto the file as `user.xdg.tags`, so that Dolphin shows them too.
 - The database never owns files: if it is lost, only the tags are.
 
 Worth a look: [Hyperplane](https://codeberg.org/kramo/hyperplane), a file manager for GNOME that works with
-categories instead of folders. It stores them as real folders (`Pictures/Art/Animals/`), so tagging a file moves it.
-Here the files should stay where they are.
+categories instead of folders. (It hasn't been developed since March 2026.) It stores them as real folders
+(`Pictures/Art/Animals/`), so tagging a file moves it. Here the files should stay where they are.
 
 ## Show what is happening in the folder itself
 
