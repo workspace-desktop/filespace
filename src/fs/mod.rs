@@ -4,6 +4,7 @@ pub mod archive;
 pub mod arrangements;
 pub mod canvas;
 pub mod clipboard;
+mod devices;
 pub mod dirload;
 pub mod launch;
 pub mod media_edit;

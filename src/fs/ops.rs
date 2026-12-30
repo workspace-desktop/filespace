@@ -26,10 +26,11 @@
 //!   directory entries) before anything is removed from the source, and only entries that were
 //!   copied and are still identical (dev, inode, mtime, size) are removed, bottom-up. Anything
 //!   that changed, appeared meanwhile, or whose permissions/timestamps could not be preserved
-//!   is kept and reported. On a network drive that is up to its server, and not to what this
-//!   computer remembers (`ident::LastLook`).
+//!   is kept and reported. (But a phone keeps none of them, and SMB in GNOME's network folders no
+//!   permissions.) On a network drive that is up to its server, and not to what this computer
+//!   remembers (`ident::LastLook`).
 //! - **Overwrite is undoable.** A replaced destination goes to the Trash (exact entry recorded)
-//!   so Undo can bring it back.
+//!   so Undo can bring it back. Where there is none, the user has to agree to delete it for good.
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use std::cell::RefCell;
@@ -48,7 +49,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::mounts::{PATIENCE, statvfs};
 use crate::fs::ops_ident::{self as ident, Drive, Ident, XEnd};
-use crate::fs::{media_edit, templates, trash};
+use crate::fs::{devices, media_edit, templates, trash};
 
 pub type JobId = u64;
 
@@ -1115,6 +1116,7 @@ impl<'a> Runner<'a> {
             Ok(()) => r.execute(&job.task),
             Err(why) => why,
         };
+        devices::settle();
         let state = r.final_state(fatal);
         let undo = if job.record_undo {
             r.undo_record(&job.task)
@@ -1712,7 +1714,8 @@ impl<'a> Runner<'a> {
     /// Where `src` is copied to before the copy gets its name `dst`: to a hidden name beside it, as
     /// a copy that a crash cut off must not look like a whole one. If things can't get another name
     /// there, a copy is made at `dst` right away. (Not when moving: what is there of it is deleted if
-    /// it doesn't get whole, and at `dst` others could have added something meanwhile.)
+    /// it doesn't get whole, and at `dst` others could have added something meanwhile. That can't be with
+    /// a file, though, and some phones only rename one by copying it once more.)
     fn staging(&mut self, src: &Path, dst: &Path, mv: bool) -> Option<PathBuf> {
         if let Err(e) = fs::symlink_metadata(dst)
             && e.kind() != ErrorKind::NotFound
@@ -1730,11 +1733,14 @@ impl<'a> Runner<'a> {
             true => fits(self.longest) || fits(self.longest_in(src)),
             false => fits(0),
         };
-        Some(if mv || all_fit() && self.can_rename(dir, folder) {
-            tmp
-        } else {
-            dst.to_path_buf()
-        })
+        let in_place = !folder && devices::is_on_device(dir);
+        Some(
+            if mv && !in_place || all_fit() && self.can_rename(dir, folder) {
+                tmp
+            } else {
+                dst.to_path_buf()
+            },
+        )
     }
 
     /// How much longer than the path of the folder `root` the longest one in it is.
@@ -1860,6 +1866,10 @@ impl<'a> Runner<'a> {
             return Placed::failed();
         };
         let Ok(dmeta) = fs::symlink_metadata(dst) else {
+            // (or it is there, with another way of writing the same name)
+            if let Some(there) = devices::taken_by(dst) {
+                return self.transfer(src, &there, mv);
+            }
             let new = self.place_new(src, dst, mv);
             return self.remember(new);
         };
@@ -2054,15 +2064,21 @@ impl<'a> Runner<'a> {
     fn transfer_again(&mut self, src: &Path, dst: &Path, mv: bool) -> Placed {
         // A server keeps the name of a deleted file while somebody still has the file open, but
         // shows nothing there. That can last, and every try could mean to copy everything again.
-        if !exists_nofollow(dst) {
-            self.err(
-                src,
-                format!(
-                    "“{}” cannot be used as the name: it was deleted, but seems to be open somewhere",
-                    display_name(dst)
-                ),
-            );
-            return Placed::failed();
+        let is_there = || exists_nofollow(dst) || devices::taken_by(dst).is_some();
+        let started = Instant::now();
+        while !is_there() {
+            let is_free = devices::is_free(dst);
+            // (for a second, the system still remembers that nothing was there on a phone)
+            if is_free || started.elapsed().as_millis() > 1500 {
+                let name = display_name(dst);
+                let why = match is_free {
+                    true => "it was deleted, but seems to be open somewhere",
+                    false => "something has it that can't be read",
+                };
+                self.err(src, format!("“{name}” cannot be used as the name: {why}"));
+                return Placed::failed();
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
         self.transfer(src, dst, mv)
     }
@@ -2261,12 +2277,18 @@ impl<'a> Runner<'a> {
         old: &Ident,
         permanent: bool,
     ) -> io::Result<Swap> {
+        let changed = || {
+            let why = "The item to be replaced changed in the meantime; nothing was replaced";
+            io::Error::other(why)
+        };
         match fs::symlink_metadata(dst) {
+            Ok(_) if devices::is_gone(dst) => {
+                rename_noreplace(tmp, dst)?;
+                return Ok(Swap::Fresh);
+            }
             Ok(m) if old.unchanged(&m) => {}
             Ok(_) => {
-                return Err(io::Error::other(
-                    "The item to be replaced changed in the meantime; nothing was replaced",
-                ));
+                return Err(changed());
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 rename_noreplace(tmp, dst)?;
@@ -2309,11 +2331,11 @@ impl<'a> Runner<'a> {
                 let (mut backup, dmeta) = self.take(dst)?;
                 if !old.unchanged(&dmeta) {
                     self.put_back(&backup, dst);
-                    return Err(io::Error::other(
-                        "The item to be replaced changed in the meantime; nothing was replaced",
-                    ));
+                    return Err(changed());
                 }
-                if !dmeta.is_dir() && !tmeta.is_dir() && backup == dst {
+                // (gvfs would delete the old one on a phone, and then copy the new one again)
+                let on_device = dst.parent().is_some_and(devices::is_on_device);
+                if !dmeta.is_dir() && !tmeta.is_dir() && backup == dst && !on_device {
                     // explicit user-chosen overwrite: an atomic replacing rename is intended
                     fs::rename(tmp, dst)?;
                     got_name(tmp, dst);
@@ -2321,11 +2343,34 @@ impl<'a> Runner<'a> {
                     if dmeta.is_dir() {
                         refuse_other_fs(dst, dst, &|| true)?;
                     }
+                    // (as long as it is open, nothing else gets its number)
+                    let before = on_device.then(|| pin(dst)).transpose()?;
                     if backup == dst {
                         backup = temp_name(dst.parent().unwrap_or(Path::new("/")), dst);
                         rename_noreplace(dst, &backup)?;
                     }
-                    if let Err(e) = rename_noreplace(tmp, dst) {
+                    let pinned = on_device.then(|| {
+                        #[cfg(test)]
+                        tests::hidden(&backup);
+                        let file = pin(&backup)?;
+                        let now = file.metadata()?;
+                        // If gvfs has renamed it, it still has its number, but can have another date, because that
+                        // can be a copy. If the phone has done it by itself, that is the other way round.
+                        let is_same = (now.dev(), now.ino()) == (dmeta.dev(), dmeta.ino())
+                            || now.file_type() == dmeta.file_type()
+                                && now.modified()? == dmeta.modified()?
+                                && now.len() == dmeta.len();
+                        match is_same {
+                            true => Ok((file, now)),
+                            false => Err(changed()),
+                        }
+                    });
+                    drop(before);
+                    let (pinned, placed) = match pinned.transpose() {
+                        Ok(pinned) => (pinned, rename_noreplace(tmp, dst)),
+                        Err(e) => (None, Err(e)),
+                    };
+                    if let Err(e) = placed {
                         if rename_noreplace(&backup, dst).is_ok() {
                             return Err(e);
                         }
@@ -2337,8 +2382,19 @@ impl<'a> Runner<'a> {
                             display_name(&at)
                         )));
                     }
+                    #[cfg(test)]
+                    tests::before_removal(&backup);
+                    let expected = match &pinned {
+                        None => Ok(*old),
+                        Some((file, now)) => match is_pinned(&backup, file) {
+                            Ok(true) => Ok(Ident::of(now)),
+                            Ok(false) => Err(io::Error::other(ident::TAKEN)),
+                            Err(e) => Err(e),
+                        },
+                    };
                     // (already out of sight, so read-only folders in it must not keep it)
-                    if let Err(e) = remove_tree(&backup, Some(*old), true) {
+                    let removed = expected.and_then(|old| remove_tree(&backup, Some(old), true));
+                    if let Err(e) = removed {
                         self.err(
                             &backup,
                             format!("Could not remove the replaced item: {}", io_msg(&e)),
@@ -2421,7 +2477,7 @@ impl<'a> Runner<'a> {
             return (true, true);
         }
         if ft.is_dir() {
-            if let Err(e) = fs::create_dir(dst) {
+            if let Err(e) = devices::make(dst, |dst| fs::create_dir(dst)) {
                 self.io_err(src, &e);
                 return (false, false);
             }
@@ -2534,11 +2590,9 @@ impl<'a> Runner<'a> {
             ));
         }
         // create_new: never replaces anything; success is our receipt that this job created `dst`
-        let mut w = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dst)?;
+        let mut new = OpenOptions::new();
+        new.write(true).create_new(true).mode(0o600);
+        let mut w = devices::make(dst, |dst| new.open(dst))?;
         let mut buf = std::mem::take(&mut self.buf);
         if buf.len() < COPY_BUF {
             buf = vec![0; COPY_BUF];
@@ -2572,7 +2626,7 @@ impl<'a> Runner<'a> {
         })();
         self.buf = buf;
         if let Err(e) = res {
-            let _ = remove_unfinished(dst, w, drive);
+            self.remove_unfinished(dst, w, drive);
             return Err(e);
         }
         let meta_ok = self.finish_meta(src, dst, &before, Some((&r, &w)));
@@ -2584,13 +2638,21 @@ impl<'a> Runner<'a> {
             false => ident::written(&w),
         };
         if let Err(e) = whole {
-            let _ = remove_unfinished(dst, w, drive);
+            self.remove_unfinished(dst, w, drive);
             return Err(e);
         }
         #[cfg(test)]
         tests::meanwhile(dst, dst);
-        let made = still_there(dst, &w, drive);
+        let made = still_there(dst, &w, drive).ok().flatten();
         Ok((Ident::of(&before), size, made, meta_ok))
+    }
+
+    /// Like the function `remove_unfinished`. An unfinished copy that stays is reported: it looks like a whole one.
+    fn remove_unfinished(&mut self, dst: &Path, w: File, drive: Drive) {
+        if let Err(e) = remove_unfinished(dst, w, drive) {
+            let why = format!("The incomplete copy could not be removed: {}", io_msg(&e));
+            self.err(dst, why);
+        }
     }
 
     /// Copy extended attributes, permissions and timestamps from `meta`/`src` onto the fresh
@@ -2603,6 +2665,10 @@ impl<'a> Runner<'a> {
         meta: &fs::Metadata,
         files: Option<(&File, &File)>,
     ) -> bool {
+        // (they keep nothing of that)
+        if dst.parent().is_some_and(devices::is_on_device) {
+            return true;
+        }
         // xattrs first: setting an ACL before the final chmod keeps mode and ACL mask consistent
         let copy = |src, dst| ident::copy_xattrs(src, dst, meta.mode());
         let warns = match files {
@@ -2623,6 +2689,7 @@ impl<'a> Runner<'a> {
                 None => ident::set_dir_mode(dst, mode),
             };
             if let Err(e) = r
+                && !ident::has_no_perms(&e)
                 && !ident::lacks_unix_perms(dst)
             {
                 self.err(
@@ -3215,7 +3282,7 @@ impl<'a> Runner<'a> {
             let mut back = None;
             if within(orig, &lost) {
                 self.err(cur, "Left here, because its folder could not be restored");
-            } else if exists_nofollow(&to) {
+            } else if !devices::is_free(&to) {
                 let folder = display_name(orig.parent().unwrap_or(orig));
                 self.err(
                     cur,
@@ -3377,7 +3444,7 @@ impl<'a> Runner<'a> {
         // phase 1: move items whose target is occupied (by another batch item, or by the item
         // itself for case-only renames on case-insensitive filesystems) to temporary names
         for p in plan.iter_mut() {
-            if exists_nofollow(&p.dst) {
+            if !devices::is_free(&p.dst) {
                 let parent = p.src.parent().unwrap_or(Path::new("/"));
                 let tmp = temp_name(parent, &p.src);
                 match rename_noreplace(&p.src, &tmp) {
@@ -3642,15 +3709,12 @@ impl<'a> Runner<'a> {
         self.set_state(JobState::Running);
         self.touch(path.parent());
         let name = display_name(path);
-        let r = if dir {
-            fs::create_dir(path)
-        } else {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map(|_| ())
-        };
+        let mut new = OpenOptions::new();
+        new.write(true).create_new(true);
+        let r = devices::make(path, |path| match dir {
+            true => fs::create_dir(path),
+            false => new.open(path).map(drop),
+        });
         match r {
             Ok(()) => {
                 self.progressed = true;
@@ -3716,15 +3780,35 @@ fn longer(item: &walkdir::DirEntry, root: &Path) -> usize {
     }
 }
 
+/// Open the item `p` only for its number: until this is closed, nothing else on its drive gets that.
+pub(super) fn pin(p: &Path) -> io::Result<File> {
+    let mut file = File::options();
+    let file = file.read(true);
+    file.custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(p)
+}
+
+/// Is the item at `p` the one that was opened with [`pin`]?
+fn is_pinned(p: &Path, pinned: &File) -> io::Result<bool> {
+    let (now, made) = (fs::symlink_metadata(p)?, pinned.metadata()?);
+    Ok((now.dev(), now.ino()) == (made.dev(), made.ino()))
+}
+
 /// Remove the file `p`, unless it is another one than the unfinished copy `w`.
 pub(crate) fn remove_unfinished(p: &Path, w: File, drive: Drive) -> io::Result<()> {
     #[cfg(test)]
     tests::meanwhile(p, p);
-    if still_there(p, &w, drive).is_none() {
+    let pinned = pin(p);
+    if still_there(p, &w, drive)?.is_none() {
         return Ok(());
     }
+    // (another file can look like it, but as long as both are open, each has a number of its own)
+    let (pinned, made) = (pinned?, w.metadata()?);
+    let now = pinned.metadata()?;
+    if (now.dev(), now.ino()) != (made.dev(), made.ino()) {
+        return Err(io::Error::other(ident::TAKEN));
+    }
     drop(w);
-    fs::remove_file(p)
+    remove_new(p, &pinned)
 }
 
 /// Remove our own unfinished copy `out` at `tmp`. It has the permissions of the original
@@ -3737,14 +3821,52 @@ fn remove_staging(tmp: &Path, out: &CopyOut) -> io::Result<()> {
     let is_ours = |rel: &Path, now: &fs::Metadata| {
         made.get(rel).is_some_and(|m| out.man.drive.is_same(m, now))
     };
+    let pinned = pin(tmp);
     match out.man.folder {
         Some(id) => ident::remove_own_tree(tmp, id, &is_ours),
-        None if is_ours(Path::new(""), &ident::look_anew(tmp)?) => fs::remove_file(tmp),
+        None if is_ours(Path::new(""), &ident::look_anew(tmp)?) => remove_new(tmp, &pinned?),
         None => Err(io::Error::other(format!(
             "{}; nothing was deleted",
             ident::TAKEN
         ))),
     }
+}
+
+/// Remove a file that this run has made and closed just now, if it is still there. `made`: see [`pin`].
+pub(crate) fn remove_new(p: &Path, made: &File) -> io::Result<()> {
+    // A drive of a program (FUSE) can hear a moment later that a file was closed. If it takes it for an open
+    // one, it only gives it a hidden name, and on a phone, that means to copy it.
+    let started = Instant::now();
+    let mut waited = ident::is_fuse(p);
+    if waited {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let remove = |waited| {
+        // (another program can have saved something here meanwhile)
+        if waited && !is_pinned(p, made)? {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        tests::is_closed(p)?;
+        fs::remove_file(p).map(|()| true)
+    };
+    loop {
+        match remove(waited) {
+            Ok(true) => return Ok(()),
+            Ok(false) => return Err(io::Error::other(ident::TAKEN)),
+            Err(e) if e.kind() == ErrorKind::NotFound && was_removed(p, made) => return Ok(()),
+            Err(e) if started.elapsed() > Duration::from_millis(500) => return Err(e),
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        waited = true;
+    }
+}
+
+/// Nothing is at `p`. Was the file `made` removed? The whole drive can be gone, for example if the cable of a phone was
+/// pulled, or the folder can have another path now. Then it is still there.
+fn was_removed(p: &Path, made: &File) -> bool {
+    made.metadata().is_ok_and(|m| m.nlink() == 0) || p.parent().is_some_and(exists_nofollow)
 }
 
 /// Error if the folder `p` is or contains a mount point (`inside` and `go_on`: see `ops_ident::other_fs_inside`).
@@ -3819,18 +3941,22 @@ fn is_temp_name(p: &Path) -> bool {
 }
 
 /// What is at `p`, if that still is the open file `made`. (As long as it is open, no other file on the
-/// same drive gets its number, unless there is one for each name.)
-fn still_there(p: &Path, made: &File, drive: Drive) -> Option<fs::Metadata> {
-    let (made, now) = (made.metadata().ok()?, fs::symlink_metadata(p).ok()?);
+/// same drive gets its number, unless there is one for each name.) It is an error if nobody can say.
+fn still_there(p: &Path, made: &File, drive: Drive) -> io::Result<Option<fs::Metadata>> {
+    let now = match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == ErrorKind::NotFound && was_removed(p, made) => return Ok(None),
+        now => now?,
+    };
+    let made = made.metadata()?;
     let is_same = match drive {
         Drive::ByName => drive.is_same(&made, &now),
         _ => Ident::of(&made).same_object(&now),
     };
-    is_same.then_some(now)
+    Ok(is_same.then_some(now))
 }
 
 /// `renameat2(RENAME_NOREPLACE)`, or on file systems without that flag (NFS, sshfs and other FUSE
-/// file systems) the fallback below.
+/// file systems) the fallback below. A phone does it by itself.
 fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
     match tests::no_rename(from, to) {
@@ -3839,6 +3965,24 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
         Some(error) => return Err(io::Error::from_raw_os_error(error)),
         None => {}
     }
+    if devices::rename(from, to)? {
+        return Ok(());
+    }
+    match renameat2(from, to) {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) =>
+        {
+            rename_noreplace_fallback(from, to)
+        }
+        done => done,
+    }
+}
+
+/// Rename `from` to `to`, unless that is taken. Not all drives can do that.
+pub(super) fn renameat2(from: &Path, to: &Path) -> io::Result<()> {
     let cf = cstr(from)?;
     let ct = cstr(to)?;
     // SAFETY: both pointers are valid NUL-terminated C strings for the duration of the call.
@@ -3851,15 +3995,9 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
             libc::RENAME_NOREPLACE,
         )
     };
-    if r == 0 {
-        return Ok(());
-    }
-    let e = io::Error::last_os_error();
-    match e.raw_os_error() {
-        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => {
-            rename_noreplace_fallback(from, to)
-        }
-        _ => Err(e),
+    match r {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -4535,11 +4673,9 @@ fn first_number() -> u64 {
 /// example.
 fn names_matter(dir: &Path) -> bool {
     let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
-    let on_device = dir.iter().any(|part| {
-        let part = part.as_bytes();
-        let kinds = ["mtp:host=", "gphoto2:host=", "onedrive:host="];
-        kinds.iter().any(|kind| part.starts_with(kind.as_bytes()))
-    });
+    let mut parts = dir.iter().map(OsStrExt::as_bytes);
+    let on_device =
+        parts.any(|part| part.starts_with(b"onedrive:host=")) || devices::is_on_device(&dir);
     let is_home = || dirs::home_dir().and_then(|home| fs::canonicalize(home).ok()) == Some(dir);
     on_device || Path::new("/sys/fs/selinux/enforce").exists() && is_home()
 }
@@ -4614,12 +4750,12 @@ fn show_again(tmp: &Path, like: &Path) -> PathBuf {
 /// Like `templates::unique_name` but without splitting an "extension" off folder names.
 fn unique_dir_name(dir: &Path, name: &str) -> PathBuf {
     let first = dir.join(name);
-    if !exists_nofollow(&first) {
+    if devices::is_free(&first) {
         return first;
     }
     (2u64..)
         .map(|n| dir.join(templates::tagged(name, &format!(" ({n})"), "")))
-        .find(|p| !exists_nofollow(p))
+        .find(|p| devices::is_free(p))
         .unwrap()
 }
 
@@ -4633,12 +4769,12 @@ pub fn copy_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
     };
     let base = strip_copy_suffix(stem);
     let first = dir.join(templates::tagged(base, " (copy)", ext));
-    if !exists_nofollow(&first) {
+    if devices::is_free(&first) {
         return first;
     }
     (2u64..)
         .map(|n| dir.join(templates::tagged(base, &format!(" (copy {n})"), ext)))
-        .find(|p| !exists_nofollow(p))
+        .find(|p| devices::is_free(p))
         .unwrap()
 }
 
@@ -4776,6 +4912,7 @@ pub mod tests {
     mod media;
     mod random;
     use super::*;
+    use crate::fs::devices::tests::{Phone, phone};
     use std::os::unix::fs::symlink;
     use std::os::unix::process::parent_id;
 
@@ -5534,6 +5671,62 @@ pub mod tests {
         assert!(is_within(&t.p("alias/b"), &t.p("a")));
         assert!(is_within(&t.p("a/b/../b/new"), &t.p("a")));
         assert!(!is_within(&t.p("a/.."), &t.p("a")));
+    }
+
+    /// How often a file in these folders still counts as open after it was closed. If never, somebody else has
+    /// removed it already.
+    static STILL_OPEN: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(vec![]);
+    pub(super) fn is_closed(p: &Path) -> io::Result<()> {
+        let mut open = STILL_OPEN.lock().unwrap();
+        let open = open.iter_mut().find(|(dir, _)| p.starts_with(dir));
+        match open {
+            Some((_, times @ 1..)) => *times -= 1,
+            Some(_) => return fs::remove_file(p),
+            _ => return Ok(()),
+        }
+        meanwhile(p, p);
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    #[test]
+    fn a_cut_off_copy_is_removed_or_named() {
+        let mut s = svc();
+        for (times, stays) in [(0, false), (2, false), (usize::MAX, true)] {
+            let t = TempDir::new("cut-off");
+            let phone = phone(&t.0, Phone::Usual);
+            write(&t.p("file"), "text");
+            ident::tests::fill(&phone);
+            STILL_OPEN.lock().unwrap().push((phone.clone(), times));
+            let (sources, dest_dir) = (vec![t.p("file")], phone.clone());
+            let d = run(&mut s, OpRequest::Copy { sources, dest_dir });
+            let why = "The incomplete copy could not be removed: Input/output error";
+            let mut errors = vec![(phone.join("file"), why.to_owned())];
+            errors.truncate(stays.into());
+            errors.push((t.p("file"), "No space left on device".into()));
+            assert_eq!(d.status.errors, errors);
+            assert_eq!(phone.join("file").exists(), stays);
+
+            let (template, dest_dir) = (t.p("file"), phone.clone());
+            let d = run(&mut s, OpRequest::FromTemplate { template, dest_dir });
+            let mut why = "Could not create “file”: No space left on device".to_owned();
+            if stays {
+                why += ". The incomplete file could not be removed: Input/output error";
+            }
+            assert_eq!(d.state, JobState::Failed(why));
+            assert_eq!(phone.join("file (2)").exists(), stays);
+
+            // An overwritten file stays, and the new one has a hidden name if it can't be removed.
+            write(&phone.join("old"), "old");
+            write(&t.p("pc/old"), "new");
+            let (sources, dest_dir) = (vec![t.p("pc/old")], phone.clone());
+            let id = s.submit(OpRequest::Copy { sources, dest_dir });
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false)]);
+            assert_eq!(d.status.errors.len(), 1 + usize::from(stays));
+            assert_eq!(read(&phone.join("old")), "old");
+            let names = contents(&phone).into_iter().map(|(name, _)| name);
+            let hidden = names.filter(|name| name.contains(".cockpit-")).count();
+            assert_eq!(hidden, usize::from(stays), "{:?}", d.status.errors);
+        }
     }
 
     /// As on a network drive that is full: it takes the data, and only says so when the file is closed.
@@ -7623,8 +7816,15 @@ pub mod tests {
             let file = unfinished();
             fs::rename(t.p("half"), t.p("ours")).unwrap();
             write(&t.p("half"), "theirs");
-            remove_unfinished(&t.p("half"), file, drive).unwrap();
+            r.remove_unfinished(&t.p("half"), file, drive);
             assert_eq!(read(&t.p("half")), "theirs", "{drive:?}");
+            fs::remove_file(t.p("half")).unwrap();
+            // (also if it looks like ours)
+            let file = unfinished();
+            fs::rename(t.p("half"), t.p("ours")).unwrap();
+            write(&t.p("half"), "HALF");
+            r.remove_unfinished(&t.p("half"), file, drive);
+            assert_eq!(read(&t.p("half")), "HALF", "{drive:?}");
             fs::remove_file(t.p("half")).unwrap();
             // (where each name has a number of its own, that tells nothing)
             let file = unfinished();
@@ -7632,14 +7832,57 @@ pub mod tests {
             write(&t.p("other"), "half");
             let other = File::open(t.p("other")).unwrap();
             other.set_modified(date).unwrap();
-            let is_there = still_there(&t.p("other"), &file, drive).is_some();
+            let is_there =
+                still_there(&t.p("other"), &file, drive).is_ok_and(|there| there.is_some());
             assert_eq!(is_there, drive == Drive::ByName);
             fs::remove_file(t.p("half")).unwrap();
-            remove_unfinished(&t.p("half"), unfinished(), drive).unwrap();
+            r.remove_unfinished(&t.p("half"), unfinished(), drive);
             assert!(!t.p("half").exists(), "{drive:?}");
             fs::remove_file(t.p("ours")).unwrap();
         }
         fs::set_permissions(t.p("src/d/e"), open).unwrap();
+    }
+
+    /// If the cable of a phone is pulled, nothing is found there any more, but a part of the copy is still on it.
+    #[test]
+    fn an_unfinished_copy_that_is_not_found_is_only_gone_if_it_was_removed() {
+        let t = TempDir::new("cut-off");
+        let half = t.p("dir/half");
+        for drive in [Drive::Exact, Drive::Rounding, Drive::ByName] {
+            for (what, is_gone) in [
+                ("nothing", true),
+                ("file", true),
+                ("other name", true),
+                ("dir", true),
+                ("moved", false),
+            ] {
+                fs::create_dir(t.p("dir")).unwrap();
+                write(&half, "half");
+                let open = |p: &Path| File::options().append(true).open(p).unwrap();
+                let (file, pinned) = (open(&half), pin(&half).unwrap());
+                match what {
+                    "file" => fs::remove_file(&half).unwrap(),
+                    "other name" => fs::rename(&half, t.p("dir/other")).unwrap(),
+                    "dir" => fs::remove_dir_all(t.p("dir")).unwrap(),
+                    "moved" => fs::rename(t.p("dir"), t.p("moved")).unwrap(),
+                    _ => {}
+                }
+                let removed = [
+                    remove_unfinished(&half, file, drive),
+                    remove_new(&half, &pinned),
+                ];
+                assert_eq!(
+                    removed.map(|r| r.is_ok()),
+                    [is_gone; 2],
+                    "{what}, {drive:?}"
+                );
+                assert!(!half.exists());
+                assert_eq!(t.p("moved/half").exists(), !is_gone);
+                for dir in ["dir", "moved"] {
+                    let _ = fs::remove_dir_all(t.p(dir));
+                }
+            }
+        }
     }
 
     /// Stand in for another program: it removes the second folder just before something gets the
@@ -7658,6 +7901,8 @@ pub mod tests {
     pub(in crate::fs) static MEANWHILE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
     /// It renames the folder around it instead.
     const MOVES_FOLDER: &str = "(the folder)";
+    /// It moves the file "x" in there to the folder "B" beside it, on a phone.
+    const MOVES_X: &str = "(x)";
     pub(super) fn meanwhile(from: &Path, to: &Path) {
         let mut all = MEANWHILE.lock().unwrap();
         let moves_folder = |(p, text): &(PathBuf, String)| p == from && text == MOVES_FOLDER;
@@ -7665,6 +7910,11 @@ pub mod tests {
             all.swap_remove(i);
             let dir = from.parent().unwrap();
             return fs::rename(dir, dir.with_extension("moved")).unwrap();
+        }
+        let moves_x = |(p, text): &(PathBuf, String)| from.parent() == Some(p) && text == MOVES_X;
+        if let Some(i) = all.iter().position(moves_x) {
+            let (dir, _) = all.swap_remove(i);
+            return devices::tests::moved_by_others(&dir.join("x"), &dir.with_file_name("B/x"));
         }
         // (or in a folder, whatever the name there, or in the one for a trial of links in it)
         let is_there = |p: &PathBuf| {
@@ -8685,8 +8935,7 @@ pub mod tests {
     #[test]
     fn copies_to_a_phone_are_made_in_place() {
         let t = TempDir::new("phone");
-        let phone = t.p("gvfs/mtp:host=Phone_1/Internal storage/Download");
-        fs::create_dir_all(&phone).unwrap();
+        let phone = phone(&t.0, Phone::Usual);
         symlink(&phone, t.p("link")).unwrap();
         assert!(names_matter(&phone) && names_matter(&t.p("link")));
         assert!(!names_matter(&t.p("gvfs")));
@@ -8697,6 +8946,720 @@ pub mod tests {
         let mut r = test_runner(&shared, &ctx);
         for folder in [false, true] {
             assert!(!r.can_rename(&phone, folder) && r.can_rename(&t.p("gvfs"), folder));
+        }
+    }
+
+    /// What is in the folder `dir`: the names, with what is in the files.
+    fn contents(dir: &Path) -> Vec<(String, String)> {
+        let items = fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+        let mut items: Vec<_> = items
+            .map(|item| {
+                let is_dir = item.path().is_dir();
+                let text = if is_dir {
+                    "/".into()
+                } else {
+                    read(&item.path())
+                };
+                (item.file_name().into_string().unwrap(), text)
+            })
+            .collect();
+        items.sort();
+        items
+    }
+    fn texts<const N: usize>(items: [(&str, &str); N]) -> Vec<(String, String)> {
+        items.map(|(a, b)| (a.into(), b.into())).to_vec()
+    }
+
+    #[test]
+    fn what_a_phone_takes_for_the_same_is_only_replaced_on_request() {
+        use ConflictChoice::*;
+        let mut s = svc();
+        for mv in [false, true] {
+            for (n, (new, choice, there)) in [
+                ("Photo.JPG", Skip, texts([("photo.jpg", "old")])),
+                (
+                    "Photo.JPG",
+                    KeepBoth,
+                    texts([("photo (2).jpg", "new"), ("photo.jpg", "old")]),
+                ),
+                ("Photo.JPG", Overwrite, texts([("photo.jpg", "new")])),
+                // (there is no Trash for this one)
+                ("NoTrash", Overwrite, texts([("notrash", "new")])),
+                // Some phones make "_" of these.
+                ("a:b?", Skip, texts([("A_B_", "old")])),
+                ("a:b?", Skip, texts([("A:B?", "old")])),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let t = TempDir::new("same-name");
+                let phone = phone(&t.0, Phone::Usual);
+                let old = &there[there.len() - 1].0;
+                write(&phone.join(old), "old");
+                write(&t.p("pc").join(new), "new");
+                let (sources, dest_dir) = (vec![t.p("pc").join(new)], phone.clone());
+                let id = s.submit(match mv {
+                    true => OpRequest::Move { sources, dest_dir },
+                    false => OpRequest::Copy { sources, dest_dir },
+                });
+                let d = wait_with(&mut s, id, &[(choice, false)]);
+                assert!(d.status.errors.is_empty(), "{n}: {:?}", d.status.errors);
+                assert_eq!(contents(&phone), there, "{n}");
+                let is_moved = mv && choice != Skip;
+                assert_eq!(t.p("pc").join(new).exists(), !is_moved, "{n}");
+                // gvfs would copy the file once more, over the old one.
+                let renamed = devices::tests::renamed(&phone);
+                let times = if new == "NoTrash" {
+                    2
+                } else {
+                    usize::from(choice == Overwrite)
+                };
+                assert_eq!(renamed.len(), times, "{n}: {renamed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn names_that_a_phone_takes_for_the_same_can_not_be_in_one_folder() {
+        let mut s = svc();
+        for mv in [false, true] {
+            let t = TempDir::new("both-names");
+            let phone = phone(&t.0, Phone::Usual);
+            for (file, text) in [("A.txt", "1"), ("a.txt", "2"), ("b.txt", "3")] {
+                write(&t.p("pc/both").join(file), text);
+            }
+            write(&t.p("pc/one/c"), "4");
+            write(&t.p("pc/two/C"), "5");
+            let sources = ["pc/both", "pc/one/c", "pc/two/C"];
+            let sources = sources.map(|p| t.p(p)).to_vec();
+            let dest_dir = phone.clone();
+            let request = match mv {
+                true => OpRequest::Move { sources, dest_dir },
+                false => OpRequest::Copy { sources, dest_dir },
+            };
+            let d = run(&mut s, request);
+            let why = "“A.txt” is there already, and for this device, both names are the same";
+            assert_eq!(d.status.errors, [(t.p("pc/both/a.txt"), why.to_owned())]);
+            // What was chosen together never replaces each other.
+            let mut there = texts([("c", "4"), ("c (2)", "5")]);
+            if !mv {
+                there.insert(0, ("both".into(), "/".into()));
+                let both = texts([("A.txt", "1"), ("b.txt", "3")]);
+                assert_eq!(contents(&phone.join("both")), both);
+            }
+            assert_eq!(contents(&phone), there);
+            assert_eq!(contents(&t.p("pc/both")).len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_folder_goes_into_the_one_that_a_phone_takes_for_the_same() {
+        let t = TempDir::new("same-folder");
+        let phone = phone(&t.0, Phone::Usual);
+        for (file, text) in [("pc/Music/A.mp3", "new"), ("pc/Music/b.mp3", "b")] {
+            write(&t.p(file), text);
+        }
+        write(&phone.join("music/a.mp3"), "old");
+        let mut s = svc();
+        let id = s.submit(OpRequest::Move {
+            sources: vec![t.p("pc/Music")],
+            dest_dir: phone.clone(),
+        });
+        let answers = [ConflictChoice::Merge, ConflictChoice::Skip].map(|choice| (choice, false));
+        let d = wait_with(&mut s, id, &answers);
+        assert!(d.status.errors.is_empty(), "{:?}", d.status.errors);
+        assert_eq!(contents(&phone), texts([("music", "/")]));
+        let there = contents(&phone.join("music"));
+        assert_eq!(there, texts([("a.mp3", "old"), ("b.mp3", "b")]));
+        assert_eq!(contents(&t.p("pc/Music")), texts([("A.mp3", "new")]));
+    }
+
+    #[test]
+    fn a_phone_renames_things_by_itself() {
+        let mut s = svc();
+        let (e, e_with_accent) = ("\u{e9}", "e\u{301}");
+        for (kind, old, new, error) in [
+            (Phone::Usual, "photo.jpg", "Photo.jpg", None),
+            (Phone::Usual, "folder", "FOLDER", None),
+            (Phone::Usual, "photo.jpg", "x", None),
+            (Phone::Usual, "folder", "x", None),
+            (
+                Phone::Usual,
+                "photo.jpg",
+                "OTHER.JPG",
+                Some("“OTHER.JPG” already exists"),
+            ),
+            (
+                Phone::Usual,
+                "folder",
+                "Other.jpg",
+                Some("“Other.jpg” already exists"),
+            ),
+            (
+                Phone::Usual,
+                "photo.jpg",
+                e_with_accent,
+                Some("“e\u{301}” already exists"),
+            ),
+            (
+                Phone::Usual,
+                "photo.jpg",
+                "a?b",
+                Some("“a?b” already exists"),
+            ),
+            (
+                Phone::Usual,
+                "folder",
+                "-x",
+                Some("A name there can't start with “-”"),
+            ),
+            (
+                Phone::NoGio,
+                "folder",
+                "x",
+                Some("To rename this on a phone, Cockpit needs the program “gio”"),
+            ),
+            (
+                Phone::Changes,
+                "folder",
+                "what?",
+                Some("This device makes “what_” of that name"),
+            ),
+            (
+                Phone::Changes,
+                "photo.jpg",
+                "what. ",
+                Some("This device makes “what” of that name"),
+            ),
+            (
+                Phone::Fixed,
+                "folder",
+                "x",
+                Some("libmtp error:  could not set object string."),
+            ),
+        ] {
+            let t = TempDir::new("phone-renames");
+            let phone = phone(&t.0, kind);
+            for name in ["photo.jpg", "other.jpg", e, "a_b"] {
+                write(&phone.join(name), name);
+            }
+            fs::create_dir(phone.join("folder")).unwrap();
+            let before = contents(&phone);
+            let items = vec![(phone.join(old), new.to_owned())];
+            let d = run(&mut s, OpRequest::Rename { items });
+            let errors: Vec<_> = error
+                .iter()
+                .map(|e| (phone.join(old), e.to_string()))
+                .collect();
+            assert_eq!(d.status.errors, errors, "{old}, {new}");
+            let mut after = before.clone();
+            if error.is_none() {
+                after.iter_mut().find(|(name, _)| name == old).unwrap().0 = new.into();
+                after.sort();
+                let mut renamed = devices::tests::renamed(&phone);
+                if new != "x" {
+                    // (the phone could take that for the name that it has)
+                    let hidden = renamed[0].1.clone();
+                    assert!(hidden.contains(".cockpit-"), "{hidden}");
+                    renamed = vec![(renamed.remove(0).0, renamed.remove(0).1)];
+                }
+                assert_eq!(renamed, texts([(old, new)]));
+            }
+            assert_eq!(contents(&phone), after, "{old}, {new}");
+        }
+        // Where the phone doesn't do it, gvfs can still copy a file that gets another name.
+        for (kind, new) in [
+            (Phone::NoGio, "x"),
+            (Phone::Fixed, "x"),
+            (Phone::Fixed, "Photo.jpg"),
+            (Phone::Usual, "-x"),
+        ] {
+            let t = TempDir::new("phone-copies");
+            let phone = phone(&t.0, kind);
+            write(&phone.join("photo.jpg"), "photo");
+            let items = vec![(phone.join("photo.jpg"), new.to_owned())];
+            let d = run(&mut s, OpRequest::Rename { items });
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+            assert_eq!(contents(&phone), texts([(new, "photo")]));
+            // (what it has now is known)
+            let path = phone.join(new.to_uppercase());
+            let d = run(&mut s, OpRequest::CreateFile { path });
+            assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
+        }
+    }
+
+    /// It can do so by itself, or gvfs copies things.
+    #[test]
+    fn nothing_is_lost_if_something_is_moved_within_a_phone() {
+        use ConflictChoice::*;
+        let mut s = svc();
+        for kind in [Phone::Usual, Phone::Moves, Phone::MovesOld] {
+            for (choice, is_dir) in [(KeepBoth, false), (KeepBoth, true), (Overwrite, false)] {
+                let t = TempDir::new("within-phone");
+                let phone = phone(&t.0, kind);
+                let inside = if is_dir { "/in" } else { "" };
+                let second = if is_dir {
+                    "photo.jpg (2)"
+                } else {
+                    "photo (2).jpg"
+                };
+                let [other, second] = [
+                    format!("A/{}", second.replacen('p', "P", 1)),
+                    format!("B/{second}"),
+                ];
+                for (name, text) in [
+                    ("A/Photo.jpg", "new"),
+                    (&other, "other"),
+                    ("A/dir/y", "y"),
+                    ("B/photo.jpg", "old"),
+                ] {
+                    write(&phone.join(format!("{name}{inside}")), text);
+                }
+                let all = || {
+                    let items = walkdir::WalkDir::new(&phone).into_iter().flatten();
+                    let files = items.filter(|item| !item.file_type().is_dir());
+                    let files = files.map(|item| {
+                        let name = item.path().strip_prefix(&phone).unwrap().to_str().unwrap();
+                        (name.replace("/in", ""), read(item.path()))
+                    });
+                    let mut files: Vec<_> = files.collect();
+                    files.sort();
+                    files
+                };
+                let before = all();
+                let id = s.submit(OpRequest::Move {
+                    sources: ["A/Photo.jpg", "A/dir"].map(|p| phone.join(p)).to_vec(),
+                    dest_dir: phone.join("B"),
+                });
+                let d = wait_with(&mut s, id, &[(choice, false)]);
+                assert!(d.status.errors.is_empty(), "{:?}", d.status.errors);
+                let there = match choice {
+                    Overwrite => vec![("B/dir/y", "y"), ("B/photo.jpg", "new")],
+                    _ => vec![("B/dir/y", "y"), (&second, "new"), ("B/photo.jpg", "old")],
+                };
+                let there = [vec![(&*other, "other")], there].concat();
+                let there = there.iter().map(|(p, text)| ((*p).into(), (*text).into()));
+                let mut there: Vec<_> = there.collect();
+                there.sort();
+                assert_eq!(all(), there, "{kind:?}, {is_dir}");
+                if choice == KeepBoth {
+                    // (gvfs has forgotten the old paths by now)
+                    let id = s.undo(d.undo.unwrap());
+                    let d = wait_with(&mut s, id, &[]);
+                    assert!(d.status.errors.is_empty(), "{:?}", d.status.errors);
+                    assert_eq!(all(), before, "{kind:?}, {is_dir}");
+                }
+            }
+        }
+    }
+
+    /// gvfs goes on to find something by its old path after another program has moved it.
+    #[test]
+    fn what_was_moved_away_is_not_replaced() {
+        for when in ["before", "while it asks", "while it copies"] {
+            let t = TempDir::new("moved-away");
+            let phone = phone(&t.0, Phone::Moves);
+            write(&phone.join("A/x"), "theirs");
+            fs::create_dir(phone.join("B")).unwrap();
+            write(&t.p("x"), "new");
+            let is_moved = || {
+                devices::tests::moved_by_others(&phone.join("A/x"), &phone.join("B/x"));
+                assert!(exists_nofollow(&phone.join("A/x")));
+            };
+            match when {
+                "before" => is_moved(),
+                "while it copies" => MEANWHILE
+                    .lock()
+                    .unwrap()
+                    .push((phone.join("A"), MOVES_X.into())),
+                _ => {}
+            }
+            let mut s = svc();
+            let id = s.submit(OpRequest::Copy {
+                sources: vec![t.p("x")],
+                dest_dir: phone.join("A"),
+            });
+            if when == "while it asks" {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let is_asked =
+                    |s: &OpService| matches!(s.jobs()[0].state, JobState::AwaitingDecision(_));
+                while !is_asked(&s) {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                is_moved();
+            }
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false)]);
+            assert!(d.status.errors.is_empty(), "{when}: {:?}", d.status.errors);
+            assert_eq!(contents(&phone.join("A")), texts([("x", "new")]), "{when}");
+            assert_eq!(
+                contents(&phone.join("B")),
+                texts([("x", "theirs")]),
+                "{when}"
+            );
+            assert_eq!(devices::tests::renamed(&phone).len(), 1);
+        }
+    }
+
+    #[test]
+    fn what_was_moved_away_is_not_in_the_way_of_undo() {
+        let t = TempDir::new("not-in-the-way");
+        let phone = phone(&t.0, Phone::Moves);
+        let [old, theirs] = ["A/x", "B/x"].map(|name| phone.join(name));
+        write(&old, "mine");
+        fs::create_dir(phone.join("B")).unwrap();
+        fs::create_dir(t.p("here")).unwrap();
+        let mut s = svc();
+        let request = OpRequest::Move {
+            sources: vec![old.clone()],
+            dest_dir: t.p("here"),
+        };
+        let d = run(&mut s, request);
+        assert_eq!(read(&t.p("here/x")), "mine");
+        write(&old, "theirs");
+        devices::tests::moved_by_others(&old, &theirs);
+        assert!(exists_nofollow(&old));
+
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert!(d.status.errors.is_empty(), "{:?}", d.status.errors);
+        assert_eq!(contents(&phone.join("A")), texts([("x", "mine")]));
+        assert_eq!(contents(&phone.join("B")), texts([("x", "theirs")]));
+        assert_eq!(contents(&t.p("here")), texts([]));
+    }
+
+    /// Another program saves something under the hidden name of what was replaced in these folders.
+    static SAVED_THERE: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+    pub(super) fn before_removal(p: &Path) {
+        let dirs = SAVED_THERE.lock().unwrap();
+        if dirs.iter().any(|dir| p.starts_with(dir)) {
+            fs::remove_file(p).unwrap();
+            write(p, "theirs");
+        }
+    }
+
+    /// Something else with this text takes the place of what was replaced in the folder, just after that has got a
+    /// hidden name. It has the same date if this is true. (Without a text, the old item only gets another date.)
+    static REPLACED_THERE: Mutex<Vec<(PathBuf, Option<&str>, bool)>> = Mutex::new(vec![]);
+    pub(super) fn hidden(p: &Path) {
+        let there = REPLACED_THERE.lock().unwrap();
+        let Some((_, text, is_as_old)) = there.iter().find(|(dir, ..)| p.starts_with(dir)) else {
+            return;
+        };
+        let date = fs::metadata(p).unwrap().modified().unwrap();
+        if let Some(text) = text {
+            if p.is_dir() {
+                fs::remove_dir_all(p).unwrap();
+                write(&p.join("y"), text);
+            } else {
+                fs::remove_file(p).unwrap();
+                write(p, text);
+            }
+        }
+        let date = if *is_as_old { date } else { SystemTime::now() };
+        File::open(p).unwrap().set_modified(date).unwrap();
+    }
+
+    /// Another window can do that, because this takes several steps on a phone.
+    #[test]
+    fn what_others_have_replaced_meanwhile_is_not_removed() {
+        for (file, other, is_replaced) in [
+            ("notrash", None, true),
+            ("notrash", Some((Some("theirs"), true)), false),
+            ("notrash", Some((Some("old"), false)), false),
+            // (The stand-in doesn't change the number of what it renames, or the date of what it copies.)
+            ("notrash", Some((Some("old"), true)), true),
+            ("notrash", Some((None, false)), true),
+            ("notrash/y", None, true),
+            ("notrash/y", Some((Some("old"), false)), false),
+            ("notrash/y", Some((Some("old"), true)), true),
+        ] {
+            let t = TempDir::new("replaced-meanwhile");
+            let phone = phone(&t.0, Phone::Usual);
+            write(&phone.join(file), "old");
+            write(&t.p("notrash"), "new");
+            let item = File::open(phone.join("notrash")).unwrap();
+            let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
+            item.set_modified(an_hour_ago).unwrap();
+            if let Some((text, is_as_old)) = other {
+                let there = (phone.clone(), text, is_as_old);
+                REPLACED_THERE.lock().unwrap().push(there);
+            }
+            let mut s = svc();
+            let id = s.submit(OpRequest::Copy {
+                sources: vec![t.p("notrash")],
+                dest_dir: phone.clone(),
+            });
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false)]);
+            let errors: Vec<_> = d.status.errors.iter().map(|(_, e)| e.clone()).collect();
+            if is_replaced {
+                assert!(errors.is_empty(), "{file}, {other:?}: {errors:?}");
+                assert_eq!(read(&phone.join("notrash")), "new");
+            } else {
+                let why = "The item to be replaced changed in the meantime; nothing was replaced";
+                assert_eq!(errors, [why], "{file}, {other:?}");
+                assert_eq!(read(&phone.join(file)), other.unwrap().0.unwrap());
+            }
+            let left = fs::read_dir(&phone).unwrap().count();
+            assert_eq!(left, 1, "{file}, {other:?}");
+        }
+    }
+
+    /// A copy that isn't whole is removed a moment later, and so is what was replaced on a phone.
+    #[test]
+    fn what_others_have_saved_meanwhile_is_not_removed() {
+        let t = TempDir::new("saved-meanwhile");
+        let phone = phone(&t.0, Phone::Usual);
+        let part = phone.join("part");
+        write(&part, "ours");
+        let pinned = pin(&part).unwrap();
+        STILL_OPEN.lock().unwrap().push((phone.clone(), 1));
+        MEANWHILE
+            .lock()
+            .unwrap()
+            .push((part.clone(), "theirs".into()));
+        let e = remove_new(&part, &pinned).unwrap_err();
+        assert_eq!(
+            (e.to_string(), read(&part)),
+            (ident::TAKEN.into(), "theirs".into())
+        );
+        let pinned = pin(&part).unwrap();
+        assert!(remove_new(&part, &pinned).is_ok() && !part.exists());
+
+        for (name, text) in [("other/notrash", "old"), ("other/dir/y", "old")] {
+            write(&phone.join(name), text);
+        }
+        write(&t.p("notrash"), "new");
+        let other = phone.join("other");
+        SAVED_THERE.lock().unwrap().push(other.clone());
+        let mut s = svc();
+        let id = s.submit(OpRequest::Copy {
+            sources: vec![t.p("notrash")],
+            dest_dir: other.clone(),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false)]);
+        let why = format!("Could not remove the replaced item: {}", ident::TAKEN);
+        let errors: Vec<_> = d.status.errors.iter().map(|(_, e)| e.clone()).collect();
+        assert_eq!(errors, [why]);
+        let mut there = contents(&other);
+        there.retain(|(name, _)| !name.starts_with('.') || !name.contains(".cockpit-"));
+        assert_eq!(there, texts([("dir", "/"), ("notrash", "new")]));
+        let texts: Vec<_> = contents(&other).into_iter().map(|(_, text)| text).collect();
+        assert!(texts.contains(&"theirs".to_owned()), "{texts:?}");
+    }
+
+    #[test]
+    fn another_folder_with_the_same_name_has_other_files() {
+        let t = TempDir::new("phone-folders");
+        let phone = phone(&t.0, Phone::Usual);
+        write(&phone.join("Music/song"), "song");
+        write(&phone.join("Other/photo.jpg"), "old");
+        for name in ["x", "Photo.jpg"] {
+            write(&t.p(name), "new");
+        }
+        let mut s = svc();
+        let copy = |name| OpRequest::Copy {
+            sources: vec![t.p(name)],
+            dest_dir: phone.join("Music"),
+        };
+        let rename = |old, new: &str| OpRequest::Rename {
+            items: vec![(phone.join(old), new.to_owned())],
+        };
+        for request in [copy("x"), rename("Music", "Old"), rename("Other", "Music")] {
+            let d = run(&mut s, request);
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        }
+        let id = s.submit(copy("Photo.jpg"));
+        wait_with(&mut s, id, &[(ConflictChoice::Skip, false)]);
+        let there = contents(&phone.join("Music"));
+        assert_eq!(there, texts([("photo.jpg", "old")]));
+    }
+
+    /// (Each time, a folder from another drive would be copied again.)
+    #[test]
+    fn what_can_not_be_looked_at_is_not_tried_for_ever() {
+        let t = TempDir::new("phone-unread");
+        let phone = phone(&t.0, Phone::Usual);
+        for (name, text) in [("A/x", "new"), ("B/x", "old")] {
+            write(&phone.join(name), text);
+        }
+        let mode = |mode| fs::set_permissions(phone.join("B"), fs::Permissions::from_mode(mode));
+        // (the list has it, but nothing more is known)
+        mode(0o400).unwrap();
+        let mut s = svc();
+        let d = run(
+            &mut s,
+            OpRequest::Move {
+                sources: vec![phone.join("A/x")],
+                dest_dir: phone.join("B"),
+            },
+        );
+        mode(0o700).unwrap();
+        let errors: Vec<_> = d.status.errors.iter().map(|(_, e)| e.clone()).collect();
+        let why = "“x” cannot be used as the name: something has it that can't be read";
+        assert_eq!(errors, [why]);
+        assert_eq!(
+            read(&phone.join("A/x")) + &read(&phone.join("B/x")),
+            "newold"
+        );
+    }
+
+    /// That takes long if there are thousands of files.
+    #[test]
+    fn a_folder_on_a_phone_is_not_listed_for_each_file() {
+        let mut s = svc();
+        for mv in [false, true] {
+            let t = TempDir::new("phone-lists");
+            let phone = phone(&t.0, Phone::Full);
+            let sources: Vec<_> = (0..40).map(|n| t.p("pc").join(n.to_string())).collect();
+            sources.iter().for_each(|p| write(p, "text"));
+            let dest_dir = phone.clone();
+            let d = run(
+                &mut s,
+                match mv {
+                    true => OpRequest::Move { sources, dest_dir },
+                    false => OpRequest::Copy { sources, dest_dir },
+                },
+            );
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+            assert_eq!(contents(&phone).len(), 40);
+            // (again if this computer was very slow, or if another test has changed something just then)
+            let listed = devices::tests::listed(&phone);
+            assert!((1..=20).contains(&listed), "{listed}");
+        }
+    }
+
+    #[test]
+    fn nothing_new_replaces_what_a_phone_takes_for_the_same() {
+        let t = TempDir::new("phone-new");
+        let phone = phone(&t.0, Phone::Usual);
+        write(&phone.join("letter.txt"), "old");
+        write(&t.p("Letter.txt"), "new");
+        let mut s = svc();
+        let path = phone.join("LETTER.txt");
+        for new in [
+            OpRequest::CreateFile { path: path.clone() },
+            OpRequest::CreateDir { path },
+        ] {
+            let d = run(&mut s, new);
+            let why = "Could not create “LETTER.txt”: “letter.txt” is there already, and for this device, both names are the same";
+            assert_eq!(d.state, JobState::Failed(why.into()));
+        }
+        let d = run(
+            &mut s,
+            OpRequest::FromTemplate {
+                template: t.p("Letter.txt"),
+                dest_dir: phone.clone(),
+            },
+        );
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        let there = texts([("Letter (2).txt", "new"), ("letter.txt", "old")]);
+        assert_eq!(contents(&phone), there);
+    }
+
+    #[test]
+    fn a_new_item_has_its_name_on_a_phone_or_is_not_there() {
+        let mut s = svc();
+        for (kind, name) in [
+            (Phone::Usual, "what?"),
+            (Phone::Changes, "what?"),
+            (Phone::Changes, " what;"),
+            (Phone::Changes, "what. "),
+            (Phone::Changes, "  what"),
+            (Phone::Changes, "what"),
+        ] {
+            let t = TempDir::new("phone-odd");
+            let phone = phone(&t.0, kind);
+            write(&t.p("pc").join(name), "text");
+            fs::create_dir(t.p("folder")).unwrap();
+            write(&t.p("folder").join(name).join("file"), "inside");
+            for (source, there) in [(t.p("pc"), "text"), (t.p("folder"), "/")] {
+                let d = run(
+                    &mut s,
+                    OpRequest::Copy {
+                        sources: vec![source.join(name)],
+                        dest_dir: phone.clone(),
+                    },
+                );
+                let other = match name.contains(['?', ';']) {
+                    true => "what_",
+                    false => "what",
+                };
+                if kind == Phone::Usual || name == "what" {
+                    assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+                    assert_eq!(contents(&phone), texts([(name, there)]));
+                    remove_tree(&phone.join(name), None, true).unwrap();
+                    continue;
+                }
+                let why = format!("This device makes “{other}” of that name. Rename it first");
+                assert_eq!(d.status.errors, [(source.join(name), why)]);
+                assert!(contents(&phone).is_empty(), "{:?}", contents(&phone));
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_name_is_free_on_a_phone_too() {
+        let t = TempDir::new("phone-second");
+        let phone = phone(&t.0, Phone::Usual);
+        for name in ["A.TXT", "a (2).TXT", "A (Copy).txt", "a (COPY 2).txt"] {
+            write(&phone.join(name), name);
+        }
+        for name in ["Dir", "DIR (2)", "Dir (copy)", "DIR (copy 2)"] {
+            fs::create_dir(phone.join(name)).unwrap();
+        }
+        for (found, name) in [
+            (templates::unique_name(&phone, "a.txt"), "a (3).txt"),
+            (unique_dir_name(&phone, "dir"), "dir (3)"),
+            (copy_name(&phone, "a.txt", false), "a (copy 3).txt"),
+            (copy_name(&phone, "dir", true), "dir (copy 3)"),
+        ] {
+            assert_eq!(found, phone.join(name));
+        }
+    }
+
+    #[test]
+    fn what_is_moved_to_a_phone_leaves_its_permissions_behind() {
+        let mut s = svc();
+        for (kind, names, error) in [
+            (Phone::Usual, ["file", "folder"], None),
+            // A file has its name from the start.
+            (
+                Phone::Fixed,
+                ["file", "folder"],
+                Some(
+                    "The copy could not be named “folder”: libmtp error:  could not set object string.",
+                ),
+            ),
+        ] {
+            let t = TempDir::new("phone-move");
+            let phone = phone(&t.0, kind);
+            write(&t.p("pc/file"), "file");
+            write(&t.p("pc/folder/inside"), "inside");
+            let mode = fs::Permissions::from_mode(0o444);
+            fs::set_permissions(t.p("pc/file"), mode).unwrap();
+            let d = run(
+                &mut s,
+                OpRequest::Move {
+                    sources: names.map(|name| t.p("pc").join(name)).to_vec(),
+                    dest_dir: phone.clone(),
+                },
+            );
+            let errors: Vec<_> = error
+                .iter()
+                .map(|e| (t.p("pc/folder"), e.to_string()))
+                .collect();
+            assert_eq!(d.status.errors, errors);
+            let mode = fs::metadata(phone.join("file"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let (there, left) = match kind {
+                Phone::Usual => (texts([("file", "file"), ("folder", "/")]), vec![]),
+                _ => (texts([("file", "file")]), texts([("folder", "/")])),
+            };
+            assert_eq!((contents(&phone), contents(&t.p("pc"))), (there, left));
         }
     }
 

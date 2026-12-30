@@ -328,6 +328,10 @@ fn can_put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> bool {
     let Ok(dev) = fs::metadata(&parent).map(|m| m.dev()) else {
         return false;
     };
+    // (it says that everyone may write to its topmost folder, but nothing can be made there)
+    if super::ops_ident::fuse_kind(&parent).as_deref() == Some("fuse.gvfsd-fuse") {
+        return false;
+    }
     // the folder itself, or the closest one above it (where it would be created)
     let usable = |trash: &Path| {
         ["files", "info"].iter().all(|sub| {
@@ -1597,6 +1601,14 @@ mod tests {
             assert_eq!(fs::read_to_string(ro.join("f")).unwrap(), "keep");
         }
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // gvfs says that everyone may write to its topmost folder, but nothing can be made there
+        let gvfs = base.join("gvfs");
+        fs::create_dir_all(gvfs.join("share")).unwrap();
+        let mounts = vec![gvfs.clone(), PathBuf::from("/")];
+        assert!(can_put_with(&gvfs.join("share/f"), &home, &mounts, me));
+        crate::fs::ops_ident::tests::stand_in(gvfs.clone(), "fuse.gvfsd-fuse");
+        assert!(!can_put_with(&gvfs.join("share/f"), &home, &mounts, me));
 
         // the same volume with a shared `.Trash`: this user's folder is created inside it
         fs::create_dir(ro.join(".Trash")).unwrap();
