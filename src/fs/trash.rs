@@ -8,16 +8,18 @@
 //! and a failure leaves the item where it was.
 #![allow(dead_code)]
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::ops::{is_own, open_dir};
+use super::ops_ident::{Ident, MOVED, TAKEN, remove_dir_tree_while};
 use chrono::{Local, NaiveDateTime, TimeZone};
 use parking_lot::Mutex;
 
@@ -38,6 +40,10 @@ pub struct TrashItem {
     /// Size in bytes for files and symlinks; `None` for folders and missing items.
     pub size: Option<u64>,
     pub is_dir: bool,
+    /// What was there when it was listed.
+    pub found: Option<Ident>,
+    /// Its `.trashinfo` file. An item that is restored and trashed again gets another one.
+    pub record: Ident,
 }
 
 /// Parsed content of a `.trashinfo` file.
@@ -52,12 +58,9 @@ pub fn list() -> Result<Vec<TrashItem>, String> {
     list_with(&mut Vec::new())
 }
 
-/// [`list`], with a message in `unknown` for each folder that may be another one.
+/// [`list`], with a message in `unknown` for each folder that may be another one, and for what can't be read.
 fn list_with(unknown: &mut Vec<String>) -> Result<Vec<TrashItem>, String> {
-    let mut out: Vec<TrashItem> = record_paths(false, unknown)?
-        .iter()
-        .filter_map(|(folder, info)| item_from_info(folder, info))
-        .collect();
+    let mut out = items_of(record_paths(false, unknown)?, unknown);
     out.sort_by(|a, b| {
         b.deleted_at
             .cmp(&a.deleted_at)
@@ -66,19 +69,36 @@ fn list_with(unknown: &mut Vec<String>) -> Result<Vec<TrashItem>, String> {
     Ok(out)
 }
 
+fn items_of(records: Vec<(PathBuf, PathBuf)>, unknown: &mut Vec<String>) -> Vec<TrashItem> {
+    let mut out = Vec::new();
+    for (folder, info) in records {
+        match item_from_info(&folder, &info) {
+            Ok(item) => out.extend(item),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => unknown.push(unreadable(&info, &e)),
+        }
+    }
+    out
+}
+
+fn unreadable(path: &Path, e: &io::Error) -> String {
+    let why = super::ops::io_msg(e);
+    format!("“{}” could not be read: {why}", path.display())
+}
+
 /// The path of every record in the user's trash folders, and where its item came from. On a drive
 /// that is mounted in several places, for each of them.
 pub fn records() -> Result<Vec<(PathBuf, PathBuf)>, String> {
     Ok(record_paths(true, &mut Vec::new())?
         .into_iter()
         .filter_map(|(folder, info)| {
-            let original = read_info(&folder, &info)?.original_path;
+            let original = read_info(&folder, &info).ok()??.original_path;
             Some((info, original))
         })
         .collect())
 }
 
-/// Every trash folder with each of its `.trashinfo` files. For the rest see [`trash_folders`].
+/// Every trash folder with each of its `.trashinfo` files. For the rest see [`list_with`] and [`trash_folders`].
 fn record_paths(
     all_paths: bool,
     unknown: &mut Vec<String>,
@@ -86,19 +106,28 @@ fn record_paths(
     let mounts = mount_points().map_err(|e| format!("Could not read the Trash: {e}"))?;
     let mut out = Vec::new();
     for folder in trash_folders(home_trash(), &mounts, uid(), all_paths, unknown) {
-        out.extend(records_in(&folder).map(|info| (folder.clone(), info)));
+        let infos = records_in(&folder, unknown).into_iter();
+        out.extend(infos.map(|info| (folder.clone(), info)));
     }
     Ok(out)
 }
 
 /// The `.trashinfo` files in the trash folder `trash`.
-fn records_in(trash: &Path) -> impl Iterator<Item = PathBuf> {
-    let all = fs::read_dir(trash.join("info")).into_iter().flatten();
-    all.filter_map(|e| Some(e.ok()?.path())).filter(|info| {
+fn records_in(trash: &Path, unknown: &mut Vec<String>) -> Vec<PathBuf> {
+    let folder = trash.join("info");
+    let mut unread = |e: io::Error| unknown.push(unreadable(&folder, &e));
+    let all = match fs::read_dir(&folder) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return vec![],
+        all => all.map_err(&mut unread).into_iter().flatten(),
+    };
+    // (one at a time, as there can be very many other files)
+    let all = all.filter_map(|item| item.map_err(&mut unread).ok());
+    let is_record = |info: &PathBuf| {
         // (the item of one called `...trashinfo` would be the trash folder itself)
         info.extension().is_some_and(|e| e == "trashinfo")
             && info.file_stem().is_some_and(|s| s != "." && s != "..")
-    })
+    };
+    all.map(|item| item.path()).filter(is_record).collect()
 }
 
 /// Restore `items` to their original locations. Nothing is ever overwritten: an item whose
@@ -137,7 +166,7 @@ pub fn restore_entry(trashed: &Path, info: &Path, original: &Path) -> io::Result
             "invalid original location",
         ));
     };
-    fs::symlink_metadata(trashed)?;
+    let _busy = Busy::with(&fs::symlink_metadata(trashed)?)?;
     fs::create_dir_all(parent)?;
     match super::ops::rename_noreplace(trashed, original) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
@@ -533,35 +562,141 @@ fn percent_encode_path(p: &Path) -> String {
     if out.is_empty() { "/".into() } else { out }
 }
 
-/// Permanently delete every item in every trash folder. Returns how many items were removed.
-pub fn empty() -> Result<usize, String> {
+/// All that Empty Trash deletes, with a message for each folder that may be another one, and for what can't be read.
+pub type Contents = Result<(Vec<TrashItem>, Vec<String>), String>;
+
+pub fn contents() -> Contents {
     let mut unknown = Vec::new();
-    let items = list_with(&mut unknown)?;
-    let done = purge(&items)?;
-    summarize(unknown).map(|()| done)
+    list_with(&mut unknown).map(|items| (items, unknown))
 }
 
-/// Permanently delete `items` (their files and their `.trashinfo` records). Returns how many
-/// were removed; on partial failure the error describes what was left.
-pub fn purge(items: &[TrashItem]) -> Result<usize, String> {
-    let mut done = 0;
-    let mut errors = Vec::new();
-    for it in items {
-        match remove_tree_force(&it.trashed_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                errors.push(format!("Cannot delete “{}”: {e}", it.name));
-                continue;
-            }
+/// An item that is deleted or restored right now. If a folder went back to its old place meanwhile, whoever deletes it
+/// would go on there: an open folder stays the same one.
+struct Busy((u64, u64));
+
+static BUSY: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+impl Busy {
+    fn with(item: &fs::Metadata) -> io::Result<Busy> {
+        let this = (item.dev(), item.ino());
+        let mut all = BUSY.lock();
+        if all.contains(&this) {
+            return Err(io::Error::other(
+                "it is being deleted or restored right now",
+            ));
         }
-        match fs::remove_file(&it.info_path) {
-            Ok(()) => done += 1,
-            Err(e) if e.kind() == ErrorKind::NotFound => done += 1,
-            Err(e) => errors.push(format!("Cannot delete the record of “{}”: {e}", it.name)),
-        }
+        all.push(this);
+        Ok(Busy(this))
     }
-    summarize(errors).map(|()| done)
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.lock().retain(|other| *other != self.0);
+    }
+}
+
+/// Permanently delete `item` (its file or folder and its `.trashinfo` record), if both are still what was listed. `gone`
+/// is told of everything in a folder that has been deleted. Once `go_on` says no, the rest of a folder stays, and it is
+/// an error.
+pub fn purge(
+    item: &TrashItem,
+    gone: &dyn Fn(&fs::Metadata),
+    go_on: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    let look = |path: &Path| match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        found => found.map(Some),
+    };
+    let (path, info) = (&item.trashed_path, &item.info_path);
+    let infos = info.parent().ok_or(ErrorKind::InvalidInput)?;
+    let folder = infos.parent().ok_or(ErrorKind::InvalidInput)?;
+    let is_record = || Ok::<_, io::Error>(look(info)?.is_some_and(|m| item.record.unchanged(&m)));
+    // (some drives only know the second in which it was written)
+    let is_its = |file: &fs::File| {
+        if !item.record.unchanged(&file.metadata()?) || !is_record()? {
+            return Ok(false);
+        }
+        let says = read_open_info(folder, file)?.map(|now| (now.original_path, now.deleted_at));
+        Ok::<_, io::Error>(says == Some((item.original_path.clone(), item.deleted_at)))
+    };
+    // As long as it is open, no other file gets its number.
+    let open_record = || match open_info(info) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Ok(Some(file)) if is_its(&file)? => Ok(Some(file)),
+        result => result.map(|_| None),
+    };
+    // (without its drive, nothing can be found)
+    let is_here = || match look(infos)? {
+        None => Err(io::Error::other("Its Trash isn't there any more")),
+        Some(_) => Ok(()),
+    };
+    let is_it = |now: &fs::Metadata| item.found.is_some_and(|listed| listed.unchanged(now));
+    let record = if let Some(now) = look(path)? {
+        let _busy = Busy::with(&now)?;
+        let record = match is_it(&now) {
+            true => open_record()?,
+            false => None,
+        };
+        let Some(record) = record else {
+            return Err(io::Error::other(TAKEN));
+        };
+        // (other programs can restore it, too, and even trash it again: then it has another record)
+        let lost = RefCell::new(None);
+        let is_there = || match look(path)? {
+            Some(now) if is_it(&now) && is_record()? => Ok(()),
+            _ => is_here().and(Err(io::Error::other(MOVED))),
+        };
+        let go_on = || {
+            // (not every step ends all of it)
+            if lost.borrow().is_some() || !go_on() {
+                return false;
+            }
+            is_there().map_err(|e| lost.replace(Some(e))).is_ok()
+        };
+        #[cfg(test)]
+        super::ops::tests::before_purge(info, "item", &false.into());
+        let deleted = if now.is_dir() {
+            remove_dir_tree_while(path, (now.dev(), now.ino()), gone, &go_on)
+        } else if go_on() {
+            fs::remove_file(path)
+        } else {
+            Err(ErrorKind::Interrupted.into())
+        };
+        match lost.take().map_or(deleted, Err) {
+            // (it can also be something in it that was not found)
+            Err(e) if e.kind() == ErrorKind::NotFound && look(path)?.is_none() => is_here()?,
+            result => result?,
+        }
+        Ok(Some(record))
+    } else {
+        is_here()?;
+        open_record()
+    };
+    #[cfg(test)]
+    super::ops::tests::before_purge(info, "record", &false.into());
+    // (once an item is gone, another one can get its name)
+    let removed = record.and_then(|record| match record {
+        Some(file) if is_its(&file)? => {
+            if look(path)?.is_some() {
+                return Err(io::Error::other(TAKEN));
+            }
+            // (a drive on a network would keep an open file, under another name)
+            drop(file);
+            fs::remove_file(info)
+        }
+        _ => Err(ErrorKind::NotFound.into()),
+    });
+    let removed = match removed {
+        Err(e) if e.kind() == ErrorKind::NotFound => is_here(),
+        removed => removed,
+    };
+    removed.map_err(|e| {
+        io::Error::other(format!(
+            "It is deleted, but its record in the Trash is not: {}",
+            super::ops::io_msg(&e)
+        ))
+    })
 }
 
 /// Is `path` the `files` folder of a trash: `$XDG_DATA_HOME/Trash/files`,
@@ -581,7 +716,8 @@ pub fn item_for_trashed_path(path: &Path) -> Option<TrashItem> {
     let trash_root = files.parent()?;
     let mut info_name = path.file_name()?.to_os_string();
     info_name.push(".trashinfo");
-    item_from_info(trash_root, &trash_root.join("info").join(info_name))
+    let item = item_from_info(trash_root, &trash_root.join("info").join(info_name));
+    item.ok().flatten()
 }
 
 /// Parse `.trashinfo` content. Relative `Path=` values are resolved against `topdir` (the
@@ -718,31 +854,53 @@ fn topdir_of(trash_root: &Path) -> Option<&Path> {
     None
 }
 
-fn read_info(trash_root: &Path, info_path: &Path) -> Option<TrashInfo> {
+fn read_info(trash_root: &Path, info_path: &Path) -> io::Result<Option<TrashInfo>> {
+    match open_info(info_path)? {
+        Some(file) => read_open_info(trash_root, &file),
+        None => Ok(None),
+    }
+}
+
+/// The open file at `info_path`, if it is one.
+fn open_info(info_path: &Path) -> io::Result<Option<fs::File>> {
     // (reading a pipe somebody has put there would never end)
     let file = fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(info_path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+        .open(info_path);
+    let file = match file {
+        // (a link, or a socket)
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) => return Ok(None),
+        file => file?,
+    };
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// [`read_info`] of an open file, always from its start.
+fn read_open_info(trash_root: &Path, mut file: &fs::File) -> io::Result<Option<TrashInfo>> {
+    file.rewind()?;
     // (a path takes some kilobytes at most)
     const MOST: usize = 1 << 16;
     let mut text = Vec::new();
-    file.take(MOST as u64 + 1).read_to_end(&mut text).ok()?;
+    file.take(MOST as u64 + 1).read_to_end(&mut text)?;
     if text.len() > MOST {
         // (the last line can be a part of a path, which would be another one)
         let end = text.iter().rposition(|c| *c == b'\n');
         text.truncate(end.unwrap_or(0));
     }
-    parse_trashinfo(&String::from_utf8_lossy(&text), topdir_of(trash_root))
+    let text = String::from_utf8_lossy(&text);
+    Ok(parse_trashinfo(&text, topdir_of(trash_root)))
 }
 
-fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
-    let info = read_info(trash_root, info_path)?;
-    let stem = info_path.file_stem()?;
+fn item_from_info(trash_root: &Path, info_path: &Path) -> io::Result<Option<TrashItem>> {
+    // (first, so that one that comes in its place meanwhile is another one)
+    let record = Ident::lstat(info_path)?;
+    let Some(info) = read_info(trash_root, info_path)? else {
+        return Ok(None);
+    };
+    let Some(stem) = info_path.file_stem() else {
+        return Ok(None);
+    };
     let trashed_path = trash_root.join("files").join(stem);
     let meta = fs::symlink_metadata(&trashed_path).ok();
     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
@@ -752,7 +910,7 @@ fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Some(TrashItem {
+    Ok(Some(TrashItem {
         info_path: info_path.to_path_buf(),
         trashed_path,
         name,
@@ -760,7 +918,9 @@ fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
         deleted_at: info.deleted_at,
         size,
         is_dir,
-    })
+        found: meta.as_ref().map(Ident::of),
+        record,
+    }))
 }
 
 /// All of the user's trash folders. One that is reachable through several mounts (a bind mount)
@@ -802,15 +962,6 @@ fn summarize(errors: Vec<String>) -> Result<(), String> {
         1 => Err(errors.into_iter().next().unwrap()),
         n => Err(format!("{} (and {} more)", errors[0], n - 1)),
     }
-}
-
-/// Remove a file, symlink or folder tree (never following symlinks), making read-only
-/// folders writable when needed (they are common in trashed trees).
-pub(super) fn remove_tree_force(p: &Path) -> io::Result<()> {
-    if !fs::symlink_metadata(p)?.is_dir() {
-        return fs::remove_file(p);
-    }
-    super::ops_ident::remove_dir_tree(p, None, true)
 }
 
 #[cfg(test)]
@@ -950,17 +1101,23 @@ mod tests {
         {
             let info = own.join(format!("info/{i}.trashinfo"));
             fs::write(&info, text).unwrap();
-            assert_eq!(read_info(&own, &info), None, "{text:?}");
+            assert_eq!(read_info(&own, &info).unwrap(), None, "{text:?}");
         }
         let info = own.join("info/good.trashinfo");
         for rest in ["", "\nDeletionDa"] {
             fs::write(&info, format!("[Trash Info]\nPath=a{rest}")).unwrap();
-            assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
+            assert_eq!(
+                read_info(&own, &info).unwrap().unwrap().original_path,
+                usb.join("a")
+            );
         }
         // nor does something that isn't a file hold anything up, or one that is larger than the memory
         let file = fs::File::options().write(true).open(&info).unwrap();
         file.set_len(1 << 40).unwrap();
-        assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
+        assert_eq!(
+            read_info(&own, &info).unwrap().unwrap().original_path,
+            usb.join("a")
+        );
         // the last path of a long one is whole, or it doesn't count
         for (more, found) in [(0, None), (6, Some("b"))] {
             let start = "[Trash Info]\n";
@@ -968,7 +1125,9 @@ mod tests {
             let length = (1 << 16) - start.len() - path.len() + 1;
             let comment = "#".repeat(length - more) + "\n";
             fs::write(&info, format!("{start}{comment}Path=b%2Fc\nX=y")).unwrap();
-            let read = read_info(&own, &info).map(|info| info.original_path);
+            let read = read_info(&own, &info)
+                .unwrap()
+                .map(|info| info.original_path);
             assert_eq!(read, found.map(|name| usb.join(name).join("c")), "{more}");
         }
         let pipe = own.join("info/pipe.trashinfo");
@@ -978,8 +1137,27 @@ mod tests {
         let link = own.join("info/link.trashinfo");
         std::os::unix::fs::symlink(&info, &link).unwrap();
         for other in [&pipe, &link, &own.join("info")] {
-            assert_eq!(read_info(&own, other), None, "{}", other.display());
+            assert_eq!(read_info(&own, other).unwrap(), None, "{}", other.display());
         }
+        // Empty Trash has to say which ones it doesn't know, but not those that are gone meanwhile.
+        fs::set_permissions(&info, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&info).is_ok() {
+            return eprintln!("skipped: root can read everything");
+        }
+        let mut unknown = vec![];
+        let records = [&info, &link, &own.join("info/gone.trashinfo")];
+        let records = records.map(|info| (own.clone(), info.clone())).to_vec();
+        assert_eq!(items_of(records, &mut unknown), []);
+        let infos = own.join("info");
+        let mode = |mode| fs::set_permissions(&infos, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        assert!(records_in(&own, &mut unknown).is_empty());
+        mode(0o700);
+        let told = [&info, &infos].map(|path| {
+            let path = path.display();
+            format!("“{path}” could not be read: Permission denied")
+        });
+        assert_eq!(unknown, told);
         fs::remove_dir_all(&t).unwrap();
     }
 
@@ -1078,7 +1256,9 @@ mod tests {
             let info = root.join(format!("info/{odd}.trashinfo"));
             fs::write(info, "[Trash Info]\nPath=x\n").unwrap();
         }
-        let infos: Vec<PathBuf> = records_in(&root).collect();
+        let mut unknown = vec![];
+        let infos = records_in(&root, &mut unknown);
+        assert!(records_in(&root.join("missing"), &mut unknown).is_empty() && unknown.is_empty());
         assert_eq!(infos, [root.join("info/a b.txt.trashinfo")]);
         fs::create_dir_all(root.join("files/dir/inner/locked")).unwrap();
         fs::set_permissions(
@@ -1134,7 +1314,7 @@ mod tests {
         );
         assert!(!a.info_path.exists() && !a.trashed_path.exists());
 
-        assert_eq!(purge(std::slice::from_ref(&d)).unwrap(), 1);
+        purge(&d, &|_| (), &|| true).unwrap();
         assert!(!d.trashed_path.exists() && !d.info_path.exists());
 
         // a readable but read-only folder (nothing unreadable inside) is purged too
@@ -1148,8 +1328,40 @@ mod tests {
         )
         .unwrap();
         let ro = item_for_trashed_path(&root.join("files/ro")).unwrap();
-        assert_eq!(purge(std::slice::from_ref(&ro)).unwrap(), 1);
+        purge(&ro, &|_| (), &|| true).unwrap();
         assert!(!ro.trashed_path.exists() && !ro.info_path.exists());
+
+        // but not what others have put there since
+        for folder in [false, true] {
+            let (path, info) = (root.join("files/x"), root.join("info/x.trashinfo"));
+            let put = || match folder {
+                true => fs::create_dir(&path).unwrap(),
+                false => fs::write(&path, "x").unwrap(),
+            };
+            put();
+            fs::write(&info, "[Trash Info]\nPath=old\n").unwrap();
+            let old = item_for_trashed_path(&path).unwrap();
+            fs::rename(&path, vol.join("restored")).unwrap();
+            put();
+            let e = purge(&old, &|_| (), &|| true).unwrap_err();
+            assert_eq!(e.to_string(), TAKEN);
+            assert!(path.exists() && info.exists());
+            // (a record that belongs to something else)
+            fs::rename(&path, vol.join("elsewhere")).unwrap();
+            fs::rename(&info, vol.join("record")).unwrap();
+            fs::write(&info, "[Trash Info]\nPath=new\n").unwrap();
+            purge(&old, &|_| (), &|| true).unwrap();
+            assert!(info.exists());
+            fs::rename(vol.join("record"), &info).unwrap();
+            purge(&old, &|_| (), &|| true).unwrap();
+            assert!(!info.exists());
+            for path in ["restored", "elsewhere"].map(|name| vol.join(name)) {
+                match folder {
+                    true => fs::remove_dir(path).unwrap(),
+                    false => fs::remove_file(path).unwrap(),
+                }
+            }
+        }
         fs::remove_dir_all(&vol).unwrap();
     }
 
@@ -1294,7 +1506,9 @@ mod tests {
             fs::read_to_string(home.join("files/a b%.txt")).unwrap(),
             "a"
         );
-        let it = item_from_info(&home, &home.join("info/a b%.txt.trashinfo")).unwrap();
+        let it = item_from_info(&home, &home.join("info/a b%.txt.trashinfo"))
+            .unwrap()
+            .unwrap();
         assert_eq!(it.original_path, base.join("a b%.txt"));
         assert!(
             fs::read_to_string(&it.info_path)
@@ -1326,7 +1540,7 @@ mod tests {
             .map(|e| e.path())
             .find(|p| p.as_os_str().len() > 200)
             .unwrap();
-        let it = item_from_info(&home, &info).unwrap();
+        let it = item_from_info(&home, &info).unwrap().unwrap();
         assert_eq!(it.original_path, long);
         restore(std::slice::from_ref(&it)).unwrap();
         assert_eq!(fs::read_to_string(&long).unwrap(), "long");
@@ -1347,7 +1561,9 @@ mod tests {
         let moved = base.join("mounted elsewhere");
         fs::rename(&vol, &moved).unwrap();
         let vt = moved.join(format!(".Trash-{me}"));
-        let it = item_from_info(&vt, &vt.join("info/d.trashinfo")).unwrap();
+        let it = item_from_info(&vt, &vt.join("info/d.trashinfo"))
+            .unwrap()
+            .unwrap();
         restore(std::slice::from_ref(&it)).unwrap();
         assert!(moved.join("d/sub").is_dir() && !vol.exists());
 

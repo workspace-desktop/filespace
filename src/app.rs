@@ -1550,7 +1550,7 @@ impl CockpitApp {
                 self.actions.push(Action::Confirm {
                     title: "Empty Trash".into(),
                     message: "Permanently delete all items in the trash? This cannot be undone.".into(),
-                    then: Box::new(Action::EmptyTrashNow),
+                    then: Box::new(Action::EmptyTrashNow(crate::fs::ops::InTrash::read(crate::fs::trash::contents))),
                 });
             }
             ClearRecents => {
@@ -1789,15 +1789,8 @@ impl CockpitApp {
                 }
                 self.cfg_dirty = true;
             }
-            Action::EmptyTrashNow => {
-                let reload = vec![self.current_dir()];
-                self.trash_task(
-                    || {
-                        crate::fs::trash::empty()
-                            .map(|n| format!("Emptied the trash ({n} item{})", plural(n)))
-                    },
-                    reload,
-                );
+            Action::EmptyTrashNow(what) => {
+                self.ops.empty_trash(what);
             }
             Action::RunScript(script) => {
                 let targets = self.targets();
@@ -2424,7 +2417,7 @@ impl CockpitApp {
                     ));
                 }
                 JobState::Canceled => {
-                    self.toast("Operation canceled; items already processed were kept")
+                    self.toast("Operation canceled; what was already done stays that way")
                 }
                 _ => {}
             }

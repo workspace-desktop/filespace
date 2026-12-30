@@ -156,6 +156,10 @@ First public version (0.1.0), not yet tagged.
   error. Such a drive takes the data, and only says so when the file is closed. Nobody asked, so a
   file without its end counted as done.
 - A huge record in the Trash of a shared drive no longer fills the memory.
+- Emptying the Trash shows how far it is, like the other file operations, and can be canceled. There was
+  nothing to see until it was done. What gets into the Trash after the question stays there.
+- A folder that was restored while the Trash was being emptied could lose its files. Now it can't be
+  restored while it is being deleted, and if another program does that, the rest of it stays.
 - If a move to another drive could not remove all of the original, Undo says that it leaves this
   item where it is. It used to report success, or to undo the operation before.
 - Properties changes one permission at a time and leaves alone what another program has changed

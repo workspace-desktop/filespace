@@ -32,6 +32,7 @@
 //!   so Undo can bring it back.
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, FileTimes, OpenOptions};
@@ -47,7 +48,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::mounts::{PATIENCE, statvfs};
 use crate::fs::ops_ident::{self as ident, Drive, Ident, XEnd};
-use crate::fs::{media_edit, templates};
+use crate::fs::{media_edit, templates, trash};
 
 pub type JobId = u64;
 
@@ -288,6 +289,8 @@ enum Task {
     MoveBack(Vec<(PathBuf, PathBuf)>, Vec<GoneFolder>),
     /// Restore exactly these trash entries.
     RestoreExact(Vec<TrashRef>),
+    /// Delete what was in the Trash when the user said so.
+    EmptyTrash(Arc<OnceLock<trash::Contents>>),
     /// Undo of an overwriting copy/move/replacement (see `UndoRecord::Replaced`).
     UndoReplaced {
         moves: Vec<(PathBuf, PathBuf)>,
@@ -374,6 +377,42 @@ impl SelectedSources {
     }
 }
 
+/// What is in the Trash when the user is asked whether to delete it for good. A thread of its own is still reading that.
+#[derive(Clone, Debug)]
+pub struct InTrash {
+    contents: Arc<OnceLock<trash::Contents>>,
+    selected: Reading,
+}
+
+impl InTrash {
+    /// `list` says what that is.
+    pub fn read(list: impl FnOnce() -> trash::Contents + Send + 'static) -> Self {
+        let (contents, selected) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
+        let this = Self {
+            contents: contents.clone(),
+            selected: Reading(selected.clone()),
+        };
+        std::thread::spawn(move || {
+            // (other jobs would wait for one that never gets an answer)
+            let read = || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(list))
+                    .unwrap_or_else(|_| Err("The Trash could not be read".into()))
+            };
+            let found = contents
+                .get_or_init(read)
+                .iter()
+                .flat_map(|(items, _)| items);
+            let _ = selected.set(found.map(|i| (i.trashed_path.clone(), i.found)).collect());
+        });
+        this
+    }
+
+    /// Whether all of it is known.
+    pub fn recorded(&self) -> bool {
+        self.selected.0.get().is_some()
+    }
+}
+
 /// Read the identities of the items the task will act on, except those already `known`.
 fn capture_selection(task: &Task, known: Selection) -> Reading {
     let paths: Vec<&PathBuf> = match task {
@@ -399,7 +438,7 @@ fn capture_selection(task: &Task, known: Selection) -> Reading {
             .map(|(cur, _)| cur)
             .chain(created.iter())
             .collect(),
-        Task::RestoreExact(_) => Vec::new(),
+        Task::RestoreExact(_) | Task::EmptyTrash(_) => Vec::new(),
     };
     let unknown = paths.into_iter().filter(|p| !known.contains_key(*p));
     Reading::start(unknown.cloned().collect(), known)
@@ -553,6 +592,11 @@ impl OpService {
         let task = Task::Req(req);
         let selected = capture_selection(&task, Selection::new());
         self.enqueue(task, true, selected)
+    }
+
+    /// Delete this for good, and nothing that has come into the Trash since.
+    pub fn empty_trash(&mut self, what: InTrash) -> JobId {
+        self.enqueue(Task::EmptyTrash(what.contents), true, what.selected)
     }
 
     /// Keep the original selection across a menu or confirmation dialog.
@@ -777,6 +821,7 @@ fn title_for(task: &Task, undo: bool) -> String {
             let p: Vec<PathBuf> = replaced.iter().map(|r| r.original.clone()).collect();
             format!("Restoring replaced {}", what(&p))
         }
+        Task::EmptyTrash(_) => "Emptying the Trash".into(),
     };
     if undo { format!("Undo: {t}") } else { t }
 }
@@ -1354,6 +1399,7 @@ impl<'a> Runner<'a> {
             Task::Req(OpRequest::Trash { .. }) => UndoRecord::TrashEntries(self.trashed.clone()),
             Task::Req(OpRequest::Delete { .. })
             | Task::RestoreExact(_)
+            | Task::EmptyTrash(_)
             | Task::UndoReplaced { .. } => {
                 return None;
             }
@@ -1450,6 +1496,16 @@ impl<'a> Runner<'a> {
                 self.restore_exact(&refs);
                 None
             }
+            Task::EmptyTrash(contents) => match contents.wait() {
+                Ok((items, unknown)) => {
+                    self.empty_trash(items);
+                    for why in unknown {
+                        self.err(Path::new("Trash"), why);
+                    }
+                    None
+                }
+                Err(why) => Some(why.clone()),
+            },
             Task::UndoReplaced {
                 moves,
                 folders,
@@ -2263,7 +2319,7 @@ impl<'a> Runner<'a> {
                     got_name(tmp, dst);
                 } else {
                     if dmeta.is_dir() {
-                        refuse_other_fs(dst, dst)?;
+                        refuse_other_fs(dst, dst, &|| true)?;
                     }
                     if backup == dst {
                         backup = temp_name(dst.parent().unwrap_or(Path::new("/")), dst);
@@ -3020,6 +3076,56 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// Delete these items of the Trash with their records. A folder can have very many files, so it says how many are
+    /// gone. If the user cancels, the rest of it stays.
+    fn empty_trash(&mut self, items: &[trash::TrashItem]) {
+        self.st.total_items += items.len() as u64;
+        self.set_state(JobState::Running);
+        for item in items {
+            let path = &item.trashed_path;
+            #[cfg(test)]
+            tests::before_purge(path, &self.st.current, &self.cancel);
+            if self.canceled() {
+                break;
+            }
+            self.st.current = item.name.clone();
+            // (it takes a while until something in a large folder is gone)
+            self.flush(item.is_dir);
+            self.touch(path.parent());
+            if self.verify(path, true) {
+                let job = RefCell::new((&mut *self, 0_u64, false));
+                let gone = |found: &fs::Metadata| {
+                    let (this, files, any) = &mut *job.borrow_mut();
+                    *any = true;
+                    if !found.is_dir() {
+                        *files += 1;
+                        this.st.current = format!("{} · {files} deleted", item.name);
+                        this.flush(false);
+                    }
+                };
+                let purged = trash::purge(item, &gone, &|| {
+                    let (this, ..) = &*job.borrow();
+                    #[cfg(test)]
+                    tests::before_purge(path, &this.st.current, &this.cancel);
+                    !this.canceled()
+                });
+                let any = job.into_inner().2;
+                self.progressed |= any || purged.is_ok() || !exists_nofollow(path);
+                match purged {
+                    Err(e) if e.kind() == ErrorKind::Interrupted && self.canceled() => {
+                        if any {
+                            self.err(path, "Only a part of it was deleted");
+                        }
+                        break;
+                    }
+                    Err(e) => self.io_err(path, &e),
+                    Ok(()) => {}
+                }
+            }
+            self.item_done();
+        }
+    }
+
     /// Restore exactly the recorded trash entries.
     fn restore_exact(&mut self, refs: &[TrashRef]) {
         self.st.total_items += refs.len() as u64;
@@ -3641,9 +3747,9 @@ fn remove_staging(tmp: &Path, out: &CopyOut) -> io::Result<()> {
     }
 }
 
-/// Error if the folder `p` is or contains a mount point (`inside`: see `ops_ident::other_fs_inside`).
-pub(crate) fn refuse_other_fs(p: &Path, inside: &Path) -> io::Result<()> {
-    match ident::other_fs_inside(p, inside)? {
+/// Error if the folder `p` is or contains a mount point (`inside` and `go_on`: see `ops_ident::other_fs_inside`).
+pub(crate) fn refuse_other_fs(p: &Path, inside: &Path, go_on: &dyn Fn() -> bool) -> io::Result<()> {
+    match ident::other_fs_inside(p, inside, go_on)? {
         None => Ok(()),
         Some(m) => Err(io::Error::other(format!(
             "“{}” is another mounted file system (or subvolume); nothing was deleted. Unmount it first",
@@ -6280,6 +6386,598 @@ pub mod tests {
         let result = wait_with(&mut ops, job, &[]);
         assert!(matches!(result.state, JobState::Failed(msg) if msg.contains(CHANGED_MSG)));
         assert_eq!(read(&path), "replacement");
+    }
+
+    /// The Trash `t` with these in it, each with its record.
+    fn trash_items(t: &TempDir, names: &[&str]) -> Vec<trash::TrashItem> {
+        let item = |name: &&str| {
+            let info_path = t.p(&format!("info/{name}.trashinfo"));
+            let original = t.p(name);
+            let record = format!("[Trash Info]\nPath={}\n", original.display());
+            write(&info_path, &record);
+            let trashed_path = t.p(&format!("files/{name}"));
+            let found = Ident::lstat(&trashed_path).ok();
+            trash::TrashItem {
+                info_path,
+                trashed_path,
+                name: format!("{name} before"),
+                original_path: original,
+                deleted_at: None,
+                size: None,
+                is_dir: found.is_some_and(|f| f.is_dir),
+                found,
+                record: Ident::lstat(&t.p(&format!("info/{name}.trashinfo"))).unwrap(),
+            }
+        };
+        names.iter().map(item).collect()
+    }
+
+    /// What is in the Trash `t`, and which records.
+    fn in_trash(t: &TempDir) -> [Vec<String>; 2] {
+        ["files", "info"].map(|dir| {
+            let all = fs::read_dir(t.p(dir)).unwrap().map(|e| e.unwrap());
+            let mut names: Vec<_> = all
+                .map(|e| e.file_name().into_string().unwrap())
+                .map(|n| n.trim_end_matches(".trashinfo").to_string())
+                .collect();
+            names.sort();
+            names
+        })
+    }
+
+    #[test]
+    fn empty_trash_deletes_what_was_there_when_the_user_said_so() {
+        let t = TempDir::new("empty-trash");
+        write(&t.p("files/folder/locked/a"), "1");
+        write(&t.p("files/folder/b"), "2");
+        write(&t.p("files/file"), "3");
+        let locked = fs::Permissions::from_mode(0o500);
+        fs::set_permissions(t.p("files/folder/locked"), locked).unwrap();
+        let items = trash_items(&t, &["folder", "file", "only-a-record"]);
+
+        // another job is first
+        let mut s = svc();
+        let first = Task::Req(OpRequest::CreateDir { path: t.p("new") });
+        let first = s.enqueue(first, true, Reading(Arc::new(OnceLock::new())));
+        let (go, goes) = bounded::<()>(1);
+        let what = InTrash::read(move || {
+            let _ = goes.recv_timeout(Duration::from_secs(10));
+            Ok((items, vec!["One drive could not be checked".into()]))
+        });
+        // (a yes is for what is in there by then)
+        let yes = crate::commands::Action::EmptyTrashNow(what.clone());
+        assert!(!yes.can_be_confirmed());
+        drop(go);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !yes.can_be_confirmed() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // (while the user is still asked)
+        write(&t.p("files/later"), "4");
+        trash_items(&t, &["later"]);
+        let id = s.empty_trash(what);
+        assert_eq!(s.jobs()[1].title, "Emptying the Trash");
+        assert_eq!(in_trash(&t)[0], ["file", "folder", "later"]);
+        s.cancel(first);
+
+        let done = wait_with(&mut s, id, &[]);
+        assert_eq!(done.state, JobState::Partial);
+        let errors: Vec<_> = done.status.errors.iter().map(|(_, why)| &**why).collect();
+        assert_eq!(errors, ["One drive could not be checked"]);
+        assert_eq!((done.status.done_items, done.status.total_items), (3, 3));
+        assert_eq!(in_trash(&t), [["later"], ["later"]]);
+        assert_eq!(done.touched, [t.p("files")]);
+        assert!(done.undo.is_none());
+
+        let failures: [(fn() -> trash::Contents, _); 2] = [
+            (|| Err("Could not read it".into()), "Could not read it"),
+            (|| panic!("in a test"), "The Trash could not be read"),
+        ];
+        for (list, why) in failures {
+            let id = s.empty_trash(InTrash::read(list));
+            let done = wait_with(&mut s, id, &[]);
+            assert_eq!(done.state, JobState::Failed(why.into()));
+        }
+    }
+
+    /// Others can put something else there under the same name, such as a file that they are still trashing.
+    #[test]
+    fn empty_trash_leaves_what_has_been_replaced() {
+        let t = TempDir::new("empty-trash-replaced");
+        write(&t.p("files/file"), "old");
+        write(&t.p("files/same"), "old");
+        write(&t.p("files/gone"), "old");
+        write(&t.p("files/edited"), "old");
+        let items = trash_items(&t, &["file", "came", "same", "gone", "edited"]);
+        // (what is gone was restored, but its record can still be there)
+        fs::rename(t.p("files/gone"), t.p("gone")).unwrap();
+        fs::rename(t.p("files/file"), t.p("restored")).unwrap();
+        write(&t.p("files/file"), "new");
+        write(&t.p("files/came"), "new");
+        write(&t.p("files/edited"), "newer");
+        let done = empty(items);
+        assert_eq!(done.state, JobState::Partial);
+        let errors: Vec<_> = done
+            .status
+            .errors
+            .iter()
+            .map(|(p, why)| (&**p, &**why))
+            .collect();
+        let changed = ["file", "came", "edited"].map(|name| t.p(&format!("files/{name}")));
+        assert_eq!(errors, changed.each_ref().map(|p| (&**p, CHANGED_MSG)));
+        assert_eq!(in_trash(&t), [["came", "edited", "file"]; 2]);
+        assert_eq!(changed.map(|p| read(&p)), ["new", "new", "newer"]);
+    }
+
+    /// What happens each time the job that deletes this item of the Trash asks whether to go on. It gets what the job says.
+    /// With the path of its record: before the "item" and before the "record" is removed.
+    type During = Box<dyn FnMut(&str, &AtomicBool) + Send>;
+    static DURING_PURGE: Mutex<Vec<(PathBuf, During)>> = Mutex::new(vec![]);
+    pub(in crate::fs) fn before_purge(path: &Path, says: &str, cancel: &AtomicBool) {
+        for (p, happens) in DURING_PURGE.lock().unwrap().iter_mut() {
+            if p == path {
+                happens(says, cancel);
+            }
+        }
+    }
+    fn during_purge(path: PathBuf, happens: impl FnMut(&str, &AtomicBool) + Send + 'static) {
+        let mut all = DURING_PURGE.lock().unwrap();
+        all.push((path, Box::new(happens)));
+    }
+
+    /// A folder with two times three files, between two files.
+    fn full_trash(tag: &str) -> (TempDir, Vec<trash::TrashItem>) {
+        let t = TempDir::new(tag);
+        for n in 0..3 {
+            write(&t.p(&format!("files/folder/{n}")), "1");
+            write(&t.p(&format!("files/folder/sub/{n}")), "1");
+        }
+        write(&t.p("files/file"), "1");
+        write(&t.p("files/next"), "1");
+        let items = trash_items(&t, &["file", "folder", "next"]);
+        (t, items)
+    }
+
+    fn empty(items: Vec<trash::TrashItem>) -> Done {
+        let mut s = svc();
+        let id = s.empty_trash(InTrash::read(move || Ok((items, vec![]))));
+        wait_with(&mut s, id, &[])
+    }
+
+    fn files_in(dir: &Path) -> usize {
+        let all = walkdir::WalkDir::new(dir).into_iter();
+        all.filter(|e| e.as_ref().unwrap().file_type().is_file())
+            .count()
+    }
+
+    /// A folder can take minutes.
+    #[test]
+    fn empty_trash_can_be_cancelled_in_a_folder() {
+        for (at, when, left, errors) in [
+            ("files/folder", "folder before", 6, 0),
+            ("files/folder", "folder before · 2 deleted", 4, 1),
+            ("files/next", "folder before · 6 deleted", 0, 0),
+            // (right before it goes)
+            ("files/next", "next before", 0, 0),
+        ] {
+            let (t, items) = full_trash("empty-trash-cancel");
+            during_purge(t.p(at), move |says, cancel| {
+                cancel.fetch_or(says == when, Ordering::SeqCst);
+            });
+            let done = empty(items);
+            assert_eq!(done.state, JobState::Canceled);
+            if left == 0 {
+                assert_eq!(done.status.done_items, 2);
+                assert_eq!(in_trash(&t), [["next"], ["next"]]);
+                assert!(done.status.errors.is_empty());
+                continue;
+            }
+            assert_eq!(done.status.done_items, 1);
+            assert_eq!(in_trash(&t), [["folder", "next"], ["folder", "next"]]);
+            let folder = t.p("files/folder");
+            assert_eq!(files_in(&folder), left);
+            let told = vec![(folder, "Only a part of it was deleted".to_string()); errors];
+            assert_eq!(done.status.errors, told);
+        }
+
+        // an empty folder in it is a part, too
+        let t = TempDir::new("empty-trash-cancel-folders");
+        let folder = t.p("files/folder");
+        for name in ["a", "b", "c"] {
+            fs::create_dir_all(folder.join(name)).unwrap();
+        }
+        let left = |folder: &Path| fs::read_dir(folder).unwrap().count();
+        let of = folder.clone();
+        during_purge(folder.clone(), move |_, cancel| {
+            cancel.fetch_or(left(&of) == 2, Ordering::SeqCst);
+        });
+        let done = empty(trash_items(&t, &["folder"]));
+        assert_eq!((done.state, left(&folder)), (JobState::Canceled, 2));
+        let told = [(folder, "Only a part of it was deleted".to_string())];
+        assert_eq!(done.status.errors, told);
+    }
+
+    /// It takes a while until something in a large folder is gone.
+    #[test]
+    fn empty_trash_says_at_once_which_folder_it_is_at() {
+        let (t, mut items) = full_trash("empty-trash-name");
+        items.retain(|item| item.is_dir);
+        let ((said, says), (go, goes)) = (bounded(1), bounded::<()>(1));
+        during_purge(t.p("files/folder"), move |now, _| {
+            let _ = said.try_send(now.to_string());
+            let _ = goes.recv_timeout(Duration::from_secs(10));
+        });
+        let mut s = svc();
+        let id = s.empty_trash(InTrash::read(move || Ok((items, vec![]))));
+        says.recv_timeout(Duration::from_secs(10)).unwrap();
+        // (the first time is before it says anything)
+        go.send(()).unwrap();
+        assert_eq!(
+            says.recv_timeout(Duration::from_secs(10)).unwrap(),
+            "folder before"
+        );
+        assert_eq!(s.jobs()[0].current, "folder before");
+        drop(go);
+        assert_eq!(wait_with(&mut s, id, &[]).state, JobState::Completed);
+    }
+
+    /// The open folder would be emptied where it is now.
+    #[test]
+    fn empty_trash_keeps_what_is_restored_meanwhile() {
+        const AT: &str = "folder before · 2 deleted";
+        // by another program
+        let (t, mut items) = full_trash("empty-trash-restored");
+        items.retain(|item| item.is_dir);
+        let (folder, back) = (t.p("files/folder"), t.p("folder"));
+        let (from, to) = (folder.clone(), back.clone());
+        during_purge(folder.clone(), move |says, _| {
+            if says == AT && !to.exists() {
+                fs::rename(&from, &to).unwrap();
+                // (and puts something else there)
+                write(&from.join("new"), "1");
+            }
+        });
+        let done = empty(items);
+        assert_eq!(done.state, JobState::Partial);
+        let [(path, why)] = &done.status.errors[..] else {
+            panic!("{:?}", done.status.errors)
+        };
+        assert_eq!(*path, folder);
+        assert!(why.starts_with("Another program has moved"), "{why}");
+        assert_eq!(files_in(&back), 4);
+        assert_eq!(in_trash(&t), [["file", "folder", "next"]; 2]);
+        assert_eq!(files_in(&folder), 1);
+
+        // Cockpit itself refuses it, but not for the next one
+        let (t, items) = full_trash("empty-trash-restore");
+        let [_, folder, next] = items.clone().try_into().unwrap();
+        let (said, says) = unbounded();
+        during_purge(t.p("files/folder"), move |now, _| {
+            if now == AT {
+                let _ =
+                    said.send([&folder, &next].map(|i| trash::restore(std::slice::from_ref(i))));
+            }
+        });
+        let done = empty(items);
+        assert_eq!(done.state, JobState::Completed);
+        let [first, second] = says.recv_timeout(Duration::from_secs(10)).unwrap();
+        let why = first.unwrap_err();
+        assert!(
+            why.contains("“folder before”: it is being deleted"),
+            "{why}"
+        );
+        second.unwrap();
+        assert_eq!(in_trash(&t), [[""; 0]; 2]);
+        assert!(!t.p("folder").exists() && t.p("next").exists());
+    }
+
+    /// A file is the same one after that, with the same date.
+    #[test]
+    fn empty_trash_leaves_what_is_restored_and_trashed_again() {
+        let t = TempDir::new("empty-trash-again");
+        let names = ["again", "file", "no-record", "other"];
+        for name in names {
+            write(&t.p(&format!("files/{name}")), "1");
+        }
+        let items = trash_items(&t, &names);
+        let [again, _, none, other] = names.map(|name| t.p(&format!("info/{name}.trashinfo")));
+        let same = read(&again);
+        // (also if it is in the same second; and it isn't the same file)
+        fs::rename(&again, t.p("old")).unwrap();
+        write(&again, &same);
+        fs::rename(&none, t.p("record")).unwrap();
+        // (some drives give out the same number again, and only know the second)
+        let (date, record) = (fs::metadata(&other).unwrap().modified(), read(&other));
+        write(&other, &record.replace("other", "OTHER"));
+        let file = File::options().write(true).open(&other).unwrap();
+        file.set_modified(date.unwrap()).unwrap();
+        let done = empty(items);
+        assert_eq!(done.state, JobState::Partial);
+        let left = ["again", "no-record", "other"].map(|name| t.p(&format!("files/{name}")));
+        let told = left.map(|path| (path, "Another item has taken its place".to_string()));
+        assert_eq!(done.status.errors, told);
+        let all = [vec!["again", "no-record", "other"], vec!["again", "other"]];
+        assert_eq!(in_trash(&t), all);
+    }
+
+    /// The open folder is still the same one.
+    #[test]
+    fn empty_trash_leaves_what_is_restored_and_trashed_again_meanwhile() {
+        // (the program that does it can be quick, or slow)
+        for looks_between in [false, true] {
+            let (t, mut items) = full_trash("empty-trash-again-meanwhile");
+            items.retain(|item| item.is_dir);
+            let (folder, record) = (t.p("files/folder"), t.p("info/folder.trashinfo"));
+            let (at, again) = (folder.clone(), record.clone());
+            let mut same = Some(read(&record));
+            let back = t.p("folder");
+            during_purge(folder.clone(), move |says, _| {
+                if says == "folder before · 2 deleted"
+                    && let Some(text) = same.take()
+                {
+                    fs::rename(&at, &back).unwrap();
+                    fs::remove_file(&again).unwrap();
+                    fs::rename(&back, &at).unwrap();
+                    if !looks_between {
+                        write(&again, &text);
+                    }
+                } else if !again.exists() {
+                    write(&again, "[Trash Info]\nPath=/new\n");
+                }
+            });
+            let done = empty(items);
+            assert_eq!(done.state, JobState::Partial);
+            let (_, why) = &done.status.errors[0];
+            assert!(why.starts_with("Another program has moved"), "{why}");
+            assert_eq!(files_in(&folder), 4);
+            assert_eq!(record.exists(), !looks_between);
+        }
+    }
+
+    /// The record is open meanwhile, so that no other file gets its number.
+    #[test]
+    fn empty_trash_leaves_a_file_that_is_another_one_meanwhile() {
+        let t = TempDir::new("empty-trash-again-file");
+        let names = ["again", "file", "replaced"];
+        for name in names {
+            write(&t.p(&format!("files/{name}")), "1");
+        }
+        let items = trash_items(&t, &names);
+        let is_open = |path: &Path| {
+            let all = fs::read_dir("/proc/self/fd").unwrap();
+            let mut all = all.flat_map(|open| fs::read_link(open.unwrap().path()));
+            all.any(|open| open == path)
+        };
+        for name in names {
+            let (at, back) = (t.p(&format!("files/{name}")), t.p(name));
+            let record = t.p(&format!("info/{name}.trashinfo"));
+            during_purge(record.clone(), move |now, _| {
+                assert!(is_open(&record));
+                if now == "item" && name == "again" {
+                    // (restored, and in the Trash again)
+                    let same = read(&record);
+                    fs::rename(&at, &back).unwrap();
+                    fs::remove_file(&record).unwrap();
+                    fs::rename(&back, &at).unwrap();
+                    write(&record, &same);
+                } else if now == "item" && name == "replaced" {
+                    write(&back, "new");
+                    fs::rename(&back, &at).unwrap();
+                }
+            });
+        }
+        let done = empty(items);
+        assert_eq!(done.state, JobState::Partial);
+        let left = ["again", "replaced"];
+        assert_eq!(done.status.errors.len(), 2);
+        for ((path, why), name) in done.status.errors.iter().zip(left) {
+            assert_eq!(*path, t.p(&format!("files/{name}")));
+            assert!(why.starts_with("Another program has moved"), "{why}");
+        }
+        assert_eq!(in_trash(&t), [left; 2]);
+        assert_eq!(read(&t.p("files/replaced")), "new");
+    }
+
+    /// It would be in the Trash without a record then, and could not be restored.
+    #[test]
+    fn empty_trash_leaves_the_record_if_another_item_has_come() {
+        let t = TempDir::new("empty-trash-new-item");
+        write(&t.p("files/file"), "1");
+        write(&t.p("files/next"), "1");
+        let items = trash_items(&t, &["file", "next"]);
+        let at = t.p("files/file");
+        during_purge(t.p("info/file.trashinfo"), move |now, _| {
+            if now == "record" {
+                write(&at, "new");
+            }
+        });
+        // (this one comes with its record first)
+        let next = t.p("info/next.trashinfo");
+        during_purge(next.clone(), move |now, _| {
+            if now == "record" {
+                fs::remove_file(&next).unwrap();
+                write(&next, "new");
+            }
+        });
+        let done = empty(items);
+        let [(path, why)] = &done.status.errors[..] else {
+            panic!("{:?}", done.status.errors)
+        };
+        assert_eq!(*path, t.p("files/file"));
+        let said = "It is deleted, but its record in the Trash is not: Another item has taken";
+        assert!(why.starts_with(said), "{why}");
+        assert_eq!(in_trash(&t), [vec!["file"], vec!["file", "next"]]);
+        assert_eq!(read(&t.p("files/file")), "new");
+        assert_eq!(read(&t.p("info/next.trashinfo")), "new");
+    }
+
+    /// Then nothing can be found there, which doesn't mean that it is deleted.
+    #[test]
+    fn empty_trash_says_so_if_the_drive_goes_meanwhile() {
+        for (when, is_deleted) in [("item", false), ("record", true)] {
+            let t = TempDir::new("empty-trash-unplugged");
+            write(&t.p("files/file"), "1");
+            let items = trash_items(&t, &["file"]);
+            let dirs = ["files", "info"].map(|name| (t.p(name), t.p(&format!("{name}-gone"))));
+            during_purge(t.p("info/file.trashinfo"), move |now, _| {
+                if now == when {
+                    dirs.iter()
+                        .for_each(|(at, gone)| fs::rename(at, gone).unwrap());
+                }
+            });
+            let done = empty(items);
+            let (_, why) = &done.status.errors[0];
+            let start = match is_deleted {
+                true => "It is deleted, but its record in the Trash is not: Its Trash isn't",
+                false => "Its Trash isn't there",
+            };
+            assert!(why.starts_with(start), "{why}");
+            assert_eq!(t.p("files-gone/file").exists(), !is_deleted);
+            assert!(t.p("info-gone/file.trashinfo").exists());
+        }
+    }
+
+    /// It would be emptied at its new place, as it is still open.
+    #[test]
+    fn empty_trash_leaves_a_folder_that_is_moved_out_of_another_one() {
+        for (moved, says_so, has_other) in [
+            ("sub", "sub", false),
+            ("sub", "deep", false),
+            ("sub/deep", "deep", false),
+            ("sub", "sub", true),
+        ] {
+            let t = TempDir::new("empty-trash-moved");
+            let (folder, to) = (t.p("files/folder"), t.p("moved"));
+            for n in 0..3 {
+                write(&folder.join(format!("sub/{n}")), "1");
+                write(&folder.join(format!("sub/deep/{n}")), "1");
+            }
+            // one is gone in there already
+            let at = if says_so == "sub" { 1 } else { 4 };
+            let (from, moved_to) = (folder.join(moved), to.clone());
+            let other = folder.join(moved).join("other");
+            during_purge(folder.clone(), move |says, _| {
+                if says == format!("folder before · {at} deleted") && !moved_to.exists() {
+                    fs::rename(&from, &moved_to).unwrap();
+                    if has_other {
+                        write(&from.join("other"), "1");
+                    }
+                }
+            });
+            let done = empty(trash_items(&t, &["folder"]));
+            assert_eq!(files_in(&to), 6 - at, "{moved} {says_so}");
+            assert_eq!(other.exists(), has_other);
+            let [(path, why)] = &done.status.errors[..] else {
+                panic!("{:?}", done.status.errors)
+            };
+            assert_eq!(*path, folder);
+            assert!(why.starts_with("Another program has moved"), "{why}");
+            assert_eq!(in_trash(&t), [["folder"]; 2]);
+        }
+    }
+
+    /// If it is only away for a moment, for example because the server of a drive doesn't answer.
+    #[test]
+    fn empty_trash_stops_for_good_if_it_loses_a_folder() {
+        let mut stops = 0;
+        for at in 1.. {
+            let (t, mut items) = full_trash("empty-trash-lost");
+            items.retain(|item| item.is_dir);
+            let (folder, away) = (t.p("files/folder"), t.p("away"));
+            let left = Arc::new(AtomicU64::new(9));
+            let (f, a, l) = (folder.clone(), away.clone(), left.clone());
+            let mut asked = 0;
+            during_purge(folder.clone(), move |_, _| {
+                // (the first time is before it looks at the folder at all)
+                if asked == at {
+                    l.store(files_in(&f) as u64, Ordering::SeqCst);
+                    fs::rename(&f, &a).unwrap();
+                } else if a.exists() {
+                    fs::rename(&a, &f).unwrap();
+                }
+                asked += 1;
+            });
+            let done = empty(items);
+            let left = left.load(Ordering::SeqCst) as usize;
+            if left == 9 {
+                // (it asks fewer times than that)
+                assert_eq!(done.state, JobState::Completed);
+                break;
+            }
+            stops += 1;
+            assert_eq!(files_in(&away), left, "{at}");
+            let (_, why) = &done.status.errors[0];
+            assert!(why.starts_with("Another program has moved"), "{at} {why}");
+        }
+        // (before all files and folders in it, each time that it looks at them)
+        assert!(stops > 20, "{stops}");
+    }
+
+    #[test]
+    fn empty_trash_keeps_the_record_of_what_is_still_there() {
+        // something in the folder is gone when it is looked at, but not the folder
+        let t = TempDir::new("empty-trash-inside");
+        let (folder, sub) = (t.p("files/folder"), t.p("files/folder/sub"));
+        fs::create_dir_all(&sub).unwrap();
+        let mut asked = 0;
+        during_purge(folder, move |_, _| {
+            asked += 1;
+            // (the first time is before it looks at the folder at all)
+            if asked == 2 {
+                fs::remove_dir(&sub).unwrap();
+            }
+        });
+        let done = empty(trash_items(&t, &["folder"]));
+        assert!(
+            matches!(done.state, JobState::Failed(_)),
+            "{:?}",
+            done.state
+        );
+        assert_eq!(in_trash(&t), [["folder"]; 2]);
+
+        // and the other way round, it says so
+        let t = TempDir::new("empty-trash-record");
+        write(&t.p("files/file"), "1");
+        let items = trash_items(&t, &["file"]);
+        let writable = |yes| {
+            let mode = fs::Permissions::from_mode(if yes { 0o700 } else { 0o500 });
+            fs::set_permissions(t.p("info"), mode).unwrap();
+        };
+        writable(false);
+        if File::create(t.p("info/x")).is_ok() {
+            return eprintln!("skipped: root can write everywhere");
+        }
+        let done = empty(items);
+        writable(true);
+        assert_eq!(done.state, JobState::Partial);
+        let (_, why) = &done.status.errors[0];
+        assert!(why.starts_with("It is deleted, but its record"), "{why}");
+        assert_eq!(in_trash(&t), [vec![], vec!["file".to_string()]]);
+
+        // if nobody can tell whether it still is its record, it isn't deleted
+        write(&t.p("files/file"), "1");
+        let items = trash_items(&t, &["file"]);
+        let mode = |mode| fs::set_permissions(t.p("info"), fs::Permissions::from_mode(mode));
+        mode(0o000).unwrap();
+        let done = empty(items.clone());
+        mode(0o700).unwrap();
+        assert_eq!(
+            done.state,
+            JobState::Failed("file: Permission denied".into()),
+            "{:?}",
+            done.status.errors
+        );
+        assert_eq!(in_trash(&t), [["file"]; 2]);
+
+        // and a drive that is gone takes everything with it
+        for name in ["files", "info"] {
+            fs::rename(t.p(name), t.p(&format!("{name}-gone"))).unwrap();
+        }
+        let done = empty(items);
+        let (_, why) = &done.status.errors[0];
+        assert!(why.starts_with("Its Trash isn't there"), "{why}");
+        assert!(t.p("files-gone/file").exists());
     }
 
     /// As on a network mount that is gone: what the job wants to know about the item doesn't come.
@@ -9261,13 +9959,13 @@ pub mod tests {
     fn delete_refuses_mount_points() {
         let t = TempDir::new("mnt");
         write(&t.p("d/sub/f"), "f");
-        let inside = |p: &Path| ident::other_fs_inside(p, p).unwrap();
+        let inside = |p: &Path| ident::other_fs_inside(p, p, &|| true).unwrap();
         assert_eq!(inside(&t.p("d")), None);
         // /dev/shm is normally its own mount below /dev: it is reported (and not walked)
         let shm = Path::new("/dev/shm");
         if shm.is_dir() && fs::metadata(shm).unwrap().dev() != fs::metadata("/dev").unwrap().dev() {
             assert_eq!(inside(shm), Some(shm.to_path_buf()));
-            let e = refuse_other_fs(shm, shm).unwrap_err();
+            let e = refuse_other_fs(shm, shm, &|| true).unwrap_err();
             assert!(e.to_string().contains("mounted file system"), "{e}");
         }
         assert!(remove_tree(&t.p("d"), None, false).is_ok() && !t.p("d").exists());
@@ -9426,7 +10124,7 @@ pub mod tests {
             let dev = |p: &Path| fs::metadata(p).unwrap().dev();
             assert_eq!(dev(&d), dev(&d.join("sub/mnt")));
             assert_eq!(
-                ident::other_fs_inside(&d, &d).unwrap(),
+                ident::other_fs_inside(&d, &d, &|| true).unwrap(),
                 Some(d.join("sub/mnt"))
             );
             assert!(
