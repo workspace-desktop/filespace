@@ -1579,6 +1579,24 @@ fn only_its_slider_changes_the_size_of_a_panel() {
     let [same, sidebar, still] = slide("Sidebar width");
     assert_eq!([same, still], [zoom, inspector]);
     assert_ne!(sidebar, 191.);
+    // The last value counts, also if it is the first one again right in the next frame.
+    for name in ["Sidebar width", "Inspector size"] {
+        let unit = field(&mut screen, name);
+        let mut values = [100., 60.].map(|x| {
+            for step in click(unit + vec2(x, 0.)) {
+                screen.frame(step);
+            }
+            settle(&mut screen)
+        });
+        assert_ne!(values[0], values[1], "{name}");
+        let [there, press, _] = click(unit + vec2(100., 0.));
+        let [back, _, release] = click(unit + vec2(60., 0.));
+        for step in [there, press, [back, release].concat()] {
+            screen.frame(step);
+        }
+        values[0] = settle(&mut screen);
+        assert_eq!(values[0], values[1], "{name}");
+    }
     // or the number typed there, once it is complete
     for (name, number) in [("Sidebar width", "240"), ("Inspector size", "280")] {
         let unit = field(&mut screen, name);

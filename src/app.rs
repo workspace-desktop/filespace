@@ -3047,6 +3047,7 @@ impl FilespaceApp {
                 use ui::chrome::set_panel_size;
                 if c.sidebar_width != self.cfg.sidebar_width {
                     set_panel_size(&ctx, "sidebar", c.sidebar_width);
+                    sizes.0 = None; // (it had that one before)
                 }
                 if c.inspector_size != self.cfg.inspector_size {
                     let panel = match c.inspector_dock {
@@ -3054,6 +3055,7 @@ impl FilespaceApp {
                         config::InspectorDock::Bottom => "inspector-bottom",
                     };
                     set_panel_size(&ctx, panel, c.inspector_size);
+                    sizes.1 = None;
                 }
                 self.cfg = c;
                 self.cfg_dirty = true;
