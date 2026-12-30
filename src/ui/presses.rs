@@ -335,7 +335,7 @@ impl Presses {
                 });
                 false
             }
-            _ => !is_press(event) && !matches!(event, Event::Text(_)),
+            _ => !is_press(event) && !matches!(event, Event::Text(_) | Event::Ime(_)),
         });
     }
 }

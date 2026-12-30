@@ -871,6 +871,39 @@ fn the_question_of_a_job_is_not_answered_unseen() {
         asks(&screen, false);
         screen.app.popup = None;
     }
+
+    // The next question comes right after an answer. What was pressed for this one isn't an answer to that.
+    for (folder, text) in [(&from, "new"), (&dir, "old")] {
+        for name in ["1.txt", "2.txt"] {
+            fs::write(folder.join(name), text).unwrap();
+        }
+    }
+    screen.app.run(&screen.ctx.clone(), CommandId::GoTo);
+    screen.app.ops.submit(OpRequest::Copy {
+        sources: ["1.txt", "2.txt"].map(|name| from.join(name)).into(),
+        dest_dir: dir.clone(),
+    });
+    asks(&screen, true);
+    screen.frame(vec![]);
+    let texts = screen.frame(vec![]);
+    let (_, skip) = texts.iter().find(|(text, _)| text == "Skip").unwrap();
+    screen.take(&[click(*skip), overwrite].concat(), 0);
+    let about_the_next = |screen: &Screen| {
+        let jobs = screen.app.ops.jobs();
+        jobs.iter().any(
+            |j| matches!(&j.state, JobState::AwaitingDecision(c) if c.source == from.join("2.txt")),
+        )
+    };
+    let start = Instant::now();
+    while !about_the_next(&screen) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(about_the_next(&screen));
+    for name in ["1.txt", "2.txt"] {
+        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), "old", "{name}");
+    }
 }
 
 #[test]
@@ -1648,7 +1681,7 @@ fn keys_and_mouse_buttons_run_their_own_command() {
         }
     }
 
-    // It opens and closes in one frame, too. What is pressed after that isn't for the files.
+    // What is pressed in the same frame after the key that closes it isn't for the files.
     let files = ["1", "2"].map(|name| inner.join(name));
     for path in &files {
         fs::write(path, "").unwrap();
@@ -1664,15 +1697,74 @@ fn keys_and_mouse_buttons_run_their_own_command() {
         (vec![&open, &a, &delete], &inner),
         (vec![&open, &above, &paste, &enter, &delete], &other),
     ] {
+        // (also if a name was being changed, and if a frame ends after some of these keys, but not after that one)
+        for (renames, ends) in [false, true]
+            .into_iter()
+            .flat_map(|renames| (0..1 << (pressed.len() - 2)).map(move |ends| (renames, ends)))
+        {
+            let what = format!("{renames} {ends:b} {pressed:?}");
+            screen.app.popup = None;
+            screen.app.navigate(None, inner.clone(), here);
+            screen.shows(&[&files[0], &files[1]]);
+            screen.app.ws.tab_mut().selection = [files[0].clone()].into();
+            screen.app.ws.tab_mut().cursor = Some(files[0].clone());
+            if renames {
+                screen.app.run(&screen.ctx.clone(), CommandId::Rename);
+                screen.frame(vec![]);
+                screen.frame(vec![]);
+                assert!(screen.app.ws.tab().rename.is_some() && screen.ctx.text_edit_focused());
+            }
+            let steps: Vec<_> = pressed.iter().map(|keys| keys.to_vec()).collect();
+            screen.take(&steps, ends);
+            screen.frame(vec![]);
+            assert!(screen.app.ops.jobs().is_empty(), "{what}");
+            // (what comes with the key that opens it is forgotten)
+            let folder = match ends & 1 {
+                0 => &inner,
+                _ => folder,
+            };
+            if ends < 2 {
+                assert_eq!(&screen.app.current_dir(), folder, "{what}");
+            }
+            screen.app.ws.tab_mut().rename = None;
+        }
+    }
+
+    // Nor is it for the field that gets the keyboard back.
+    for typed in &[a, word] {
         screen.app.popup = None;
         screen.app.navigate(None, inner.clone(), here);
         screen.shows(&[&files[0], &files[1]]);
-        screen.app.ws.tab_mut().selection.insert(files[0].clone());
-        screen.frame(pressed.iter().copied().flatten().cloned().collect());
+        screen.app.ws.tab_mut().selection = [files[0].clone()].into();
+        screen.app.ws.tab_mut().cursor = Some(files[0].clone());
+        for id in [CommandId::Rename, CommandId::GoTo] {
+            screen.app.run(&screen.ctx.clone(), id);
+            screen.frame(vec![]);
+            screen.frame(vec![]);
+        }
+        screen.frame([&escape[..], typed].concat());
         screen.frame(vec![]);
-        assert!(screen.app.ops.jobs().is_empty(), "{pressed:?}");
-        assert_eq!(&screen.app.current_dir(), folder, "{pressed:?}");
+        assert!(screen.app.popup.is_none() && screen.ctx.text_edit_focused());
+        let rename = screen.app.ws.tab_mut().rename.take();
+        assert_eq!(rename.map(|r| r.text).as_deref(), Some("1"), "{typed:?}");
     }
+
+    // A letter alone can open it. Enter doesn't open the first row then, if letters before it got lost.
+    let overrides = &mut screen.app.cfg.keymap.overrides;
+    overrides.insert(CommandId::GoTo, vec!["G".into()]);
+    screen.app.apply_config(&screen.ctx.clone());
+    let letter = |name, text: &str| {
+        let mut events = key(name, Modifiers::NONE);
+        events.insert(1, Event::Text(text.into()));
+        events
+    };
+    screen.app.navigate(None, inner.clone(), here);
+    screen.shows(&[&files[0], &files[1]]);
+    screen.frame([letter(Key::G, "g"), letter(Key::T, "t"), enter].concat());
+    screen.frame(vec![]);
+    assert!(screen.app.popup.is_some());
+    assert_eq!(&screen.app.current_dir(), &inner);
+    screen.app.cfg.keymap.overrides.remove(&CommandId::GoTo);
 
     // A click is for the row that was on the screen, and not for another one that is there by now.
     for (press, is_open) in [(vec![], false), (above, true)] {

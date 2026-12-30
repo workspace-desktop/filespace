@@ -239,6 +239,9 @@ pub struct GoToState {
     scroll: bool,
     /// Put the cursor at the end of the text next frame (after Tab completion).
     cursor_to_end: bool,
+    /// The number of this frame, and of the last one in which the highlighted row was gone.
+    frame: u64,
+    lost_in: Option<u64>,
 }
 
 impl GoToState {
@@ -258,6 +261,8 @@ impl GoToState {
             fuzzy: Fuzzy::default(),
             scroll: true,
             cursor_to_end: false,
+            frame: 0,
+            lost_in: None,
         }
     }
 
@@ -382,6 +387,7 @@ impl GoToState {
 pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Workspace) -> bool {
     let _ = ws;
     let theme = sh.theme.clone();
+    state.frame = ctx.cumulative_frame_nr();
     // Alt+Up: go to the typed folder's parent.
     if palette::take_chord(ctx, false, false, true, egui::Key::ArrowUp) {
         parent_text(state);
@@ -640,16 +646,16 @@ fn open_item(sh: &mut Shared, path: &Path, is_dir: bool, m: Modifiers) {
 }
 
 /// The highlighted entry, but none that may belong to an older text. Until the worker has answered, that is any typed-path
-/// row. If the text is a folder, that folder will be the first row, so another one that is there now isn't meant.
+/// row. If the text is a folder, that folder will be the first row, so another one that is there now isn't meant. Neither is
+/// the first row, if the one that was on the screen is gone.
 fn highlighted(state: &mut GoToState, sh: &Shared) -> Option<GoItem> {
-    let chosen = state.chosen().cloned();
     if state.pending.is_some() && state.poll_completions(VALIDATE_TIMEOUT / 2) {
         recompute(state, sh);
     }
     let is_old = state.pending.is_some();
     let is_missing = is_old && state.selected == 0 && state.text.trim().ends_with('/');
+    let is_gone = state.lost_in == Some(state.frame);
     let it = state.items.get(state.selected)?;
-    let is_gone = chosen.is_some_and(|chosen| chosen.id() != it.id());
     let is_of_old = is_missing || is_old && it.section == Section::Paths;
     (!is_gone && !is_of_old).then(|| it.clone())
 }
@@ -753,7 +759,11 @@ pub fn display_path(p: &Path) -> String {
 fn recompute(state: &mut GoToState, sh: &Shared) {
     let chosen = state.chosen().cloned();
     recompute_sources(state, sh.user, sh.places, sh.mounts);
-    let row = chosen.and_then(|chosen| state.items.iter().position(|it| it.id() == chosen.id()));
+    let row_of = |chosen: &GoItem| state.items.iter().position(|it| it.id() == chosen.id());
+    let row = chosen.as_ref().and_then(row_of);
+    if chosen.is_some() && row.is_none() {
+        state.lost_in = Some(state.frame);
+    }
     let row = row.unwrap_or(0);
     state.scroll |= row != state.selected;
     state.selected = row;
@@ -1328,26 +1338,38 @@ mod tests {
             (&["a", "b"], 0, &["b", "a"], Some("b")),
             (&[], 0, &["a"], Some("a")),
         ] {
-            let mut state = GoToState::new(dir.clone());
-            state.text = "/files/".into();
-            let (tx, _requests) = crossbeam_channel::unbounded();
-            let (answers, rx) = crossbeam_channel::unbounded();
-            state.completer = Some(Completer { tx, rx });
-            state.path_items = rows(old);
-            env.frame(vec![], |_, sh, _| recompute(&mut state, sh));
-            state.selected = selected;
-            state.pending = Some(Pending {
-                generation: 1,
-                since: Instant::now(),
-            });
-            let answer = CompletionResp {
-                generation: 1,
-                items: rows(new),
-            };
-            answers.send(answer).unwrap();
-            let row = env.frame(vec![], |_, sh, _| highlighted(&mut state, sh));
-            let expected = expected.map(|name| dir.join(name));
-            assert_eq!(row.map(|row| row.path), expected, "{old:?} {selected}");
+            // (the answer can also be there before the key, or before one that comes later in the same frame)
+            for before in [false, true] {
+                let mut state = GoToState::new(dir.clone());
+                state.text = "/files/".into();
+                state.computed_for = Some(state.text.clone());
+                let (tx, _requests) = crossbeam_channel::unbounded();
+                let (answers, rx) = crossbeam_channel::unbounded();
+                state.completer = Some(Completer { tx, rx });
+                state.path_items = rows(old);
+                env.frame(vec![], |_, sh, _| recompute(&mut state, sh));
+                state.selected = selected;
+                state.pending = Some(Pending {
+                    generation: 1,
+                    since: Instant::now(),
+                });
+                let answer = CompletionResp {
+                    generation: 1,
+                    items: rows(new),
+                };
+                answers.send(answer).unwrap();
+                let mut row = |shows: bool| {
+                    env.frame(vec![], |ctx, sh, ws| {
+                        assert!(!shows || show(ctx, &mut state, sh, ws));
+                        highlighted(&mut state, sh).map(|row| row.path)
+                    })
+                };
+                let expected = expected.map(|name| dir.join(name));
+                assert_eq!(row(before), expected, "{old:?} {selected} {before}");
+                // by the next frame, the new list was on the screen
+                let first = dir.join(new.first().unwrap_or(&"first"));
+                assert_eq!(row(true), Some(expected.unwrap_or(first)));
+            }
         }
     }
 
