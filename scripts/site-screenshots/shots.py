@@ -147,7 +147,9 @@ env = dict(
     FILESPACE_MPV_AO="null",
     LANG="en_US.UTF-8",
 )
-env.pop("WAYLAND_DISPLAY", None)
+# Without these, the program keeps everything in the demo home.
+for name in ["WAYLAND_DISPLAY", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"]:
+    env.pop(name, None)
 for name in sys.argv[2:] or SHOTS:
     layout, cfg, steps = SHOTS[name]
     options = dict(

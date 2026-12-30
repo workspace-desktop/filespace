@@ -10,9 +10,10 @@ that these scripts generate, so there is nothing personal in them.
    sh scripts/site-screenshots/make-demo-home.sh /tmp/demo
    ```
 
-2. Copy it to `/home/demo` on a computer with GNOME where nobody works, such as a virtual
-   machine. Give the user there a screen of at least 1600 × 1013 pixels, dark appearance and the
-   accent color orange. Install the package with mpv, libopenmpt and ffmpeg.
+2. On a computer with GNOME where nobody works, such as a virtual machine, add a user `demo` and
+   copy what is in the folder into `/home/demo` (`cp -a /tmp/demo/. /home/demo/`). Give the user a
+   screen of at least 1600 × 1013 pixels, dark appearance and the accent color orange. Install the
+   package with mpv, libopenmpt and ffmpeg.
 
 3. Take all pictures there, or only those you name (`hero`, `inspect-3d`, …):
 
