@@ -132,6 +132,10 @@ First public version (0.1.0), not yet tagged.
 - One wrong bit can make the name of a file in a ZIP that of another one. The programs then replaced
   one of them with the other and didn't mention it. Cockpit compares the two places that have the
   name, and takes the program for which no file is lost, or says that the ZIP is damaged.
+- Some programs change the names in a ZIP: `bsdtar` makes `a/b` of `a\b`, for example, and `unzip`
+  makes `a` of `a;1`. If two files had the same name then, one of them was gone. Another program
+  extracts such a ZIP now, and also one with a file that a program would take for a folder or for the
+  name of a drive. And Cockpit counts what came out: if a file is missing, that is an error.
 - A ZIP is an error if `unzip` made an empty file because it doesn't know how that one is compressed,
   or made a path shorter because it was too long. It only calls that a warning.
 - A ZIP with links that is extracted to a drive that can't hold them (many USB sticks) is an error if

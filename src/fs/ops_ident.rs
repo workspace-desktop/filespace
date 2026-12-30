@@ -889,6 +889,7 @@ fn fs_kind(p: &Path) -> Option<i64> {
             "?" => None,
             _ if kind.starts_with("fuse") => Some(FUSE_SUPER_MAGIC),
             _ if kind.starts_with("nfs") => Some(NFS_SUPER_MAGIC),
+            "vfat" => Some(0x4d44),
             _ => Some(0),
         };
     }
