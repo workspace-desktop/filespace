@@ -9,7 +9,15 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 use eframe::UserEvent;
-use egui::{Event, Key};
+use egui::{Event, Key, Vec2};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_output::{self, WlOutput};
+use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
+};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -17,6 +25,7 @@ use winit::keyboard::{
     Key as WinitKey, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey,
 };
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
+use winit::platform::wayland::EventLoopExtWayland;
 use winit::window::WindowId;
 
 /// The keys that egui keeps, and what stands in for them.
@@ -29,13 +38,25 @@ const KEPT: [(Key, KeyCode, NamedKey, Key); 3] = [
 /// [`eframe::run_native`], which sees every key first.
 pub fn run(
     name: &str,
-    options: eframe::NativeOptions,
+    mut options: eframe::NativeOptions,
     create: eframe::AppCreator<'_>,
 ) -> eframe::Result {
     if log::set_logger(&LAST_ERROR).is_ok() {
         log::set_max_level(log::LevelFilter::Error);
     }
+    // With this, a desktop hands over a connection, which winit takes. Only that one is sure to lead
+    // to the desktop that gets the window, so it isn't asked for its screens then.
+    let connected = std::env::var_os("WAYLAND_SOCKET").is_some();
     let mut event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    if event_loop.is_wayland()
+        && !connected
+        && let Some(size) = &mut options.viewport.inner_size
+        && let Some(screens) = screens()
+        && let Some(fitting) = fit(*size, &screens)
+    {
+        *size = fitting;
+        options.viewport.clamp_size_to_monitor_size = Some(false);
+    }
     let app = eframe::create_native(name, options, create, &event_loop);
     // As in `run_native`, the window is gone before the connection to the desktop.
     event_loop.run_app_on_demand(&mut Window {
@@ -46,6 +67,114 @@ pub fn run(
     match LAST_ERROR.0.lock().unwrap().take() {
         Some(error) => Err(eframe::Error::AppCreation(error.into())),
         None => Ok(()),
+    }
+}
+
+/// `size`, or as much of it as fits on one of the screens. None without screens.
+fn fit(size: Vec2, screens: &[Vec2]) -> Option<Vec2> {
+    let sizes = screens.iter().map(|screen| size.min(*screen));
+    sizes.max_by(|a, b| (a.x * a.y).total_cmp(&(b.x * b.y)))
+}
+
+/// The sizes of the screens in points, if the desktop tells them.
+///
+/// eframe makes no window larger than the screens. But it asks winit, which rounds the scale of a
+/// screen up on Wayland: with 125% counted as 200%, the screen seems smaller than it is.
+fn screens() -> Option<Vec<Vec2>> {
+    let desktop = Connection::connect_to_env().ok()?;
+    let (globals, mut queue) = registry_queue_init::<Screens>(&desktop).ok()?;
+    let handle = queue.handle();
+    let manager: ZxdgOutputManagerV1 = globals.bind(&handle, 1..=3, ()).ok()?;
+    let mut screens = Screens::default();
+    for global in globals.contents().clone_list() {
+        if global.interface == "wl_output" {
+            let (number, version) = (screens.0.len(), global.version.min(2));
+            let output = globals
+                .registry()
+                .bind(global.name, version, &handle, number);
+            manager.get_xdg_output(&output, &handle, number);
+            screens.0.push(Screen::default());
+        }
+    }
+    queue.roundtrip(&mut screens).ok()?;
+    Some(screens.0.iter().filter_map(Screen::points).collect())
+}
+
+/// What the desktop tells about its screens. Each has its number as the data of its objects.
+#[derive(Default)]
+struct Screens(Vec<Screen>);
+
+#[derive(Default)]
+struct Screen {
+    /// The width and height in pixels, perhaps not turned like the screen.
+    pixels: (i32, i32),
+    /// The scale, rounded up.
+    scale: i32,
+    /// The width and height that the desktop counts with.
+    size: (i32, i32),
+}
+
+impl Screen {
+    /// The size in points. GNOME 49 and older count in pixels, unless their setting for scales such
+    /// as 125% is on. Without it, there are only whole scales. (GTK looks at the same.)
+    fn points(&self) -> Option<Vec2> {
+        let (width, height) = self.size;
+        let in_pixels = [(width, height), (height, width)].contains(&self.pixels);
+        let scale = if in_pixels { self.scale.max(1) } else { 1 };
+        let points = Vec2::new(width as f32, height as f32) / scale as f32;
+        (points.min_elem() > 0.0).then_some(points)
+    }
+}
+
+impl Dispatch<WlOutput, usize> for Screens {
+    fn event(
+        screens: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        number: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let screen = &mut screens.0[*number];
+        match event {
+            wl_output::Event::Mode {
+                flags: WEnum::Value(flags),
+                width,
+                height,
+                ..
+            } if flags.contains(wl_output::Mode::Current) => screen.pixels = (width, height),
+            wl_output::Event::Scale { factor } => screen.scale = factor,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, usize> for Screens {
+    fn event(
+        screens: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        number: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_output_v1::Event::LogicalSize { width, height } = event {
+            screens.0[*number].size = (width, height);
+        }
+    }
+}
+
+delegate_noop!(Screens: ZxdgOutputManagerV1);
+
+impl Dispatch<WlRegistry, GlobalListContents> for Screens {
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: <WlRegistry as wayland_client::Proxy>::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -205,6 +334,43 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
 mod tests {
     use super::*;
     use egui::Modifiers;
+
+    #[test]
+    fn the_window_fits_on_one_of_the_screens() {
+        let fits = |screens: &[(f32, f32)]| {
+            let screens: Vec<Vec2> = screens.iter().map(|&s| s.into()).collect();
+            fit(Vec2::new(1200.0, 760.0), &screens).map(|size| (size.x, size.y))
+        };
+        assert_eq!(fits(&[]), None);
+        assert_eq!(fits(&[(1024.0, 640.0)]), Some((1024.0, 640.0)));
+        // Not the width of one and the height of the other, whatever comes first.
+        let two = [(1280.0, 720.0), (1024.0, 768.0)];
+        assert_eq!(fits(&two), Some((1200.0, 720.0)));
+        assert_eq!(fits(&[two[1], two[0]]), Some((1200.0, 720.0)));
+        assert_eq!(fits(&[two[0], (1536.0, 864.0)]), Some((1200.0, 760.0)));
+    }
+
+    #[test]
+    fn a_screen_is_counted_in_points() {
+        let points = |pixels, scale, size| {
+            let screen = Screen {
+                pixels,
+                scale,
+                size,
+            };
+            screen.points().map(|size| (size.x, size.y))
+        };
+        let hd = (1920, 1080);
+        assert_eq!(points(hd, 1, hd), Some((1920.0, 1080.0)));
+        assert_eq!(points(hd, 2, (1280, 720)), Some((1280.0, 720.0))); // 150%
+        assert_eq!(points(hd, 2, (720, 1280)), Some((720.0, 1280.0))); // and turned
+        assert_eq!(points(hd, 2, (960, 540)), Some((960.0, 540.0)));
+        // GNOME 49 and older with 200%
+        assert_eq!(points(hd, 2, hd), Some((960.0, 540.0)));
+        assert_eq!(points(hd, 2, (1080, 1920)), Some((540.0, 960.0)));
+        assert_eq!(points(hd, 0, hd), Some((1920.0, 1080.0))); // no scale told
+        assert_eq!(points(hd, 2, (0, 0)), None);
+    }
 
     #[test]
     fn only_the_keys_that_egui_keeps_are_replaced() {
