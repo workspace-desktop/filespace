@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -392,16 +391,8 @@ impl Config {
     /// schemes become "System" and the old default font size (13) follows the desktop.
     /// Returns true if anything changed.
     pub fn migrate_appearance(&mut self) -> bool {
-        let mut renamed = false;
-        for scheme in [&mut self.dark_scheme, &mut self.light_scheme] {
-            // (from before Filespace had its name)
-            if ["Cockpit Dark", "Cockpit Light"].contains(&scheme.as_str()) {
-                *scheme = scheme.replace("Cockpit", "Filespace");
-                renamed = true;
-            }
-        }
         if self.appearance_version >= APPEARANCE_VERSION {
-            return renamed;
+            return false;
         }
         if self.dark_scheme == "Filespace Dark" {
             self.dark_scheme = "System".into();
@@ -527,35 +518,6 @@ pub fn config_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("filespace")
-}
-
-/// Filespace was called Cockpit before its first release. When it starts for the first time, it takes over
-/// what it has saved under that name.
-pub fn take_over_from_cockpit() {
-    if std::env::var_os("FILESPACE_CONFIG_DIR").is_none() {
-        for dir in [dirs::config_dir(), dirs::data_dir()].into_iter().flatten() {
-            take_over(&dir.join("cockpit"), &dir.join("filespace"));
-        }
-    }
-}
-
-/// Copy the folder `old` to `new`, unless that is there already. The old one stays.
-fn take_over(old: &Path, new: &Path) {
-    if new.exists() || !old.is_dir() {
-        return;
-    }
-    // (under another name first: a part of it would look like all of it)
-    let part = new.with_extension(std::process::id().to_string());
-    let copy = Command::new("cp").arg("-aT").args([old, &part]).status();
-    let done = match copy {
-        Ok(status) if status.success() => std::fs::rename(&part, new),
-        Ok(status) => Err(std::io::Error::other(status.to_string())),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = done {
-        let _ = std::fs::remove_dir_all(&part);
-        eprintln!("filespace: could not take over {}: {e}", old.display());
-    }
 }
 
 /// Three-way merge for files several Filespace processes (Ctrl+N windows) write: `base` is
@@ -1347,7 +1309,7 @@ mod tests {
     #[test]
     fn old_appearance_migrates_once() {
         let mut c: Config = serde_json::from_str(
-            r#"{"dark_scheme":"Cockpit Dark","light_scheme":"Paper","ui_font_size":13.0}"#,
+            r#"{"dark_scheme":"Filespace Dark","light_scheme":"Paper","ui_font_size":13.0}"#,
         )
         .unwrap();
         assert_eq!(c.appearance_version, 0);
@@ -1362,39 +1324,6 @@ mod tests {
         big.migrate_appearance();
         assert!(!big.ui_font_follow_system);
         assert!(!Config::default().migrate_appearance());
-        // the name of a scheme changes also later
-        c.light_scheme = "Cockpit Light".into();
-        assert!(c.migrate_appearance() && !c.migrate_appearance());
-        assert_eq!(c.light_scheme, "Filespace Light");
-    }
-
-    #[test]
-    fn what_was_saved_under_the_old_name_is_taken_over_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let [old, new] = ["cockpit", "filespace"].map(|name| dir.path().join(name));
-        let names = || {
-            let names = std::fs::read_dir(dir.path()).unwrap().flatten();
-            let mut names: Vec<_> = names.map(|e| e.file_name()).collect();
-            names.sort();
-            names
-        };
-        take_over(&old, &new);
-        assert!(names().is_empty());
-        std::fs::create_dir_all(old.join("scripts")).unwrap();
-        std::fs::write(old.join("scripts/a.sh"), "a").unwrap();
-        std::os::unix::fs::symlink("a.sh", old.join("scripts/b.sh")).unwrap();
-        take_over(&old, &new);
-        assert_eq!(std::fs::read(new.join("scripts/a.sh")).unwrap(), b"a");
-        assert!(new.join("scripts/b.sh").is_symlink());
-        assert_eq!(names(), ["cockpit", "filespace"]);
-        // what has been changed since stays
-        std::fs::write(new.join("scripts/a.sh"), "new").unwrap();
-        take_over(&old, &new);
-        assert_eq!(std::fs::read(new.join("scripts/a.sh")).unwrap(), b"new");
-        // nothing is left of a copy that fails
-        let blocked = dir.path().join("missing/filespace");
-        take_over(&old, &blocked);
-        assert_eq!(names(), ["cockpit", "filespace"]);
     }
 
     #[test]

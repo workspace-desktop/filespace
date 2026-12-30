@@ -33,7 +33,6 @@ fn main() -> eframe::Result {
         }
         _ => {}
     }
-    config::take_over_from_cockpit();
     let address = std::env::args_os()
         .nth(1)
         .and_then(|a| fs::web::Address::parse(&a.to_string_lossy()));

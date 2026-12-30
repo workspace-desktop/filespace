@@ -1614,7 +1614,6 @@ impl Drop for Filespace {
     }
 }
 pub fn run() {
-    crate::config::take_over_from_cockpit();
     // Keep simultaneous editions from overwriting each other's workspace and settings.
     if std::env::var_os("FILESPACE_CONFIG_DIR").is_none() {
         let original = crate::config::config_dir();

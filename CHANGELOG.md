@@ -9,8 +9,6 @@ First public version (0.1.0), not yet tagged.
 
 ### Added
 
-- Filespace was called Cockpit until now. Options, bookmarks, folder views and scripts are taken over at the
-  first start.
 - egui file manager for Linux: split panels with tabs, GoTo, command palette,
   flattened search (Expand), Recent and Starred collections, and session restore.
 - Filespace's own folder icon in the desktop accent color, with nine fixed colors and the

@@ -4634,11 +4634,13 @@ pub(super) fn passing_name(dir: &Path, like: &Path) -> PathBuf {
 }
 
 /// The number of the process that gave something this name and that of the name, if it is one of
-/// [`temp_name`].
+/// [`temp_name`]. (Before its first release, Filespace was called Cockpit.)
 pub(crate) fn temp_name_owner(name: &str) -> Option<(u32, u64)> {
-    let (_, numbers) = name.rsplit_once(".filespace-")?;
-    let (pid, n) = numbers.split_once('-')?;
-    Some((pid.parse().ok()?, n.parse().ok()?))
+    [".filespace-", ".cockpit-"].iter().find_map(|mark| {
+        let (_, numbers) = name.rsplit_once(mark)?;
+        let (pid, n) = numbers.split_once('-')?;
+        Some((pid.parse().ok()?, n.parse().ok()?))
+    })
 }
 
 /// Whether `name` is a temporary one that was never changed back, because Filespace crashed or the
@@ -8919,6 +8921,7 @@ pub mod tests {
         assert!(is_leftover(&earlier, &old) && !is_leftover(&own, &old));
         for (name, hidden) in [
             (format!(".a-1.txt.filespace-{}-7", child.id()), false),
+            (format!(".a-1.txt.cockpit-{}-7", child.id()), false),
             // (another program has this number now)
             (format!(".a-1.txt.filespace-{}-7", parent_id()), false),
             (earlier, true),
