@@ -8,9 +8,10 @@
   <meta property="og:title" content="Filespace: a fast, keyboard-first file manager for Linux">
   <meta property="og:description" content="Split panels and tabs, a command palette, and an Inspector that previews almost anything.">
   <meta property="og:type" content="website">
-  <meta property="og:image" content="img/hero.webp">
+  <meta property="og:url" content="https://workspace-desktop.github.io/filespace/">
+  <meta property="og:image" content="https://workspace-desktop.github.io/filespace/img/hero.webp">
   <meta name="theme-color" content="#0f1012">
-  <link rel="icon" href="data:,">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="preload" href="fonts/mona-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/mona-sans-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
@@ -47,7 +48,7 @@
         <p class="hero__meta">Early preview <span aria-hidden="true">·</span> Wayland &amp; X11 <span aria-hidden="true">·</span> Written in Rust <span aria-hidden="true">·</span> Apache-2.0</p>
       </div>
       <figure class="wrap hero__shot">
-        <img src="img/hero.webp" width="1600" height="1013" alt="Filespace with two panels side by side: the home folder in Details view on the left, a folder of landscape photos in Icons view on the right, and the Inspector showing the selected photo with its properties." fetchpriority="high">
+        <img src="img/hero.webp" width="1600" height="1013" alt="Filespace with two panels side by side: the home folder in Details view on the left, a folder of pictures in Icons view on the right, whose folders show what is in them, and the Inspector with the selected picture and its properties." fetchpriority="high">
       </figure>
     </section>
 
@@ -62,6 +63,8 @@
           <div class="tabs" role="tablist" aria-label="Preview types">
             <button class="tab" role="tab" id="tab-image" aria-controls="panel-image" aria-selected="true">Images</button>
             <button class="tab" role="tab" id="tab-audio" aria-controls="panel-audio" aria-selected="false" tabindex="-1">Audio</button>
+            <button class="tab" role="tab" id="tab-trim" aria-controls="panel-trim" aria-selected="false" tabindex="-1">Trimming</button>
+            <button class="tab" role="tab" id="tab-tracker" aria-controls="panel-tracker" aria-selected="false" tabindex="-1">Tracker music</button>
             <button class="tab" role="tab" id="tab-3d" aria-controls="panel-3d" aria-selected="false" tabindex="-1">3D models</button>
             <button class="tab" role="tab" id="tab-font" aria-controls="panel-font" aria-selected="false" tabindex="-1">Fonts</button>
             <button class="tab" role="tab" id="tab-code" aria-controls="panel-code" aria-selected="false" tabindex="-1">Code</button>
@@ -76,9 +79,17 @@
               <img src="img/inspect-audio.webp" width="1600" height="1013" loading="lazy" alt="Inspector showing an audio file's waveform with play, seek and volume controls.">
               <figcaption>An embedded player with a waveform or spectrogram. Click the picture to seek.</figcaption>
             </figure>
+            <figure class="panel" role="tabpanel" id="panel-trim" aria-labelledby="tab-trim" hidden>
+              <img src="img/inspect-trim.webp" width="1600" height="1013" loading="lazy" alt="Inspector with the trim editor for a video: the picture, a timeline of its sound with handles at the start and the end of the part to keep, the expected size, and a Save button.">
+              <figcaption>Cut audio and video where you find them. A fast cut keeps the quality, an exact one is encoded again. Save a copy, or replace the file and undo it if you change your mind.</figcaption>
+            </figure>
+            <figure class="panel" role="tabpanel" id="panel-tracker" aria-labelledby="tab-tracker" hidden>
+              <img src="img/inspect-tracker.webp" width="1600" height="1013" loading="lazy" alt="Inspector playing a tracker module: the notes of its four channels with their level meters, the order of the patterns, and controls to play and seek.">
+              <figcaption>MOD, XM, S3M, IT and more, with the pattern scrolling along. Mute a channel, or click a pattern in the order to jump there. MIDI files play as well.</figcaption>
+            </figure>
             <figure class="panel" role="tabpanel" id="panel-3d" aria-labelledby="tab-3d" hidden>
-              <img src="img/inspect-3d.webp" width="1600" height="1013" loading="lazy" alt="Inspector showing a shaded 3D torus from an OBJ file, with Reset view and Wireframe controls.">
-              <figcaption>OBJ and STL meshes you can rotate, zoom and switch to wireframe. Blender files show their saved thumbnail.</figcaption>
+              <img src="img/inspect-3d.webp" width="1600" height="1013" loading="lazy" alt="Inspector showing a shaded 3D knot from a glTF file, with an orientation gizmo and controls to reset the view and show the wireframe.">
+              <figcaption>OBJ, STL, PLY, glTF, 3MF and STEP models you can rotate, zoom and switch to wireframe. Blender files show their saved thumbnail.</figcaption>
             </figure>
             <figure class="panel" role="tabpanel" id="panel-font" aria-labelledby="tab-font" hidden>
               <img src="img/inspect-font.webp" width="1600" height="1013" loading="lazy" alt="Inspector showing a font specimen with family name, glyph count, alphabet and sample sentences.">
@@ -89,7 +100,7 @@
               <figcaption>Text and source with line numbers, and a hex view for everything else.</figcaption>
             </figure>
           </div>
-          <p class="inspector__more">Also previews video, PDFs, archives (ZIP, tar, 7z, RAR) and folders.</p>
+          <p class="inspector__more">Also previews video, PDFs, Markdown, playlists, archives (ZIP, tar, 7z, RAR) and folders.</p>
         </div>
       </div>
     </section>
@@ -119,8 +130,8 @@
             <figcaption>The command palette, filtered to “split”.</figcaption>
           </figure>
           <figure class="shot">
-            <img src="img/expand.webp" width="1600" height="1013" loading="lazy" alt="The home folder expanded into one flat list of files from every subfolder, filtered to names containing 'dsc'.">
-            <figcaption>Expand: every file below Home in one list, filtered to “dsc”.</figcaption>
+            <img src="img/expand.webp" width="1600" height="1013" loading="lazy" alt="The home folder expanded into one flat list of files from every subfolder, filtered to 'jpg', with the folder each file is in.">
+            <figcaption>Expand: every file below Home in one list, filtered to “jpg”.</figcaption>
           </figure>
         </div>
       </div>
@@ -148,8 +159,12 @@
           <div><dt>Five views</dt><dd>Details, List, Icons, Tree and Columns, with grouping, folder sizes and per-folder view settings.</dd></div>
           <div><dt>Source control status</dt><dd>Opt in to Git, Jujutsu, Breezy or Mercurial status in the footer and the Inspector. It never fetches.</dd></div>
           <div><dt>Archives</dt><dd>Extract Here and Compress to zip, tar.gz, tar.xz, tar.zst or 7z, as cancellable background jobs.</dd></div>
+          <div><dt>Convert media</dt><dd>Convert or compress audio and video, many files at once, with the format, quality and resolution you choose.</dd></div>
+          <div><dt>Media from the web</dt><dd>Type the address of a stream, a picture or a text to open it in the Inspector. Filespace asks before it connects.</dd></div>
+          <div><dt>Your own order</dt><dd>Arrange a folder by hand, or place its icons freely.</dd></div>
+          <div><dt>Long names</dt><dd>When long names begin alike, the shared part is shortened, so you see where they differ.</dd></div>
           <div><dt>Recent and Starred</dt><dd>Files you touched in the last 30 days, and stars that follow renames and moves made in Filespace.</dd></div>
-          <div><dt>Themes</dt><dd>Dark, light, or follow the system, plus your own color schemes in JSON.</dd></div>
+          <div><dt>Themes</dt><dd>Dark, light, or follow the system, with folders in your accent color. Add your own color schemes in JSON.</dd></div>
         </dl>
       </div>
     </section>
@@ -158,31 +173,57 @@
       <div class="wrap install__inner">
         <div class="install__intro">
           <h2 id="install-title">Install</h2>
-          <p>Filespace is an early preview. There are no packaged releases yet, so you build it from source with <a href="https://rustup.rs">Rust</a> 1.95 or newer (see the <a href="https://github.com/workspace-desktop/filespace#requirements">build requirements</a>). The installer builds a release binary and puts it in <code>~/.local</code> with a desktop entry.</p>
+          <p>Filespace is an early preview, so keep a backup of files that matter to you.</p>
+          <p>It is in the package repository of <a href="https://workspacedesktop.org">Workspace</a>, so new versions come with the updates of your system. Run the commands for your system once.</p>
+          <p>You can also <a href="https://github.com/workspace-desktop/filespace#build-from-source">build it from source</a>.</p>
         </div>
 
-        <ol class="steps">
-          <li>
-            <p>Get the source</p>
-            <div class="cmd"><pre><code>git clone https://github.com/workspace-desktop/filespace.git
-cd filespace</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
-          </li>
-          <li>
-            <p>Build and install</p>
-            <div class="cmd"><pre><code>./packaging/install.sh</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
-            <p class="steps__note">Add <code>--default</code> to make Filespace your default file manager for folders. To try it without installing, run <code>cargo run --release</code>.</p>
-          </li>
-        </ol>
+        <div class="systems">
+          <details name="system" open>
+            <summary>Fedora 44</summary>
+            <div class="cmd"><pre><code>sudo dnf config-manager addrepo --from-repofile=https://workspacedesktop.org/packages/workspace-fedora.repo
+sudo dnf install filespace</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
+          </details>
+          <details name="system">
+            <summary>openSUSE Tumbleweed and Leap</summary>
+            <div class="cmd"><pre><code>sudo zypper addrepo https://workspacedesktop.org/packages/workspace-tumbleweed.repo
+sudo zypper install filespace</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
+            <p class="systems__note">For Leap 16.1, take <code>workspace-leap.repo</code> in the first line.</p>
+          </details>
+          <details name="system">
+            <summary>Ubuntu 26.04 and Linux Mint 27</summary>
+            <div class="cmd"><pre><code>sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-ubuntu.sources
+sudo apt update
+sudo apt install filespace</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
+          </details>
+          <details name="system">
+            <summary>Arch and CachyOS</summary>
+            <div class="cmd"><pre><code>curl -fsS https://workspacedesktop.org/packages/workspace.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 640851E3AA19FBF54DA4DFDF39A4B71B221B4E0B
+printf "\n[workspace-desktop]\nServer = https://workspacedesktop.org/packages/arch\n" | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu filespace</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
+          </details>
+          <details name="system">
+            <summary>NixOS</summary>
+            <div class="cmd"><pre><code>nix run github:workspace-desktop/filespace</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
+            <p class="systems__note">For NixOS 26.11 or newer. <code>nix profile add</code> with the same address keeps it installed.</p>
+          </details>
+          <details name="system">
+            <summary>Any other system</summary>
+            <p class="systems__note">Download the AppImage from the <a href="https://github.com/workspace-desktop/filespace/releases">releases page</a>, make it executable and open it. It is for x86_64 and runs on Debian 12, Ubuntu 22.04 and Linux Mint 21 and everything newer, but it doesn’t update itself.</p>
+          </details>
+        </div>
 
         <div class="helpers">
           <h3>Optional helpers</h3>
-          <p>Everything works without these; they unlock extra previews.</p>
+          <p>Filespace works without these. They unlock more previews and formats, and most packages bring them along.</p>
           <dl>
             <div><dt>libmpv</dt><dd>Audio and video playback</dd></div>
             <div><dt>libopenmpt</dt><dd>Tracker modules with pattern view</dd></div>
-            <div><dt>ffmpeg</dt><dd>Waveforms and spectrograms</dd></div>
+            <div><dt>SoundFont (.sf2)</dt><dd>Other instruments for MIDI files</dd></div>
+            <div><dt>ffmpeg</dt><dd>Waveforms, spectrograms, trimming and converting</dd></div>
             <div><dt>pdftotext</dt><dd>PDF text (Poppler)</dd></div>
-            <div><dt>bsdtar</dt><dd>Archive listings (libarchive)</dd></div>
+            <div><dt>bsdtar</dt><dd>Contents of archives, and more kinds to extract (libarchive)</dd></div>
           </dl>
         </div>
       </div>

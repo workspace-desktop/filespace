@@ -1,15 +1,30 @@
 # Site screenshots
 
-The screenshots in `site/img/` are real captures of the release build, taken against a
-generated demo home so no personal files appear.
+The pictures in `site/img/` are real captures of the installed program. They show a home folder
+that these scripts generate, so there is nothing personal in them.
 
-```sh
-cargo build --release
-sh scripts/site-screenshots/make-demo-home.sh   # builds /tmp/filespace-demo/home/demo
-sh scripts/site-screenshots/shot.sh hero "" "ToggleSidebar,ViewDetails,select:Pictures,OpenInSplitRight,wait:20,ViewGrid,select:Iceland,OpenItem,wait:30,select:DSC_041.jpg,ToggleInspector,wait:60"
-magick /tmp/filespace-demo/shots/hero.png -quality 90 site/img/hero.webp
-```
+1. Build the demo home. This takes about a minute and needs Python with NumPy and Pillow,
+   ffmpeg, openmpt123, and the fonts Adwaita Sans and Noto Serif Display.
 
-`make-demo-home.sh` also seeds bookmarks so the sidebar's Drives section (which lists the
-machine's real mounts) stays below the fold. Requires ImageMagick, ffmpeg and
-unprivileged user namespaces.
+   ```sh
+   sh scripts/site-screenshots/make-demo-home.sh /tmp/demo
+   ```
+
+2. Copy it to `/home/demo` on a computer with GNOME where nobody works, such as a virtual
+   machine. Give the user there a screen of at least 1600 × 1013 pixels, dark appearance and the
+   accent color orange. Install the package with mpv, libopenmpt and ffmpeg.
+
+3. Take all pictures there, or only those you name (`hero`, `inspect-3d`, …):
+
+   ```sh
+   python3 shots.py OUT [NAME…]
+   ```
+
+4. Convert them:
+
+   ```sh
+   magick OUT/hero.png -quality 90 site/img/hero.webp
+   ```
+
+The steps for each picture are in `SHOTS` in `shots.py`. The program carries them out itself
+(`FILESPACE_COMMANDS` and `FILESPACE_SCREENSHOT`).
