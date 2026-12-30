@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version without leading v (e.g. 0.1.0); dry-run artifacts only unless triggered by a tag'
+        description: 'Version without leading v, such as 1-alpha.2 or 1.1. Without a tag, this is a dry run.'
         required: true
-        default: '0.1.0'
+        default: '1-alpha'
 
 permissions:
   contents: read
@@ -34,7 +34,7 @@ jobs:
           appstreamcli validate --no-net packaging/filespace.metainfo.xml
 
   package-linux-x86_64:
-    name: Build Linux x86_64 binary and .tar.gz / .deb / .rpm
+    name: Build Linux x86_64 binary and .tar.gz
     needs: validate
     # Build on Ubuntu 22.04 so the binary requires glibc >= 2.35 and runs across
     # Ubuntu 22.04+, Debian 12+, Fedora 38+, Arch, openSUSE, and derivatives.
@@ -59,25 +59,15 @@ jobs:
             VERSION="$INPUT_VERSION"
           else
             VERSION="${GITHUB_REF_NAME#v}"
-            # (what the program says of itself)
-            OWN="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-            if [ "$VERSION" != "$OWN" ]; then
-              echo "This tag is for version $VERSION, but Cargo.toml says $OWN" >&2
-              exit 1
-            fi
           fi
-          case "$VERSION" in
-            *[!0-9A-Za-z.+-]*|'')
-              echo "Invalid release version: $VERSION" >&2
-              exit 1
-              ;;
-          esac
+          # (what the program says of itself)
+          packaging/version.sh "$VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Install build and packaging tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential ca-certificates curl python3 rpm
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl python3
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -92,13 +82,12 @@ jobs:
           readelf -d target/release/filespace | grep NEEDED
           objdump -T target/release/filespace | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 5
 
-      - name: Build tarball, .deb, and .rpm
+      - name: Build tarball
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           mkdir -p dist-packages
 
-          # 1. Portable tarball
           STAGE="dist-packages/filespace-${VERSION}-linux-x86_64"
           mkdir -p "$STAGE"
           install -m755 target/release/filespace "$STAGE/filespace"
@@ -113,14 +102,6 @@ jobs:
             "filespace-${VERSION}-linux-x86_64"
           rm -rf "$STAGE"
 
-          # 2. Debian / Ubuntu .deb
-          ./packaging/deb/build-deb.sh "$VERSION" target/release/filespace dist-packages amd64
-          dpkg-deb -I "dist-packages/filespace_${VERSION}_amd64.deb"
-
-          # 3. Fedora / openSUSE .rpm
-          ./packaging/rpm/build-rpm.sh "$VERSION" target/release/filespace dist-packages x86_64
-          rpm -qip dist-packages/filespace-*.rpm
-
       - name: Upload built binary for isolated AppImage packaging
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -128,7 +109,7 @@ jobs:
           path: target/release/filespace
           retention-days: 1
 
-      - name: Upload .tar.gz, .deb, and .rpm artifacts
+      - name: Upload .tar.gz artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: packages-linux-x86_64
@@ -162,6 +143,7 @@ jobs:
           RUNTIME_SHA256: '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d'
         run: |
           mkdir -p dist-appimage
+          chmod +x bin/filespace # (an artifact loses that)
           curl -fsSL -o /tmp/appimagetool \
             "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
           echo "${APPIMAGETOOL_SHA256}  /tmp/appimagetool" | sha256sum -c -
@@ -170,7 +152,7 @@ jobs:
             "https://github.com/AppImage/type2-runtime/releases/download/${RUNTIME_VERSION}/runtime-x86_64"
           echo "${RUNTIME_SHA256}  /tmp/appimage-runtime" | sha256sum -c -
           APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL=/tmp/appimagetool APPIMAGE_RUNTIME=/tmp/appimage-runtime \
-            ./packaging/appimage/build-appimage.sh "$VERSION" bin/filespace dist-appimage x86_64
+            ./packaging/appimage/build-appimage.sh "$VERSION" bin dist-appimage x86_64
 
       - name: Upload .AppImage artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -203,7 +185,7 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         run: |
-          (cd dist && sha256sum *.tar.gz *.deb *.rpm *.AppImage > SHA256SUMS.txt)
+          (cd dist && sha256sum *.tar.gz *.AppImage > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Upload combined workflow artifacts
@@ -220,8 +202,8 @@ jobs:
           # there is no checkout here from which gh could tell the repository
           GH_REPO: ${{ github.repository }}
         run: |
-          # v0.1.0-rc.1 must not become the "latest" release (what follows a + is no prerelease)
-          case "${GITHUB_REF_NAME%%+*}" in
+          # v1-alpha must not become the "latest" release
+          case "$GITHUB_REF_NAME" in
             *-*) set -- --prerelease --latest=false ;;
             *) set -- ;;
           esac

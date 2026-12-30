@@ -1,57 +1,39 @@
 # Maintainer: Silas Vogt <45214305+SilasVogt@users.noreply.github.com>
-# AUR source package.
+# packaging/obs/prepare.sh puts the version in, and makes the source archive with every
+# crate. See packaging/README.md.
 pkgname=filespace
-pkgver=0.1.0
+pkgver=@ARCH_VERSION@
 pkgrel=1
-pkgdesc='Fast, keyboard- and mouse-friendly file manager for Linux'
-arch=('x86_64' 'aarch64')
+pkgdesc='File manager with split panels, tabs and an Inspector for every file'
+arch=(x86_64 aarch64)
 url='https://github.com/workspace-desktop/filespace'
-license=('Apache-2.0')
-depends=('gcc-libs' 'glibc' 'libglvnd' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'libxkbcommon-x11' 'wayland')
-makedepends=('cargo' 'python')
-checkdepends=('git')
-optdepends=(
-  'mpv: embedded audio and video playback in the Inspector'
-  'libopenmpt: tracker module playback with pattern view'
-  'ffmpeg: waveforms, spectrograms, video thumbnails, and media trim/convert'
-  'poppler: PDF text preview'
-  'libarchive: archive listings and extraction (bsdtar)'
-  '7zip: 7z archive support'
-  'zip: zip archive creation'
-  'unzip: zip archive extraction'
-  'git: opt-in Git status in folder footer and Inspector'
+license=(Apache-2.0)
+depends=(
+    gcc-libs glibc hicolor-icon-theme libglvnd libx11 libxcursor libxi libxkbcommon
+    libxkbcommon-x11 wayland
 )
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
-
-prepare() {
-  cd "filespace-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
-}
+makedepends=(rust)
+optdepends=(
+    '7zip: 7z, RAR and Windows disc images'
+    'ffmpeg: waveforms, video thumbnails, trimming and converting'
+    'git: Git status of files and folders'
+    'libarchive: listing and extracting archives'
+    'libopenmpt: tracker music'
+    'mpv: video and music in the Inspector'
+    'poppler: text of PDFs'
+    'unzip: extracting ZIP archives without libarchive'
+    'zip: making ZIP archives without libarchive'
+)
+options=(!debug)
+source=(filespace-v@VERSION@.tar.zst)
+sha256sums=(@SUM@)
 
 build() {
-  cd "filespace-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
-  cargo build --frozen --release --bin filespace
-  scripts/third-party-licenses.py > target/THIRD-PARTY-LICENSES.txt
-}
-
-check() {
-  cd "filespace-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
-  cargo test --frozen --bin filespace
+    cd "filespace-v@VERSION@"
+    CARGO_TARGET_DIR=$PWD/target cargo build --release --locked --offline --bin filespace
 }
 
 package() {
-  cd "filespace-$pkgver"
-  install -Dm755 target/release/filespace "$pkgdir/usr/bin/filespace"
-  install -Dm644 packaging/filespace.desktop "$pkgdir/usr/share/applications/filespace.desktop"
-  install -Dm644 packaging/filespace.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/filespace.svg"
-  install -m644 packaging/icons/*.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
-  install -Dm644 packaging/filespace.metainfo.xml \
-    "$pkgdir/usr/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml"
-  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE target/THIRD-PARTY-LICENSES.txt
+    cd "filespace-v@VERSION@"
+    packaging/stage.sh "$pkgdir" --bin target/release
 }

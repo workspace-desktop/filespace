@@ -70,11 +70,25 @@ fn without_dots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths.into_iter().map(without).collect()
 }
 
+/// The version of the program as people read it.
+pub fn version() -> String {
+    readable(env!("CARGO_PKG_VERSION"))
+}
+
+/// 1.0.0-alpha.2 is "1 Alpha 2".
+fn readable(version: &str) -> String {
+    let (number, stage) = version.split_once('-').unwrap_or((version, ""));
+    let number = number.trim_end_matches(".0");
+    let stage = stage.replace('.', " ");
+    let stage = stage.replace("alpha", " Alpha").replace("beta", " Beta");
+    format!("{number}{stage}")
+}
+
 /// What the program prints instead of opening a window.
 pub fn answer(arg: &OsStr) -> Option<String> {
-    let version = concat!("filespace ", env!("CARGO_PKG_VERSION"));
+    let version = format!("Filespace {}", version());
     match arg.to_str()? {
-        "-V" | "--version" => Some(version.into()),
+        "-V" | "--version" => Some(version),
         "-h" | "--help" => Some(format!("{version}\n{HELP}")),
         _ => None,
     }
@@ -112,7 +126,17 @@ mod tests {
     fn version_and_help_are_printed() {
         let answer = |arg: &str| answer(arg.as_ref());
         let version = answer("--version").unwrap();
-        assert_eq!(version, format!("filespace {}", env!("CARGO_PKG_VERSION")));
+        assert!(version.starts_with("Filespace "));
+        for (version, expected) in [
+            ("1.0.0-alpha", "1 Alpha"),
+            ("1.0.0-alpha.2", "1 Alpha 2"),
+            ("1.0.0-beta.10", "1 Beta 10"),
+            ("1.0.0", "1"),
+            ("1.1.0", "1.1"),
+            ("10.20.0", "10.20"),
+        ] {
+            assert_eq!(readable(version), expected);
+        }
         assert_eq!(answer("-V"), Some(version.clone()));
         assert!(answer("--help").unwrap().starts_with(&version));
         assert_eq!(answer("-h"), answer("--help"));

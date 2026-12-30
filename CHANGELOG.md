@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-First public version (0.1.0), not yet tagged.
+Filespace 1 Alpha, the first version for everybody. Not yet released.
 
 ### Added
 

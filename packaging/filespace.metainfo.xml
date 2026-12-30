@@ -61,9 +61,9 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="0.1.0" date="2026-12-07">
+    <release version="1~alpha" type="development" date="2026-12-30">
       <description>
-        <p>First public preview release.</p>
+        <p>The first version for everybody.</p>
       </description>
     </release>
   </releases>
