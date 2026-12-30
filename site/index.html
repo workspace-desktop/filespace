@@ -201,6 +201,13 @@ sudo apt update
 sudo apt install filespace</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
           </details>
           <details name="system">
+            <summary>Debian 13</summary>
+            <div class="cmd"><pre><code>sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-debian.sources
+sudo apt update
+sudo apt install filespace</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
+            <p class="systems__note">If your account may not use <code>sudo</code>, become root with <code>su -</code> first and leave out every <code>sudo</code>.</p>
+          </details>
+          <details name="system">
             <summary>Arch and CachyOS</summary>
             <div class="cmd"><pre><code>curl -fsS https://workspacedesktop.org/packages/workspace.asc | sudo pacman-key --add -
 sudo pacman-key --lsign-key 640851E3AA19FBF54DA4DFDF39A4B71B221B4E0B

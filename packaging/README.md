@@ -4,7 +4,7 @@
 | --- | --- |
 | Arch, CachyOS | `arch/PKGBUILD` |
 | Fedora, openSUSE Tumbleweed and Leap | `fedora/filespace.spec` |
-| Ubuntu, Linux Mint | `debian/build-deb.sh` |
+| Debian, Ubuntu, Linux Mint | `debian/build-deb.sh` |
 | NixOS | `../flake.nix` and `nix/package.nix` |
 | any other | the AppImage (`appimage/build-appimage.sh`) or the `.tar.gz` of a release |
 
@@ -97,11 +97,16 @@ every crate in it:
 packaging/obs/prepare.sh 1-alpha dist/obs
 ```
 
-`dist/obs/filespace` gets the RPM recipe for Fedora and openSUSE, the `.dsc` for Ubuntu and the
-`PKGBUILD` for Arch. Two things have to be set in the project there:
+`dist/obs/filespace` gets the RPM recipe for Fedora and openSUSE, the `.dsc` for Debian and
+Ubuntu and the `PKGBUILD` for Arch. Three things have to be set in the project there:
 
 - Arch has two packages with cargo, so it needs `Prefer: rust` in its configuration.
-- Ubuntu's own Rust is too old. Its updates have `rustc-1.97` beside that, in `universe`.
+- Fedora 44 and Ubuntu 26.04 came out with a Rust that is too old, so the project has to use
+  their updates. Ubuntu has `rustc-1.97` there, in `universe`. Debian 13 has `rustc-web` and
+  `cargo-web`, which are new enough, and the service picks them by itself.
+- The repositories for Arch, Debian and Ubuntu need `rebuild="local"`. Without it the service
+  builds the same version again when a library changes. A mirror can still have the old file
+  then, and `apt` refuses the package.
 
 ## A release
 

@@ -26,7 +26,8 @@ tar --zstd -C "$TREE" --strip-components=1 --no-same-owner -xf "$ARCHIVE"
 echo '3.0 (native)' > "$TREE/debian/source/format"
 # Without this dpkg-source leaves out .gitignore and the like, and cargo then refuses the crate.
 echo 'tar-ignore = "nothing-is-left-out"' > "$TREE/debian/source/options"
-# (The Rust of Ubuntu 26.04 itself is older than Filespace needs. Its updates have newer ones beside that.)
+# (The Rust of Ubuntu 26.04 and Debian 13 itself is older than Filespace needs. Ubuntu's updates have newer
+# ones beside that. Debian has rustc-web and cargo-web, which count as rustc and cargo of that version.)
 cat > "$TREE/debian/control" <<CONTROL
 Source: filespace
 Section: utils
