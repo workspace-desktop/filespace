@@ -2943,8 +2943,7 @@ impl FilespaceApp {
                 let limits = egui::Rangef::new(140.0, room.max(0.0));
                 let panel = egui::Panel::left("sidebar").frame(egui::Frame::new());
                 let width = sh.cfg.sidebar_width;
-                let dock = Dock::Left;
-                sizes.0 = Some(docked(ui, "sidebar", dock, width, limits, panel, |ui| {
+                sizes.0 = Some(docked(ui, "sidebar", width, limits, panel, |ui| {
                     side_header(ui, &mut sh, Side::Sidebar);
                     // On Workspace a border can go all around it, below the header.
                     let part = sh.theme.parts.as_ref().map(|parts| &parts.sidebar);
@@ -2964,14 +2963,14 @@ impl FilespaceApp {
             }
             if sh.cfg.show_inspector {
                 let right = insp_right;
-                let (panel, name, dock, min, room) = if right {
+                let (panel, name, min, room) = if right {
                     let room = ui.available_width() - 320.0;
                     let name = "inspector-right";
-                    (egui::Panel::right(name), name, Dock::Right, 240.0, room)
+                    (egui::Panel::right(name), name, 240.0, room)
                 } else {
                     let room = ui.available_height() - 220.0;
                     let name = "inspector-bottom";
-                    (egui::Panel::bottom(name), name, Dock::Bottom, 160.0, room)
+                    (egui::Panel::bottom(name), name, 160.0, room)
                 };
                 let limits = egui::Rangef::new(min, room.max(0.0));
                 let radius = if right {
@@ -2981,7 +2980,7 @@ impl FilespaceApp {
                 };
                 let panel = panel.frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius));
                 let size = sh.cfg.inspector_size;
-                sizes.1 = Some(docked(ui, name, dock, size, limits, panel, |ui| {
+                sizes.1 = Some(docked(ui, name, size, limits, panel, |ui| {
                     if right {
                         side_header(ui, &mut sh, Side::Inspector);
                     }

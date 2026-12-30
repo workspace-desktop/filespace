@@ -1652,6 +1652,36 @@ fn a_small_window_squeezes_the_panels_only_for_a_while() {
         let clicks = [click(pos2(116., 300.)), click(pos2(436., 300.))].concat();
         assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
         assert_eq!(sizes(&mut screen, small, clicks), ([116., 264.], own));
+        // Nor does it if there is no room to drag it to, or if the sidebar comes or goes while the
+        // edge is held.
+        let drag = |from: f32, to: f32| {
+            let [there, press, _] = click(pos2(from, 300.));
+            let [to, _, release] = click(pos2(to, 300.));
+            vec![there, press, to, release]
+        };
+        let wider = [drag(116., 150.), drag(436., 400.)].concat();
+        assert_eq!(sizes(&mut screen, small, wider), ([116., 264.], own));
+        assert_eq!(sizes(&mut screen, small, drag(116., 90.)).1, own);
+        for shown in [true, false] {
+            screen.app.cfg.show_sidebar = !shown;
+            for _ in 0..3 {
+                screen.frame(vec![]);
+            }
+            let edge = egui::Id::new("inspector-right").with("edge");
+            let line = screen.ctx.read_response(edge).unwrap().rect.min.x + 2.;
+            let [there, press, release] = click(pos2(line, 300.));
+            screen.frame(there);
+            screen.frame(press);
+            screen.app.cfg.show_sidebar = shown;
+            // (a hand that isn't quite still, along the line)
+            let along = vec![Event::PointerMoved(pos2(line, 310.))];
+            for step in [vec![], vec![], along, vec![], release, vec![]] {
+                screen.frame(step);
+            }
+            assert_eq!(screen.app.cfg.inspector_size, 400., "{shown}");
+        }
+        screen.app.cfg.show_sidebar = true;
+        assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
         let [there, press, _] = click(pos2(436., 300.));
         let [to, _, release] = click(pos2(456., 300.));
         let own = [200., 244.];
