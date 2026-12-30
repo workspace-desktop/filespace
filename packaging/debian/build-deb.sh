@@ -21,7 +21,7 @@ mv "$PKG/usr/share/doc/filespace/LICENSE" "$PKG/usr/share/doc/filespace/copyrigh
 
 mkdir -p "$WORK/debian" "$PKG/DEBIAN"
 printf 'Source: filespace\n\nPackage: filespace\nArchitecture: any\n' > "$WORK/debian/control"
-LIBS="$(cd "$WORK" && dpkg-shlibdeps -O "$PKG/usr/bin/filespace" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')"
+LIBS="$(cd "$WORK" && dpkg-shlibdeps -O "$PKG/usr/bin/filespace" | sed -n 's/^shlibs:Depends=//p')"
 [ -n "$LIBS" ] || { echo 'build-deb: dpkg-shlibdeps found no libraries' >&2; exit 1; }
 # (for `dpkg --verify`)
 (cd "$PKG" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum) > "$PKG/DEBIAN/md5sums"

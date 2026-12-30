@@ -28,7 +28,8 @@ an unknown license or without its text, and CI runs it for every change.
 
 ## What the program needs
 
-It is linked to the C library only. It opens everything else itself, so no tool finds that:
+It is linked to the C library and `libgcc_s.so.1` only. It opens everything else itself, so no
+tool finds that:
 
 - For a window: `libEGL.so.1`, `libGL.so.1`, `libwayland-client.so.0`, `libwayland-egl.so.1`,
   `libX11.so.6`, `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, `libxkbcommon.so.0`,

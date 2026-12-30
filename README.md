@@ -288,7 +288,7 @@ sudo pacman -Syu filespace
 dnf and zypper show the key that signs the packages and ask if you trust it. It is
 `6408 51E3 AA19 FBF5 4DA4 DFDF 39A4 B71B 221B 4E0B`.
 
-NixOS 26.11 or newer, or any system with Nix and flakes:
+NixOS 26.11 or newer, with flakes:
 
 ```sh
 nix run github:workspace-desktop/filespace        # try it

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version without leading v, such as 1-alpha.2 or 1.1. Without a tag, this is a dry run.'
+        description: 'Version without leading v, such as 1-alpha.2 or 1.1. This is a dry run and publishes nothing.'
         required: true
         default: '1-alpha'
 
