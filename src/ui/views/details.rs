@@ -226,19 +226,14 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         if c == Col::Name {
             crate::ui::menu::context(&resp, |ui| {
                 let reason = crate::fs::arrangements::unavailable(tab);
-                let r = ui.add_enabled(
-                    reason.is_none(),
-                    crate::ui::menu::Row::choice(
-                        tab.prefs.sort.key == SortKey::Manual,
-                        "Manual order",
-                    ),
+                let row = crate::ui::menu::Row::choice(
+                    tab.prefs.sort.key == SortKey::Manual,
+                    "Manual order",
                 );
+                let r = ui.add_enabled(reason.is_none(), row.tip(reason.unwrap_or_default()));
                 if r.clicked() {
                     sh.run(CommandId::SortManual);
                     ui.close();
-                }
-                if let Some(msg) = reason {
-                    r.on_disabled_hover_text(msg);
                 }
             });
         }

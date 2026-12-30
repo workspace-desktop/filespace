@@ -259,12 +259,12 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     menu::separator(ui);
     if super::convert::eligible(tab, &targets) {
         let missing = crate::fs::media_edit::tools_missing();
-        let button = Row::new(ph::FILM_STRIP, CommandId::ConvertMedia.label())
+        let mut button = Row::new(ph::FILM_STRIP, CommandId::ConvertMedia.label())
             .trailing(sh.shortcut(CommandId::ConvertMedia));
-        let r = ui.add_enabled(missing.is_none(), button);
         if let Some(name) = missing {
-            r.on_disabled_hover_text(format!("Install {name} to convert media"));
-        } else if r.clicked() {
+            button = button.tip(format!("Install {name} to convert media"));
+        }
+        if ui.add_enabled(missing.is_none(), button).clicked() {
             sh.run(CommandId::ConvertMedia);
             ui.close();
         }
@@ -287,12 +287,12 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         let can = ArchiveFormat::ALL
             .into_iter()
             .any(|f| tools.can_compress(f));
-        let b = Row::new(ph::FILE_ZIP, CommandId::Compress.label())
+        let mut b = Row::new(ph::FILE_ZIP, CommandId::Compress.label())
             .trailing(sh.shortcut(CommandId::Compress));
-        let r = ui
-            .add_enabled(can, b)
-            .on_disabled_hover_text("No archive program found (install zip, tar or 7-Zip)");
-        if r.clicked() {
+        if !can {
+            b = b.tip("No archive program found (install zip, tar or 7-Zip)");
+        }
+        if ui.add_enabled(can, b).clicked() {
             sh.run(CommandId::Compress);
             ui.close();
         }
@@ -486,8 +486,7 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
             if key == SortKey::Manual
                 && let Some(reason) = crate::fs::arrangements::unavailable(tab)
             {
-                ui.add_enabled(false, Row::choice(on, label))
-                    .on_disabled_hover_text(reason);
+                ui.add_enabled(false, Row::choice(on, label).tip(reason));
                 continue;
             }
             let text = if on && key != SortKey::Manual {

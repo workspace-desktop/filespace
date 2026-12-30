@@ -3243,7 +3243,9 @@ impl CockpitApp {
                             .small()
                             .color(t.text_dim),
                     )
-                    .truncate(),
+                    .truncate()
+                    // (the list has the whole paths)
+                    .show_tooltip_when_elided(false),
                 )
                 .on_hover_ui(|ui| {
                     const SHOWN: usize = 12;

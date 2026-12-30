@@ -9,7 +9,7 @@ use crate::commands::{Action, CommandId};
 use crate::config::NewFolderView;
 use crate::model::{GroupBy, ScanState, SortKey, ViewMode};
 use crate::ui::chrome::{self, BUTTON};
-use crate::ui::tips::Tip;
+use crate::ui::tips::{Tip, with_cut};
 use crate::ui::views::{self, ViewEnv};
 use crate::ui::{
     FileDrag, Shared, TabDrag, Theme, context_menu,
@@ -1536,7 +1536,8 @@ pub(crate) fn segmented(
             vec2(w, h - 6.0),
         );
         let reason = disabled.get(i).and_then(Option::as_ref);
-        let enabled = reason.is_none();
+        // (all of them are faded if the group is switched off)
+        let enabled = reason.is_none() || !ui.is_enabled();
         let resp = ui.interact(
             r,
             id.with(i),
@@ -1548,13 +1549,10 @@ pub(crate) fn segmented(
         );
         let sel = selected == Some(i);
         resp.widget_info(|| {
+            let enabled = reason.is_none();
             egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, sel, *label)
         });
-        let resp = if let Some(reason) = reason {
-            resp.on_hover_text(reason)
-        } else {
-            resp
-        };
+        let mut about = reason.cloned().unwrap_or_default();
         if sel && enabled {
             p.rect_filled(r, theme.round(radius), theme.accent);
         } else if enabled && resp.hovered() {
@@ -1606,11 +1604,10 @@ pub(crate) fn segmented(
                 &FontId::proportional((font.size * if compact { 0.90 } else { 0.93 }).round()),
                 (r.width() - if compact { 6. } else { 8. }).max(1.0),
             ));
-            if enabled {
-                resp.tip_if_cut(r, &g);
-            }
+            about = with_cut(&g, &about);
             p.galley(r.center() - g.size() / 2.0, g, fg);
         }
+        let resp = resp.tip(about);
         if enabled && resp.clicked() {
             if resp.clicked_by(egui::PointerButton::Primary) {
                 resp.surrender_focus();
@@ -1698,7 +1695,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
 
     if tab.prefs.mode == ViewMode::Grid {
         section_label(ui, theme, "Icon layout");
-        let reason = crate::fs::arrangements::unavailable(tab);
+        let reason = crate::fs::arrangements::unavailable(tab).map(str::to_owned);
         let r = ui.add_enabled_ui(reason.is_none(), |ui| {
             segmented(
                 ui,
@@ -1707,16 +1704,13 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                 &[("", "Flowing"), ("", "Free placement")],
                 Some(usize::from(tab.prefs.free_placement)),
                 false,
-                &[],
+                &[reason.clone(), reason],
             )
         });
         if r.inner
             .is_some_and(|i| (i == 1) != tab.prefs.free_placement)
         {
             sh.run(CommandId::FreePlacement);
-        }
-        if let Some(msg) = reason {
-            r.response.on_disabled_hover_text(msg);
         }
         if tab.free_active() {
             if switch_row(
@@ -1762,11 +1756,10 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                 } else {
                     (ph::CIRCLE, theme.text_dim)
                 };
-                let response = cols[i % 2]
-                    .add_enabled(reason.is_none(), Row::new(glyph, *label).icon_color(color));
-                if let Some(reason) = reason {
-                    response.on_disabled_hover_text(reason);
-                } else if response.clicked() && sort.key != *k {
+                let row = Row::new(glyph, *label).icon_color(color);
+                let response =
+                    cols[i % 2].add_enabled(reason.is_none(), row.tip(reason.unwrap_or_default()));
+                if response.clicked() && sort.key != *k {
                     picked = Some(*k);
                 }
             }
@@ -1962,9 +1955,10 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
             &font,
             r.width() - 8.0,
         ));
+        let resp = resp.tip(with_cut(&g, tip));
         ui.painter()
             .galley(r.center() - g.size() / 2.0, g, theme.text);
-        if resp.on_hover_text(tip).clicked() {
+        if resp.clicked() {
             sh.run(cmd);
         }
     }

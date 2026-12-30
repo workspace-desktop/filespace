@@ -3017,16 +3017,14 @@ fn draw_footer(
         menu::popup(
             egui::Popup::menu(&go).align(egui::RectAlign::TOP_END),
             |ui| {
-                let save_orig = ui
-                    .add(Row::new(ph::FLOPPY_DISK, "Save").trailing("Replace"))
-                    .on_hover_text(replace_tip);
+                let row = Row::new(ph::FLOPPY_DISK, "Save").trailing("Replace");
+                let save_orig = ui.add(row.tip(replace_tip));
                 if save_orig.clicked() {
                     save_choice = Some(SaveChoice::Replace);
                     ui.close();
                 }
-                let save_copy = ui
-                    .add(Row::new(ph::COPY, "Save as copy").trailing("New file"))
-                    .on_hover_text(copy_tip);
+                let row = Row::new(ph::COPY, "Save as copy").trailing("New file");
+                let save_copy = ui.add(row.tip(copy_tip));
                 if save_copy.clicked() {
                     save_choice = Some(SaveChoice::Copy);
                     ui.close();

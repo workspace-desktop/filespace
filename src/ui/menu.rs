@@ -1,10 +1,10 @@
 //! Shared surfaces and command rows for egui menus.
-use super::{Shared, glass, theme};
+use super::{Shared, glass, theme, tips::Tip};
 use crate::commands::CommandId;
 use egui::containers::menu::{MenuState, SubMenu};
 use egui::{
     Align2, Atom, AtomExt, Button, Color32, FontId, Frame, Id, Margin, Popup, Response, ScrollArea,
-    Stroke, Style, TextStyle, Ui, Widget, WidgetText, vec2,
+    Shape, Stroke, Style, TextStyle, Ui, Widget, WidgetText, vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -98,6 +98,7 @@ pub struct Row<'a> {
     icon_color: Option<Color32>,
     danger: bool,
     selected: Option<bool>,
+    about: String,
 }
 
 impl<'a> Row<'a> {
@@ -109,6 +110,7 @@ impl<'a> Row<'a> {
             icon_color: None,
             danger: false,
             selected: None,
+            about: String::new(),
         }
     }
 
@@ -134,6 +136,12 @@ impl<'a> Row<'a> {
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = Some(selected);
+        self
+    }
+
+    /// Its tooltip, which also has what is cut off in the row. (One that is added to the response would be a second one.)
+    pub fn tip(mut self, about: impl Into<String>) -> Self {
+        self.about = about.into();
         self
     }
 
@@ -194,7 +202,30 @@ impl<'a> Row<'a> {
         } else if open {
             button = button.fill(v.widgets.open.weak_bg_fill);
         }
+        let layer = ui.layer_id();
+        let before = ui.ctx().graphics(|all| {
+            let layer = all.get(layer);
+            layer.map_or(0, |layer| layer.all_entries().len())
+        });
         let row = button.atom_ui(ui);
+        let mut about = self.about;
+        if row.contains_pointer() {
+            let mut cut = vec![];
+            ui.ctx().graphics(|all| {
+                let layer = all.get(layer).into_iter();
+                for painted in layer.flat_map(|layer| layer.all_entries().skip(before)) {
+                    if let Shape::Text(text) = &painted.shape
+                        && text.galley.elided
+                    {
+                        cut.push(text.galley.text().to_owned());
+                    }
+                }
+            });
+            if !about.is_empty() {
+                cut.push(about);
+            }
+            about = cut.join("\n");
+        }
         if !self.icon.is_empty()
             && let Some(rect) = row.rect(slot)
         {
@@ -209,7 +240,7 @@ impl<'a> Row<'a> {
         if row.gained_focus() {
             row.scroll_to_me(None);
         }
-        row.response
+        row.response.tip(about)
     }
 }
 

@@ -10,6 +10,7 @@ pub trait Tip {
     /// it, such as the header of a list. egui would keep the tooltip of the item open there, and not show the other one.
     fn is_covered(&self) -> bool;
     /// A tooltip that leaves room for those of buttons inside, and also says what a button does while it is switched off.
+    /// None without a text.
     fn tip(self, text: impl Into<WidgetText>) -> Response;
     /// All of the text that is painted at `rect` in this item if it is cut off, while the pointer is there.
     fn tip_if_cut(&self, rect: Rect, text: &Galley);
@@ -18,11 +19,16 @@ pub trait Tip {
 impl Tip for Response {
     fn is_covered(&self) -> bool {
         let pointer = self.ctx.input(|i| i.pointer.hover_pos());
-        self.enabled() && !self.hovered() && pointer.is_some_and(|at| self.rect.contains(at))
+        let is_reached = match self.enabled() {
+            true => self.hovered(),
+            false => self.contains_pointer(),
+        };
+        !is_reached && pointer.is_some_and(|at| self.rect.contains(at))
     }
 
     fn tip(self, text: impl Into<WidgetText>) -> Response {
-        if self.is_covered() {
+        let text = text.into();
+        if text.is_empty() || self.is_covered() {
             return self;
         }
         match self.enabled() {
@@ -41,6 +47,15 @@ impl Tip for Response {
     }
 }
 
+/// What the only tooltip of an item says: `about`, and before it all of `text` if that is cut off.
+pub fn with_cut(text: &Galley, about: &str) -> String {
+    match (text.elided, about) {
+        (true, "") => text.text().to_owned(),
+        (true, _) if !about.contains(text.text()) => format!("{}\n{about}", text.text()),
+        _ => about.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,7 +63,7 @@ mod tests {
 
     /// The tooltips after the pointer has rested at one place after another. An item is there, with two lines that are cut
     /// off and overlap, and its upper half is hidden.
-    fn tips_at(places: &[Pos2]) -> Vec<Vec<String>> {
+    fn tips_at(is_on: bool, places: &[Pos2]) -> Vec<Vec<String>> {
         let item = Rect::from_min_size(pos2(20., 20.), vec2(100., 40.));
         let ctx = egui::Context::default();
         let mut time = 0.;
@@ -63,6 +78,9 @@ mod tests {
             let mut tips = vec![];
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_clip_rect(item.with_min_y(item.center().y));
+                if !is_on {
+                    ui.disable();
+                }
                 let row = ui.interact(item, ui.id().with("item"), Sense::click());
                 for (n, (top, bottom)) in [(20., 50.), (45., 60.)].into_iter().enumerate() {
                     let text = format!("line {n} is longer than the item is wide");
@@ -105,13 +123,40 @@ mod tests {
 
     #[test]
     fn lines_that_overlap_have_one_tooltip() {
-        let tips = tips_at(&[pos2(50., 42.), pos2(50., 47.), pos2(50., 55.)]);
-        assert_eq!(tips, [["line 0"], ["line 0"], ["line 1"]]);
+        for is_on in [true, false] {
+            let tips = tips_at(is_on, &[pos2(50., 42.), pos2(50., 47.), pos2(50., 55.)]);
+            assert_eq!(tips, [["line 0"], ["line 0"], ["line 1"]], "{is_on}");
+        }
+    }
+
+    #[test]
+    fn what_is_cut_off_comes_first_and_only_once() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for (width, about, tip) in [
+                (40., "", "a long name"),
+                (40., "why", "a long name\nwhy"),
+                (40., "/folder/a long name", "/folder/a long name"),
+                (400., "why", "why"),
+                (400., "", ""),
+            ] {
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    "a long name".into(),
+                    FontId::default(),
+                    egui::Color32::WHITE,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+                assert_eq!(with_cut(&ui.painter().layout_job(job), about), tip);
+            }
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
     fn a_tooltip_closes_where_its_item_is_hidden() {
-        let tips = tips_at(&[pos2(50., 42.), pos2(50., 30.)]);
-        assert_eq!(tips, [vec!["line 0"], vec![]]);
+        for is_on in [true, false] {
+            let tips = tips_at(is_on, &[pos2(50., 42.), pos2(50., 30.)]);
+            assert_eq!(tips, [vec!["line 0"], vec![]], "{is_on}");
+        }
     }
 }

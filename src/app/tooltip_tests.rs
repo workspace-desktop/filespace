@@ -6,6 +6,9 @@ use std::{fs, process::Command};
 
 const LONG: &str = "This name is much longer than anything that fits into a card, a list or a column at the edge of \
                     the window, so it is cut off somewhere";
+/// What isn't in a folder.
+const OTHER: &str =
+    "Something else that is far too long for the sidebar, a menu or the entry of a playlist";
 
 struct Window {
     ctx: egui::Context,
@@ -33,7 +36,8 @@ fn texts_in(shape: &egui::Shape, to: &mut impl FnMut(&egui::epaint::TextShape)) 
 
 /// Whether no window lies in front of all that is in `layer`, as nothing there has a tooltip then.
 fn is_in_front(app: &CockpitApp, ctx: &egui::Context, layer: egui::LayerId) -> bool {
-    let is_behind = app.popup.is_some() && layer.order == egui::Order::Background;
+    let is_open = app.popup.is_some() || egui::Popup::is_any_open(ctx);
+    let is_behind = is_open && layer.order == egui::Order::Background;
     !is_behind && ctx.memory(|memory| memory.is_above_modal_layer(layer))
 }
 
@@ -124,7 +128,43 @@ impl Window {
         self.frame(1., None);
     }
 
+    /// The tooltips of everything there is.
+    fn all(&mut self) -> Tips {
+        self.ctx.memory_mut(|m| m.set_everything_is_visible(true));
+        self.frame(0.05, None);
+        let all = self.frame(0.05, None);
+        self.ctx.memory_mut(|m| m.set_everything_is_visible(false));
+        self.leave();
+        all
+    }
+
+    /// Press the button with this tooltip.
+    fn press(&mut self, tip: &str) {
+        let all = self.all();
+        let (id, _) = all.iter().find(|(_, tips)| tips[0] == tip).unwrap();
+        let at = self
+            .ctx
+            .viewport(|now| now.prev_pass.widgets.get(*id).map(|w| w.rect));
+        let at = at.unwrap().center();
+        self.frame(0.05, Some(Event::PointerMoved(at)));
+        for pressed in [true, false] {
+            let (button, modifiers) = (egui::PointerButton::Primary, Default::default());
+            let event = Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers,
+            };
+            self.frame(0.05, Some(event));
+        }
+    }
+
     fn check(&mut self, what: &str) {
+        self.check_with(what, &LONG[..9]);
+    }
+
+    /// Once `text` is somewhere.
+    fn check_with(&mut self, what: &str, text: &str) {
         self.leave();
         // (what is in the folders comes from other threads)
         let (start, mut same) = (Instant::now(), 0);
@@ -133,8 +173,7 @@ impl Window {
             std::thread::sleep(Duration::from_millis(5));
             self.frame(0.05, None);
             let mut all = self.cut.iter().chain(&self.whole);
-            let has_name = all.any(|(text, _)| text.contains(&LONG[..9]));
-            let is_ready = has_name || what == "CommandPalette";
+            let is_ready = all.any(|(all, _)| all.contains(text));
             same = match is_ready && before == [&self.cut, &self.whole].map(Clone::clone) {
                 true => same + 1,
                 false => 0,
@@ -142,11 +181,7 @@ impl Window {
             assert!(start.elapsed() < Duration::from_secs(60), "{what}");
         }
         // each item has one tooltip
-        self.ctx.memory_mut(|m| m.set_everything_is_visible(true));
-        self.frame(0.05, None);
-        let all = self.frame(0.05, None);
-        self.ctx.memory_mut(|m| m.set_everything_is_visible(false));
-        self.leave();
+        let all = self.all();
         for tips in all.values() {
             assert!(tips.len() == 1, "{what}: more than one tooltip: {tips:?}");
         }
@@ -158,7 +193,8 @@ impl Window {
         );
         let start = |text: &str| match text.split('…').next().unwrap() {
             start if LONG.starts_with(start) => LONG.to_owned(),
-            start => start.to_owned(),
+            // (there, the tooltip has the paths)
+            start => start.strip_prefix("from ~").unwrap_or(start).to_owned(),
         };
         for (text, at) in &cut {
             self.leave();
@@ -171,14 +207,15 @@ impl Window {
         for (text, at) in whole {
             self.leave();
             let tips = self.rest(at.center());
-            // (a card and a drive have the one of their name everywhere, and a name the one of its path)
+            // (a card, a drive and the row of a menu have the one of their name everywhere, and a name the one of its path)
             let is_other = |tip: &String| {
                 let of_another = cut.iter().any(|(cut, _)| tip.starts_with(&start(cut)));
-                let is_card = what == "Grid" || tip.ends_with("% used");
+                let is_card =
+                    ["Grid", "recent locations"].contains(&what) || tip.ends_with("% used");
                 *tip == text || of_another && !is_card && !tip.ends_with(&text)
             };
             assert!(
-                !tips.iter().any(is_other),
+                tips.len() <= 1 && !tips.iter().any(is_other),
                 "{what}: all of “{text}” can be read at {at:?}, but the tooltips there are {tips:?}"
             );
         }
@@ -248,6 +285,11 @@ fn everything_has_one_tooltip_that_says_all() {
     fs::write(dir.join("inside").join(&long), "x").unwrap();
     fs::write(dir.join(&long), "x").unwrap();
     fs::write(dir.join("notes.md"), "x").unwrap();
+    let list = format!(
+        "#EXTM3U\n#EXTINF:-1 group-title=\"Group: {OTHER}\",Station: {OTHER}\nhttps://example.org/a.mp3\n\
+         #EXTINF:-1 group-title=\"Kind: {OTHER}\",Broken: {OTHER}\nmagnet:?a\n"
+    );
+    fs::write(dir.join("radio.m3u"), list).unwrap();
 
     let ctx = egui::Context::default();
     let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
@@ -256,7 +298,7 @@ fn everything_has_one_tooltip_that_says_all() {
     app.cfg.show_inspector = false;
     // (not those of this computer)
     app.mounts_refreshed = Some(Instant::now() + Duration::from_secs(3600));
-    app.mounts_cache = [("stick", "Stick"), ("disk", LONG)]
+    app.mounts_cache = [("stick", "Stick"), ("disk", OTHER)]
         .map(|(name, label)| Mount {
             mount_point: dir.join(name),
             device: format!("/dev/{name}"),
@@ -267,6 +309,14 @@ fn everything_has_one_tooltip_that_says_all() {
             removable: true,
         })
         .into();
+    app.places = vec![
+        ("Home".into(), profile.clone()),
+        (format!("Place: {OTHER}"), dir.join("place")),
+    ];
+    app.user.bookmarks = vec![crate::config::Bookmark {
+        path: dir.join("mark"),
+        label: Some(format!("Mark: {OTHER}")),
+    }];
     let mut window = Window {
         ctx: ctx.clone(),
         app,
@@ -295,7 +345,27 @@ fn everything_has_one_tooltip_that_says_all() {
         tab.selection = [path].into();
         window.check(&format!("Inspector: {name}"));
     }
+    let path = dir.join("radio.m3u");
+    let tab = window.app.ws.tab_mut();
+    tab.cursor = Some(path.clone());
+    tab.selection = [path].into();
+    window.check_with("Inspector: radio.m3u", "Station: ");
     window.app.cfg.show_inspector = false;
+
+    // a menu with a large font: some things in it are cut off, and some are switched off
+    window.app.set_view(|prefs| prefs.mode = ViewMode::Grid);
+    window.app.cfg.ui_font_follow_system = false;
+    let size = std::mem::replace(&mut window.app.cfg.ui_font_size, 24.);
+    window.app.apply_config(&ctx);
+    window.press("View and sort options");
+    window.check_with("view", "Same");
+    window.app.ws.tab_mut().query.show_folders = false;
+    window.check_with("view without folders", "Same");
+    window.app.ws.tab_mut().query.show_folders = true;
+    egui::Popup::close_all(&ctx);
+    window.app.cfg.ui_font_size = size;
+    window.app.apply_config(&ctx);
+    window.app.set_view(|prefs| prefs.mode = ViewMode::Details);
 
     window.app.run(&ctx, CommandId::NewTab);
     window.check("tabs");
@@ -319,10 +389,16 @@ fn everything_has_one_tooltip_that_says_all() {
     window.width = 500.;
     let deep = dir.join("inside").join(LONG);
     window.app.navigate(None, deep, Destination::CurrentTab);
-    for command in [CommandId::CommandPalette, CommandId::SearchTabs] {
+    window.press("Recent locations in this tab");
+    window.check("recent locations");
+    egui::Popup::close_all(&ctx);
+    for (command, text) in [
+        (CommandId::CommandPalette, ""),
+        (CommandId::SearchTabs, &LONG[..9]),
+    ] {
         window.app.popup = None;
         window.app.run(&ctx, command);
-        window.check(&format!("{command:?}"));
+        window.check_with(&format!("{command:?}"), text);
     }
 
     // these are switched off, and only an icon
@@ -348,6 +424,22 @@ fn everything_has_one_tooltip_that_says_all() {
         window.leave();
         assert_eq!(window.rest(*at), [tip]);
     }
+
+    // the question after a drop says where the files come from
+    window.app.popup = None;
+    let from = dir.join("inside").join(LONG);
+    window.app.execute(
+        &ctx,
+        crate::commands::Action::AskDrop {
+            placement: None,
+            pos: Some(egui::pos2(400., 300.)),
+            sources: vec![from.join("file")],
+            dest_dir: dir.clone(),
+            offer: None,
+        },
+    );
+    window.check("drop");
+    window.app.close_drop_menu(None);
 
     // a job that could not be done keeps its card, and one that has a question is a window
     window.app.popup = None;
