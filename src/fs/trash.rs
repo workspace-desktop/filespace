@@ -624,25 +624,35 @@ pub fn purge(
         };
         Ok::<_, io::Error>(now.flatten().is_some_and(is_its))
     };
+    // (without its drive, nothing can be found)
+    let is_here = || match look(infos)? {
+        None => Err(io::Error::other("Its Trash isn't there any more")),
+        Some(_) => Ok(()),
+    };
     let is_it = |now: &fs::Metadata| item.found.is_some_and(|listed| listed.unchanged(now));
     if let Some(now) = look(path)? {
         let _busy = Busy::with(&now)?;
         if !is_it(&now) || !has_record()? {
             return Err(io::Error::other(TAKEN));
         }
-        // (other programs can restore it, too)
+        // (other programs can restore it, too, and even trash it again: then it has another record)
         let lost = RefCell::new(None);
-        let go_on = || {
-            let is_there = || match look(path) {
-                Ok(Some(now)) if is_it(&now) => true,
-                now => {
-                    lost.replace(Some(now.err().unwrap_or_else(|| io::Error::other(MOVED))));
-                    false
-                }
-            };
-            // (not every step ends all of it)
-            lost.borrow().is_none() && go_on() && is_there()
+        let is_there = || {
+            let is_same = look(info)?.is_some_and(|now| item.record.unchanged(&now));
+            match look(path)? {
+                Some(now) if is_it(&now) && is_same => Ok(()),
+                _ => Err(io::Error::other(MOVED)),
+            }
         };
+        let go_on = || {
+            // (not every step ends all of it)
+            if lost.borrow().is_some() || !go_on() {
+                return false;
+            }
+            is_there().map_err(|e| lost.replace(Some(e))).is_ok()
+        };
+        #[cfg(test)]
+        super::ops::tests::before_purge(info, "item", &false.into());
         let deleted = if now.is_dir() {
             remove_dir_tree_while(path, (now.dev(), now.ino()), gone, &go_on)
         } else {
@@ -650,27 +660,29 @@ pub fn purge(
         };
         match lost.take().map_or(deleted, Err) {
             // (it can also be something in it that was not found)
-            Err(e) if e.kind() == ErrorKind::NotFound && look(path)?.is_none() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound && look(path)?.is_none() => is_here()?,
             result => result?,
         }
     } else {
-        // (or the whole drive is gone, with everything on it)
-        look(infos)?.ok_or_else(|| {
-            io::Error::other("Its Trash isn't there any more; nothing was deleted")
-        })?;
+        is_here()?;
     }
+    #[cfg(test)]
+    super::ops::tests::before_purge(info, "record", &false.into());
     // (once an item is gone, another one can get its name)
     let removed = has_record().and_then(|has| match has {
         true => fs::remove_file(info),
-        false => Ok(()),
+        false => Err(ErrorKind::NotFound.into()),
     });
-    match removed {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(io::Error::other(format!(
+    let removed = match removed {
+        Err(e) if e.kind() == ErrorKind::NotFound => is_here(),
+        removed => removed,
+    };
+    removed.map_err(|e| {
+        io::Error::other(format!(
             "It is deleted, but its record in the Trash is not: {}",
             super::ops::io_msg(&e)
-        ))),
-        _ => Ok(()),
-    }
+        ))
+    })
 }
 
 /// Is `path` the `files` folder of a trash: `$XDG_DATA_HOME/Trash/files`,

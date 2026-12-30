@@ -6511,9 +6511,10 @@ pub mod tests {
     }
 
     /// What happens each time the job that deletes this item of the Trash asks whether to go on. It gets what the job says.
+    /// With the path of its record: before the "item" and before the "record" is removed.
     type During = Box<dyn FnMut(&str, &AtomicBool) + Send>;
     static DURING_PURGE: Mutex<Vec<(PathBuf, During)>> = Mutex::new(vec![]);
-    pub(super) fn before_purge(path: &Path, says: &str, cancel: &AtomicBool) {
+    pub(in crate::fs) fn before_purge(path: &Path, says: &str, cancel: &AtomicBool) {
         for (p, happens) in DURING_PURGE.lock().unwrap().iter_mut() {
             if p == path {
                 happens(says, cancel);
@@ -6696,6 +6697,66 @@ pub mod tests {
         assert_eq!(done.status.errors, told);
         let all = [vec!["again", "no-record", "other"], vec!["again", "other"]];
         assert_eq!(in_trash(&t), all);
+    }
+
+    /// The open folder is still the same one.
+    #[test]
+    fn empty_trash_leaves_what_is_restored_and_trashed_again_meanwhile() {
+        // (the program that does it can be quick, or slow)
+        for looks_between in [false, true] {
+            let (t, mut items) = full_trash("empty-trash-again-meanwhile");
+            items.retain(|item| item.is_dir);
+            let (folder, record) = (t.p("files/folder"), t.p("info/folder.trashinfo"));
+            let (at, again) = (folder.clone(), record.clone());
+            let mut same = Some(read(&record));
+            let back = t.p("folder");
+            during_purge(folder.clone(), move |says, _| {
+                if says == "folder before · 2 deleted"
+                    && let Some(text) = same.take()
+                {
+                    fs::rename(&at, &back).unwrap();
+                    fs::remove_file(&again).unwrap();
+                    fs::rename(&back, &at).unwrap();
+                    if !looks_between {
+                        write(&again, &text);
+                    }
+                } else if !again.exists() {
+                    write(&again, "[Trash Info]\nPath=/new\n");
+                }
+            });
+            let done = empty(items);
+            assert_eq!(done.state, JobState::Partial);
+            let (_, why) = &done.status.errors[0];
+            assert!(why.starts_with("Another program has moved"), "{why}");
+            assert_eq!(files_in(&folder), 4);
+            assert_eq!(record.exists(), !looks_between);
+        }
+    }
+
+    /// Then nothing can be found there, which doesn't mean that it is deleted.
+    #[test]
+    fn empty_trash_says_so_if_the_drive_goes_meanwhile() {
+        for (when, is_deleted) in [("item", false), ("record", true)] {
+            let t = TempDir::new("empty-trash-unplugged");
+            write(&t.p("files/file"), "1");
+            let items = trash_items(&t, &["file"]);
+            let dirs = ["files", "info"].map(|name| (t.p(name), t.p(&format!("{name}-gone"))));
+            during_purge(t.p("info/file.trashinfo"), move |now, _| {
+                if now == when {
+                    dirs.iter()
+                        .for_each(|(at, gone)| fs::rename(at, gone).unwrap());
+                }
+            });
+            let done = empty(items);
+            let (_, why) = &done.status.errors[0];
+            let start = match is_deleted {
+                true => "It is deleted, but its record in the Trash is not: Its Trash isn't",
+                false => "Its Trash isn't there",
+            };
+            assert!(why.starts_with(start), "{why}");
+            assert_eq!(t.p("files-gone/file").exists(), !is_deleted);
+            assert!(t.p("info-gone/file.trashinfo").exists());
+        }
     }
 
     /// It would be emptied at its new place, as it is still open.
