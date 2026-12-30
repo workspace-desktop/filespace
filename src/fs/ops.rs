@@ -2477,7 +2477,7 @@ impl<'a> Runner<'a> {
             return (true, true);
         }
         if ft.is_dir() {
-            if let Err(e) = devices::make(dst, || fs::create_dir(dst)) {
+            if let Err(e) = devices::make(dst, |dst| fs::create_dir(dst)) {
                 self.io_err(src, &e);
                 return (false, false);
             }
@@ -2592,7 +2592,7 @@ impl<'a> Runner<'a> {
         // create_new: never replaces anything; success is our receipt that this job created `dst`
         let mut new = OpenOptions::new();
         new.write(true).create_new(true).mode(0o600);
-        let mut w = devices::make(dst, || new.open(dst))?;
+        let mut w = devices::make(dst, |dst| new.open(dst))?;
         let mut buf = std::mem::take(&mut self.buf);
         if buf.len() < COPY_BUF {
             buf = vec![0; COPY_BUF];
@@ -2643,7 +2643,7 @@ impl<'a> Runner<'a> {
         }
         #[cfg(test)]
         tests::meanwhile(dst, dst);
-        let made = still_there(dst, &w, drive);
+        let made = still_there(dst, &w, drive).ok().flatten();
         Ok((Ident::of(&before), size, made, meta_ok))
     }
 
@@ -3711,7 +3711,7 @@ impl<'a> Runner<'a> {
         let name = display_name(path);
         let mut new = OpenOptions::new();
         new.write(true).create_new(true);
-        let r = devices::make(path, || match dir {
+        let r = devices::make(path, |path| match dir {
             true => fs::create_dir(path),
             false => new.open(path).map(drop),
         });
@@ -3798,7 +3798,7 @@ pub(crate) fn remove_unfinished(p: &Path, w: File, drive: Drive) -> io::Result<(
     #[cfg(test)]
     tests::meanwhile(p, p);
     let pinned = pin(p);
-    if still_there(p, &w, drive).is_none() {
+    if still_there(p, &w, drive)?.is_none() {
         return Ok(());
     }
     // (another file can look like it, but as long as both are open, each has a number of its own)
@@ -3854,13 +3854,19 @@ pub(crate) fn remove_new(p: &Path, made: &File) -> io::Result<()> {
         match remove(waited) {
             Ok(true) => return Ok(()),
             Ok(false) => return Err(io::Error::other(ident::TAKEN)),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound && was_removed(p, made) => return Ok(()),
             Err(e) if started.elapsed() > Duration::from_millis(500) => return Err(e),
             Err(_) => {}
         }
         std::thread::sleep(Duration::from_millis(50));
         waited = true;
     }
+}
+
+/// Nothing is at `p`. Was the file `made` removed? The whole drive can be gone, for example if the cable of a phone was
+/// pulled, or the folder can have another path now. Then it is still there.
+fn was_removed(p: &Path, made: &File) -> bool {
+    made.metadata().is_ok_and(|m| m.nlink() == 0) || p.parent().is_some_and(exists_nofollow)
 }
 
 /// Error if the folder `p` is or contains a mount point (`inside` and `go_on`: see `ops_ident::other_fs_inside`).
@@ -3935,14 +3941,18 @@ fn is_temp_name(p: &Path) -> bool {
 }
 
 /// What is at `p`, if that still is the open file `made`. (As long as it is open, no other file on the
-/// same drive gets its number, unless there is one for each name.)
-fn still_there(p: &Path, made: &File, drive: Drive) -> Option<fs::Metadata> {
-    let (made, now) = (made.metadata().ok()?, fs::symlink_metadata(p).ok()?);
+/// same drive gets its number, unless there is one for each name.) It is an error if nobody can say.
+fn still_there(p: &Path, made: &File, drive: Drive) -> io::Result<Option<fs::Metadata>> {
+    let now = match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == ErrorKind::NotFound && was_removed(p, made) => return Ok(None),
+        now => now?,
+    };
+    let made = made.metadata()?;
     let is_same = match drive {
         Drive::ByName => drive.is_same(&made, &now),
         _ => Ident::of(&made).same_object(&now),
     };
-    is_same.then_some(now)
+    Ok(is_same.then_some(now))
 }
 
 /// `renameat2(RENAME_NOREPLACE)`, or on file systems without that flag (NFS, sshfs and other FUSE
@@ -7822,7 +7832,8 @@ pub mod tests {
             write(&t.p("other"), "half");
             let other = File::open(t.p("other")).unwrap();
             other.set_modified(date).unwrap();
-            let is_there = still_there(&t.p("other"), &file, drive).is_some();
+            let is_there =
+                still_there(&t.p("other"), &file, drive).is_ok_and(|there| there.is_some());
             assert_eq!(is_there, drive == Drive::ByName);
             fs::remove_file(t.p("half")).unwrap();
             r.remove_unfinished(&t.p("half"), unfinished(), drive);
@@ -7830,6 +7841,48 @@ pub mod tests {
             fs::remove_file(t.p("ours")).unwrap();
         }
         fs::set_permissions(t.p("src/d/e"), open).unwrap();
+    }
+
+    /// If the cable of a phone is pulled, nothing is found there any more, but a part of the copy is still on it.
+    #[test]
+    fn an_unfinished_copy_that_is_not_found_is_only_gone_if_it_was_removed() {
+        let t = TempDir::new("cut-off");
+        let half = t.p("dir/half");
+        for drive in [Drive::Exact, Drive::Rounding, Drive::ByName] {
+            for (what, is_gone) in [
+                ("nothing", true),
+                ("file", true),
+                ("other name", true),
+                ("dir", true),
+                ("moved", false),
+            ] {
+                fs::create_dir(t.p("dir")).unwrap();
+                write(&half, "half");
+                let open = |p: &Path| File::options().append(true).open(p).unwrap();
+                let (file, pinned) = (open(&half), pin(&half).unwrap());
+                match what {
+                    "file" => fs::remove_file(&half).unwrap(),
+                    "other name" => fs::rename(&half, t.p("dir/other")).unwrap(),
+                    "dir" => fs::remove_dir_all(t.p("dir")).unwrap(),
+                    "moved" => fs::rename(t.p("dir"), t.p("moved")).unwrap(),
+                    _ => {}
+                }
+                let removed = [
+                    remove_unfinished(&half, file, drive),
+                    remove_new(&half, &pinned),
+                ];
+                assert_eq!(
+                    removed.map(|r| r.is_ok()),
+                    [is_gone; 2],
+                    "{what}, {drive:?}"
+                );
+                assert!(!half.exists());
+                assert_eq!(t.p("moved/half").exists(), !is_gone);
+                for dir in ["dir", "moved"] {
+                    let _ = fs::remove_dir_all(t.p(dir));
+                }
+            }
+        }
     }
 
     /// Stand in for another program: it removes the second folder just before something gets the

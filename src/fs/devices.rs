@@ -379,12 +379,19 @@ fn changed_name(now: Option<&OsStr>) -> String {
     }
 }
 
-/// Make a new item called `p` with `make`. On a phone or camera, that is an error if it would replace another
-/// one, or doesn't get this name.
-pub fn make<T>(p: &Path, make: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+/// The error `e` came up before it was clear what the item in the folder `dir` that should be `name` is really called.
+fn unsure_name(e: &io::Error, dir: &Path, name: &OsStr) -> io::Error {
+    let (name, dir) = (name.to_string_lossy(), dir.display());
+    let more = "this device can have made another name of";
+    and_then(e, &format!("It is in “{dir}” now, but {more} “{name}”"))
+}
+
+/// Make a new item called `p` with `make`, which gets the path to use. On a phone or camera, that is an error if it
+/// would replace another one, or doesn't get this name.
+pub fn make<T>(p: &Path, make: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
     let dir = p.parent().and_then(real_dir);
     let (Some(dir), Some(name)) = (dir, p.file_name()) else {
-        return make();
+        return make(p);
     };
     let _turn = take_turn(&[&dir], false)?;
     if let Some(other) = taken(&dir, name)? {
@@ -397,7 +404,8 @@ pub fn make<T>(p: &Path, make: impl FnOnce() -> io::Result<T>) -> io::Result<T> 
         )));
     }
     refuse_short(&dir, name)?;
-    let made = make();
+    // (in the folder that was looked at: a link can lead to another one by now)
+    let made = make(&dir.join(name));
     #[cfg(test)]
     let made = tests::changed(p, made);
     // (gvfs doesn't find a new folder that has another name, so that can be an error)
@@ -447,14 +455,14 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<bool> {
         return Err(io::Error::from_raw_os_error(libc::EXDEV));
     };
     // (another window can know what was in a folder that had this path before)
-    let is_folder = !fs::symlink_metadata(from).is_ok_and(|m| !m.is_dir());
+    let is_folder = !fs::symlink_metadata(source.join(old)).is_ok_and(|m| !m.is_dir());
     let _turn = take_turn(&[&source, &dir], is_folder)?;
     if taken(&dir, new)?.is_some() {
         return Err(ErrorKind::AlreadyExists.into());
     }
     refuse_short(&dir, new)?;
     if source == dir {
-        return rename_in(&dir, old, new).map(|()| true);
+        return rename_in(&dir, old, new).map(|()| true).map_err(|e| e.why);
     }
     // It has the same name in both folders while it is moved: one that is free there.
     let is_free =
@@ -465,48 +473,68 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<bool> {
         false => hidden.file_name().unwrap_or(new),
     };
     if name != old {
-        rename_in(&source, old, name)?;
+        rename_in(&source, old, name).map_err(|e| e.why)?;
     }
     let give_back = |e| {
         // (gvfs finds it by its old path wherever it is, so it could get that name in the other folder)
         forget(|at| at == source);
-        let is_here = has(&source, name).unwrap_or(false);
-        if is_here && (name == old || rename_in(&source, name, old).is_ok()) {
+        if !has(&source, name).unwrap_or(false) {
+            return Err(is_called(&e, name, &[&source, &dir]));
+        }
+        if name == old {
             return Err(e);
         }
-        Err(is_called(&e, name, [&source, &dir]))
+        match rename_in(&source, name, old) {
+            Ok(()) => Err(e),
+            Err(back) => {
+                let e = match back.keeps {
+                    true => is_called(&e, name, &[&source]),
+                    false => e,
+                };
+                Err(and_then(&e, &back.why.to_string()))
+            }
+        }
     };
     if let Err(e) = move_to(&source, &dir, name) {
         return give_back(e);
     }
-    // (it can only have got another name if gvfs has copied it, and if there is no answer now, it was moved all the same)
-    if let Ok(now) = name_of_new(&dir, name, None)
-        && now.as_deref() != Some(name)
-    {
-        let why = changed_name(now.as_deref());
-        return Err(io::Error::other(format!(
-            "{why}. It is in “{}” now",
-            dir.display()
-        )));
+    // (it can only have got another name if gvfs has copied it)
+    match name_of_new(&dir, name, None) {
+        Ok(now) if now.as_deref() == Some(name) => {}
+        Ok(now) => {
+            let (why, dir) = (changed_name(now.as_deref()), dir.display());
+            return Err(io::Error::other(format!("{why}. It is in “{dir}” now")));
+        }
+        Err(e) => return Err(unsure_name(&e, &dir, name)),
     }
     if name != new
         && let Err(e) = rename_in(&dir, name, new)
     {
-        // (it can have got another name by that)
-        if !has(&dir, name).unwrap_or(false) {
-            let (why, dir) = (super::ops::io_msg(&e), dir.display());
-            return Err(io::Error::other(format!("{why}. It is in “{dir}” now")));
+        if !e.keeps {
+            return Err(e.why);
         }
         // (gvfs still finds it at its old path, too, and wouldn't put it there)
         let _ = list(&source);
         let _ = move_to(&dir, &source, name);
-        return give_back(e);
+        return give_back(e.why);
     }
     Ok(true)
 }
 
+/// Why something didn't get its new name.
+struct NotDone {
+    why: io::Error,
+    /// It surely still has its old name. Otherwise, `why` also says what it can be called now.
+    keeps: bool,
+}
+
+/// The error `e`, and what else there is to say.
+fn and_then(e: &io::Error, more: &str) -> io::Error {
+    io::Error::other(format!("{}. {more}", super::ops::io_msg(e)))
+}
+
 /// After the error `e`, something has the name `name` in one of these folders.
-fn is_called(e: &io::Error, name: &OsStr, dirs: [&Path; 2]) -> io::Error {
+fn is_called(e: &io::Error, name: &OsStr, dirs: &[&Path]) -> io::Error {
     let mut at = dirs.to_vec();
     at.retain(|dir| has(dir, name).unwrap_or(false));
     // (if the device doesn't answer any more, it can be in each of them)
@@ -517,14 +545,34 @@ fn is_called(e: &io::Error, name: &OsStr, dirs: [&Path; 2]) -> io::Error {
         .iter()
         .map(|dir| format!("“{}”", dir.display()))
         .collect();
-    let (why, name) = (super::ops::io_msg(e), name.to_string_lossy());
-    let now = format!("{why}. It is called “{name}” in {} now", at.join(" or "));
-    io::Error::other(now)
+    let name = name.to_string_lossy();
+    let now = format!("It is called “{name}” in {} now", at.join(" or "));
+    and_then(e, &now)
+}
+
+/// The error `e` came up while gvfs was copying something to `new` in the folder `dir`, where nothing was before.
+fn with_rest(e: io::Error, dir: &Path, new: &OsStr) -> io::Error {
+    if !has(dir, new).unwrap_or(false) {
+        return e;
+    }
+    let (new, dir) = (new.to_string_lossy(), dir.display());
+    let more = format!("“{new}” in “{dir}” can be an incomplete copy of it");
+    and_then(&e, &more)
 }
 
 /// Rename `old` in the folder `dir` to `new`, which is free. (`gio` and gvfs don't look at that again, but the phone
 /// refuses a name that something has in exactly this way of writing.)
-fn rename_in(dir: &Path, old: &OsStr, new: &OsStr) -> io::Result<()> {
+fn rename_in(dir: &Path, old: &OsStr, new: &OsStr) -> Result<(), NotDone> {
+    // After the error `why`: it still is called `old`, or one of these.
+    let is_one_of = |why: &io::Error, names: &[&OsStr]| {
+        let names = names
+            .iter()
+            .map(|name| format!("“{}”", name.to_string_lossy()));
+        let (names, dir) = (names.collect::<Vec<_>>().join(" or "), dir.display());
+        let more = format!("It is called {names} in “{dir}” now");
+        let why = and_then(why, &more);
+        NotDone { why, keeps: false }
+    };
     let from = dir.join(old);
     // (`gio` takes a name with a dash in front for an option)
     let gio_rename = |from: &Path, new: &OsStr| match new.as_bytes() {
@@ -556,40 +604,48 @@ fn rename_in(dir: &Path, old: &OsStr, new: &OsStr) -> io::Result<()> {
             // (either of them can have done it, but say that it hasn't)
             match done {
                 Ok(()) => taken(dir, new),
-                Err(e) => match has(dir, old) {
-                    Ok(true) => return Err(e),
-                    Ok(false) => match taken(dir, new) {
-                        Ok(None) => return Err(e),
-                        now => now,
-                    },
-                    // (the device doesn't answer any more)
-                    Err(_) => {
-                        let why = super::ops::io_msg(&e);
-                        let [old, new] = [old, new].map(OsStr::to_string_lossy);
-                        let now = format!("{why}. It is called “{old}” or “{new}” now");
-                        return Err(io::Error::other(now));
+                Err(e) => {
+                    let now = match has(dir, old) {
+                        Ok(true) => {
+                            let why = with_rest(e, dir, new);
+                            return Err(NotDone { why, keeps: true });
+                        }
+                        Ok(false) => taken(dir, new).unwrap_or(None),
+                        Err(_) => None,
+                    };
+                    if now.is_none() {
+                        return Err(is_one_of(&e, &[old, new]));
                     }
-                },
+                    Ok(now)
+                }
             }
         }
     };
-    // (if the device doesn't answer any more, it has done it all the same)
-    let Ok(now) = now else {
-        return Ok(());
-    };
-    if now.as_deref() == Some(new) {
-        return Ok(());
-    }
-    let mut e = changed_name(now.as_deref());
-    if let Some(now) = &now {
-        let back = gio_rename(&dir.join(now), old);
-        if back.is_ok_and(|said| said.status.success()) {
-            add(dir, old, Some(now));
-        } else {
-            e = format!("{e}. It has that one now");
+    let now = match now {
+        Ok(now) if now.as_deref() == Some(new) => return Ok(()),
+        // (if the device doesn't answer any more, it has done it all the same)
+        Err(_) if !is_odd(new) => return Ok(()),
+        Err(e) => {
+            let why = unsure_name(&e, dir, new);
+            return Err(NotDone { why, keeps: false });
         }
+        Ok(now) => now,
+    };
+    let why = io::Error::other(changed_name(now.as_deref()));
+    if let Some(now) = &now {
+        // (this can be done as well although there is an error)
+        let _ = gio_rename(&dir.join(now), old);
+        forget(|at| at.starts_with(dir));
     }
-    Err(io::Error::other(e))
+    Err(match (has(dir, old), &now) {
+        (Ok(true), _) => NotDone { why, keeps: true },
+        (Ok(false), Some(now)) => is_one_of(&why, &[now]),
+        (Err(_), Some(now)) => is_one_of(&why, &[now, old]),
+        (_, None) => NotDone {
+            why: unsure_name(&why, dir, new),
+            keeps: false,
+        },
+    })
 }
 
 /// The folders from which something was moved, see [`settle`].
@@ -602,7 +658,8 @@ fn move_to(dir: &Path, to: &Path, name: &OsStr) -> io::Result<()> {
         forget(|at| at.starts_with(dir) || at.starts_with(to));
         let is_moved = !has(dir, name).unwrap_or(true) && has(to, name).unwrap_or(false);
         if !is_moved {
-            return Err(e);
+            let is_here = has(dir, name).unwrap_or(false);
+            return Err(if is_here { with_rest(e, to, name) } else { e });
         }
     }
     let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
@@ -691,6 +748,14 @@ pub mod tests {
         Stuck,
         /// It renames things in the folder "B", says that it hasn't, and doesn't answer any more.
         Mute,
+        /// It makes "_" of some characters, but says that it hasn't.
+        ChangesLate,
+        /// It makes "_" of some characters, and doesn't answer any more after it has renamed or moved something.
+        ChangesSilent,
+        /// It moves nothing. What it has renamed gets its old name back, but then it doesn't answer any more.
+        StuckMute,
+        /// `gio` isn't installed, and what gvfs copies breaks off.
+        Breaks,
     }
     /// Stand in for phones, and note what they have renamed.
     static PHONES: Mutex<Vec<StandIn>> = Mutex::new(vec![]);
@@ -795,7 +860,15 @@ pub mod tests {
                 phone.is_silent = phone.kind == Phone::Silent && dir != new_dir;
                 return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
             }
-            Phone::Stuck if dir != new_dir => {
+            Phone::Stuck | Phone::StuckMute if dir != new_dir => {
+                return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+            }
+            Phone::ChangesSilent => {
+                phone.is_silent = true;
+                return None;
+            }
+            Phone::Breaks => {
+                fs::write(to, "a part").unwrap();
                 return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
             }
             Phone::Moves | Phone::MovesChanges if dir != new_dir => new,
@@ -825,19 +898,27 @@ pub mod tests {
         let phone = phones
             .iter_mut()
             .find(|phone| from.starts_with(&phone.folder))?;
-        let is_mute = phone.kind == Phone::Mute && from.parent().unwrap().ends_with("B");
-        phone.is_silent |= is_mute;
+        let is_mute = match phone.kind {
+            Phone::Mute => from.parent().unwrap().ends_with("B"),
+            Phone::StuckMute => !phone.renamed.is_empty(),
+            _ => false,
+        };
+        phone.is_silent |= is_mute || phone.kind == Phone::ChangesSilent;
+        let is_late = is_mute || [Phone::Late, Phone::ChangesLate].contains(&phone.kind);
         let (status, stderr) = match phone.kind {
-            Phone::NoGio | Phone::ChangesNoGio | Phone::Unsure => {
+            Phone::NoGio | Phone::ChangesNoGio | Phone::Unsure | Phone::Breaks => {
                 return Some(Err(ErrorKind::NotFound.into()));
             }
             Phone::Fixed => (256, "gio: libmtp error:  could not set object string.\n"),
-            _ if is_mute || phone.kind == Phone::Late => (256, "gio: libmtp error:  no answer.\n"),
+            _ if is_late => (256, "gio: libmtp error:  no answer.\n"),
             _ => (0, ""),
         };
         if phone.kind != Phone::Fixed {
             let to = &match phone.kind {
-                Phone::Changes | Phone::MovesChanges => name_there(to),
+                Phone::Changes
+                | Phone::MovesChanges
+                | Phone::ChangesLate
+                | Phone::ChangesSilent => name_there(to),
                 _ => to.to_owned(),
             };
             let old = from.file_name().unwrap();
@@ -927,7 +1008,7 @@ pub mod tests {
         );
         // (the first error is the one of every drive: some look for it, and take another name then)
         assert_eq!(
-            [&file, &other, &free].map(|p| make(p, || Ok(())).map_err(|e| e.kind())),
+            [&file, &other, &free].map(|p| make(p, |_| Ok(())).map_err(|e| e.kind())),
             [Err(ErrorKind::AlreadyExists), Err(ErrorKind::Other), Ok(())]
         );
     }
@@ -988,7 +1069,7 @@ pub mod tests {
         // Only something empty is removed.
         for (name, text) in [("empty?", ""), ("full?", "text")] {
             let new = phone.join(name);
-            assert!(make(&new, || fs::write(&new, text)).is_err());
+            assert!(make(&new, |new| fs::write(new, text)).is_err());
             let there = phone.join(name.replace('?', "_"));
             assert_eq!(there.exists(), !text.is_empty());
         }
@@ -1220,16 +1301,86 @@ pub mod tests {
             }
             let e = rename(&phone.join(from), &phone.join("B/y")).unwrap_err();
             let e = e.to_string().replace(phone.to_str().unwrap(), "");
-            let (old, place) = match renamed(&phone).as_slice() {
-                [(old, _)] => (old.clone(), ""),
-                [_, (hidden, _)] => (hidden.clone(), ". It is in “/B” now"),
+            let old = match renamed(&phone).as_slice() {
+                [(old, _)] | [_, (old, _)] => old.clone(),
                 names => panic!("{names:?}"),
             };
-            let now = format!(". It is called “{old}” or “y” now{place}");
+            let now = format!(". It is called “{old}” or “y” in “/B” now");
             assert!(e.ends_with(&now), "{from}, {is_dir}: {e}");
-            assert_eq!(place.is_empty(), from == "B/x");
+            assert_eq!(old == "x", from == "B/x");
             assert!(phone.join("B/y").exists());
         }
+    }
+
+    /// The old name comes back, but the phone says that it doesn't.
+    #[test]
+    fn a_name_that_came_back_is_not_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path(), Phone::ChangesLate);
+        for name in ["a", "b"] {
+            fs::write(phone.join(name), name).unwrap();
+        }
+        let e = rename(&phone.join("a"), &phone.join("c?")).unwrap_err();
+        assert_eq!(e.to_string(), "This device makes “c_” of that name");
+        // (what comes next at once goes by that)
+        let next = rename(&phone.join("b"), &phone.join("A"));
+        assert_eq!(next.unwrap_err().kind(), ErrorKind::AlreadyExists);
+        for name in ["a", "b"] {
+            assert_eq!(fs::read_to_string(phone.join(name)).unwrap(), name);
+        }
+    }
+
+    /// A phone doesn't answer any more, or makes only a part of a copy.
+    #[test]
+    fn what_is_not_sure_is_said() {
+        use Phone::*;
+        // (gvfs has tried it after `gio` then)
+        let not_found = crate::fs::ops::io_msg(&ErrorKind::NotFound.into());
+        let back = format!("{not_found}. It is called “y” or “x” in “/A” now");
+        let changed = |dir, name| {
+            let more = "this device can have made another name of";
+            format!("It is in “{dir}” now, but {more} “{name}”")
+        };
+        let part = |dir, name| format!("“{name}” in “{dir}” can be an incomplete copy of it");
+        for (kind, old, new, why) in [
+            (StuckMute, "A/x", "B/y", back),
+            (ChangesSilent, "A/x", "A/y?", changed("/A", "y?")),
+            (ChangesSilent, "A/😀", "B/😀", changed("/B", "😀")),
+            (Breaks, "A/x", "A/y", part("/A", "y")),
+            (Breaks, "A/x", "B/x", part("/B", "x")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let phone = phone(dir.path(), kind).canonicalize().unwrap();
+            for folder in ["A", "B"] {
+                fs::create_dir(phone.join(folder)).unwrap();
+            }
+            fs::write(phone.join(old), "it").unwrap();
+            let e = rename(&phone.join(old), &phone.join(new)).unwrap_err();
+            let said = e.to_string().replace(phone.to_str().unwrap(), "");
+            let eio = crate::fs::ops::io_msg(&io::Error::from_raw_os_error(libc::EIO));
+            assert_eq!(said, format!("{eio}. {why}"), "{kind:?}");
+            let both = [old, new].map(|p| phone.join(p).exists());
+            assert_eq!(both == [true; 2], kind == Breaks);
+        }
+    }
+
+    /// A link to a folder on a phone can lead to another folder by the time something is made there.
+    #[test]
+    fn new_items_come_to_the_folder_that_was_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path(), Phone::Usual);
+        let [a, b, link] = [phone.join("A"), phone.join("B"), dir.path().join("link")];
+        for folder in [&a, &b] {
+            fs::create_dir(folder).unwrap();
+        }
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let made = make(&link.join("photo.jpg"), |p| {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&b, &link).unwrap();
+            fs::write(p, "new")
+        });
+        made.unwrap();
+        assert!(a.join("photo.jpg").exists() && !b.join("photo.jpg").exists());
     }
 
     #[test]
@@ -1243,7 +1394,7 @@ pub mod tests {
         let said = || {
             let e = io::Error::from_raw_os_error(libc::EIO);
             forget(|at| at.starts_with(&phone));
-            let e = is_called(&e, "x".as_ref(), [&a, &b]).to_string();
+            let e = is_called(&e, "x".as_ref(), &[&a, &b]).to_string();
             e.replace(phone.to_str().unwrap(), "")
         };
         let both = said();
@@ -1261,9 +1412,11 @@ pub mod tests {
     fn a_name_that_gvfs_can_not_give_is_said() {
         let dir = tempfile::tempdir().unwrap();
         let phone = phone(dir.path(), Phone::ChangesNoGio);
+        let phone = phone.canonicalize().unwrap();
         fs::write(phone.join("a.txt"), "text").unwrap();
         let e = rename(&phone.join("a.txt"), &phone.join("b?")).unwrap_err();
-        let why = "This device makes “b_” of that name. It has that one now";
+        let why = "This device makes “b_” of that name. It is called “b_” in";
+        let why = format!("{why} “{}” now", phone.display());
         assert_eq!(e.to_string(), why);
         assert!(phone.join("b_").exists() && !is_free(&phone.join("B_")));
         // (or it has given it, and doesn't say so)
@@ -1298,7 +1451,7 @@ pub mod tests {
         let phone = phone(dir.path(), Phone::Usual).canonicalize().unwrap();
         let [a, new, old] = ["a", "Photo.jpg", "photo.jpg"].map(|name| phone.join(name));
         fs::write(&a, "a").unwrap();
-        make(&phone.join("b"), || Ok(())).unwrap();
+        make(&phone.join("b"), |_| Ok(())).unwrap();
         assert!(is_free(&new));
         let turn = take_turn(&[&phone], false).unwrap();
         assert_eq!(turn.len(), 1);
@@ -1307,7 +1460,7 @@ pub mod tests {
         // (it is still looking)
         let made = std::thread::spawn({
             let new = new.clone();
-            move || (make(&new, || Ok(())).is_err(), rename(&a, &new).is_err())
+            move || (make(&new, |_| Ok(())).is_err(), rename(&a, &new).is_err())
         });
         std::thread::sleep(Duration::from_millis(50));
         assert!(!made.is_finished());
@@ -1358,7 +1511,7 @@ pub mod tests {
         fs::create_dir(&phone).unwrap();
         fs::write(phone.join("x"), "x").unwrap();
         let new = phone.join("new");
-        let e = make(&new, || fs::write(&new, "new")).unwrap_err();
+        let e = make(&new, |new| fs::write(new, "new")).unwrap_err();
         let why =
             "Other windows of Cockpit can't be kept away from this device: No such file or folder";
         assert_eq!(e.to_string(), why);
@@ -1412,11 +1565,11 @@ pub mod tests {
         }
         assert!(!is_free(&short) && taken_by(&short).is_none());
         let why = "“LONGFI~1.TXT” can be the short name of “longfilename.txt” on this device. Rename it first";
-        assert_eq!(make(&short, || Ok(())).unwrap_err().to_string(), why);
+        assert_eq!(make(&short, |_| Ok(())).unwrap_err().to_string(), why);
         fs::write(phone.join("longfilename.tx+"), "text").unwrap();
         for name in ["LONGFI~1.TXT.", " longfi~1.txt . ", "LONGFI~1.TX?"] {
             assert!(!is_free(&phone.join(name)), "{name}");
-            assert!(make(&phone.join(name), || Ok(())).is_err(), "{name}");
+            assert!(make(&phone.join(name), |_| Ok(())).is_err(), "{name}");
         }
         assert_eq!(rename(&x, &short).unwrap_err().to_string(), why);
         fs::remove_file(&long).unwrap();

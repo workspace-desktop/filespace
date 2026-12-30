@@ -106,7 +106,7 @@ pub fn instantiate(template: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
     new.write(true).create_new(true);
     for _ in 0..1000 {
         let dest = unique_name(dest_dir, &name);
-        let out = match devices::make(&dest, || new.open(&dest)) {
+        let out = match devices::make(&dest, |dest| new.open(dest)) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
