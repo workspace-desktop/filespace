@@ -307,16 +307,21 @@ fn select_mounts(all: Vec<MountInfo>) -> Vec<MountInfo> {
     let mut best: HashMap<String, MountInfo> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for m in candidates {
-        // network filesystems share anonymous device numbers per mount; key them by source too
-        let key = format!(
-            "{}|{}",
-            m.dev,
-            if m.source.starts_with('/') {
-                ""
-            } else {
-                m.source.as_str()
-            }
-        );
+        let key = if m.fs_type == "btrfs" {
+            // openSUSE's kernel gives each subvolume a device number of its own
+            m.source.clone()
+        } else {
+            // network filesystems share anonymous device numbers per mount; key them by source too
+            format!(
+                "{}|{}",
+                m.dev,
+                if m.source.starts_with('/') {
+                    ""
+                } else {
+                    m.source.as_str()
+                }
+            )
+        };
         match best.get(&key) {
             Some(cur) if pref(cur) <= pref(&m) => {}
             Some(_) => {
@@ -687,6 +692,22 @@ mod tests {
                 "/run/media/u/My Stick"
             ]
         );
+    }
+
+    /// From openSUSE Leap 16.1. Its subvolumes have a device number each.
+    #[test]
+    fn btrfs_subvolumes_are_one_drive() {
+        let text = "\
+75 2 0:35 /@/.snapshots/1/snapshot / rw,relatime shared:1 - btrfs /dev/sda2 rw,subvolid=266
+100 75 0:43 /@/opt /opt rw,relatime shared:46 - btrfs /dev/sda2 rw,subvolid=263
+103 75 0:41 /@/boot/grub2/i386-pc /boot/grub2/i386-pc rw shared:48 - btrfs /dev/sda2 rw
+112 75 0:42 /@/home /home rw,relatime shared:58 - btrfs /dev/sda2 rw,subvolid=264
+130 75 0:51 / /mnt/data rw,relatime shared:60 - btrfs /dev/sdb1 rw,subvolid=5
+131 75 0:52 /photos /mnt/photos rw,relatime shared:61 - btrfs /dev/sdb1 rw,subvolid=256
+";
+        let mounts = select_mounts(parse_mountinfo(text));
+        let shown: Vec<_> = mounts.iter().map(|m| m.mount_point.as_str()).collect();
+        assert_eq!(shown, ["/", "/mnt/data"]);
     }
 
     #[test]

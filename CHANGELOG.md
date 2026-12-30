@@ -230,6 +230,8 @@ The first version for everybody.
 - For a folder, the Inspector counts the files and folders that it lists, and says how many are hidden.
 - Filter By Type (Ctrl+Shift+F) opens the list of file types. It only went to the filter box. The
   panel menu has it as well.
+- On openSUSE, a btrfs disk is one drive in the sidebar and in GoTo. Each of its subvolumes, such as
+  `/home`, `/opt` and `/srv`, was one before.
 - With the System color scheme, the small signs for folders have the color of the folder icons.
 - The usual tracker modules have the music icon, `.mod` as well. `go.mod` has the one for Go.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
