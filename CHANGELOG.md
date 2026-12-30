@@ -234,6 +234,8 @@ Filespace 1 Alpha, the first version for everybody. Not yet released.
 - The usual tracker modules have the music icon, `.mod` as well. `go.mod` has the one for Go.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.
+  It writes quotes only where the path needs them. `xdg-open` skips launchers that have some, so
+  folders opened in another program although Filespace was the default.
 - On desktops that `xdg-open` doesn't know (Workspace, Hyprland, Sway, niri, COSMIC and others),
   files open in the application for their type, or you choose one. Some used to open in the web
   browser, or in an editor for the terminal without a terminal, where nobody saw it. "Open With"
