@@ -17,6 +17,7 @@ trap 'rm -rf "$STAGE"' EXIT
 
 APPDIR="$STAGE/Filespace.AppDir"
 "$REPO/packaging/stage.sh" "$APPDIR" --bin "$BIN_DIR"
+install -m644 "$REPO/packaging/appimage/runtime-license.txt" "$APPDIR/usr/share/licenses/filespace/APPIMAGE-RUNTIME.txt"
 install -m644 "$REPO/packaging/filespace.desktop" "$REPO/packaging/filespace.svg" "$APPDIR"
 ln -s filespace.svg "$APPDIR/.DirIcon"
 
