@@ -691,6 +691,7 @@ fn compress_with(
     for source in sources {
         items.extend(look_at_all(source, cancel)?);
     }
+    let items = Rc::new(items);
     // The archive is made in a folder of its own, which on most drives only the user can change, because 7-Zip
     // opens it by its name. Where the user can't make or use such a folder, the archive has the hidden name.
     let made = make_temp_dir(dest_dir, dest_name, 0o700);
@@ -721,7 +722,7 @@ fn compress_with(
     plans.retain_mut(|plan| {
         plan.cwd = Some(parent.clone());
         if plan.tool() == "zip" {
-            plan.items = std::mem::take(&mut items);
+            plan.items = items.clone();
         }
         let is_open = plan.open_output(&archive);
         if let (false, Ok((folder, _))) = (is_open, &own) {
@@ -763,6 +764,17 @@ fn compress_with(
         running.set(running.get() + usize::from(is_empty));
         is_empty
     };
+    // (If a program has left something out, that can be gone by now, and the next one wouldn't miss it.)
+    let is_there = |item: &Vec<u8>| {
+        let now = fs::symlink_metadata(parent.join(OsStr::from_bytes(item)));
+        now.is_ok_and(|now| now.is_dir() == item.ends_with(b"/"))
+    };
+    let can_go_on = || {
+        clear()
+            && items
+                .iter()
+                .all(|item| cancel.load(Ordering::Relaxed) || is_there(item))
+    };
     let failed = |e: io::Error| {
         let why = super::ops::io_msg(&e);
         format!("“{}” could not be made: {why}", dest_name.to_string_lossy())
@@ -771,7 +783,7 @@ fn compress_with(
     let check = WriteCheck::start(folder).map_err(failed);
     // a failed attempt only ever wrote what is ours: any failure may try the next tool
     let result = check.and_then(|check| {
-        let made = run_plans(&plans, cancel, clear, || Ok(()), true)?;
+        let made = run_plans(&plans, cancel, can_go_on, || Ok(()), true)?;
         is_finished.set(true);
         let taken = || {
             let name = dest_name.to_string_lossy();
@@ -2397,7 +2409,7 @@ struct ZipList {
 fn zip_list(zip: &File) -> io::Result<Option<ZipList>> {
     let number = zip_number;
     let numbers = |mut bytes: &[u8], sizes: [usize; 6]| {
-        sizes.map(|size| zip_number(bytes.split_off(..size).unwrap_or_default()))
+        sizes.map(|size| number(bytes.split_off(..size).unwrap_or_default()))
     };
     let len = zip.metadata()?.len();
     // (all programs take the last record, but bsdtar only looks for it in the last 16 KB)
@@ -2419,7 +2431,7 @@ fn zip_list(zip: &File) -> io::Result<Option<ZipList>> {
     let is_large = place.starts_with(b"PK\x06\x07");
     if is_large {
         let large_end = list_end - 20;
-        list_end = zip_number(&place[8..16]);
+        list_end = number(&place[8..16]);
         let mut large = [0; 56];
         match zip.read_exact_at(&mut large, list_end) {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
@@ -2455,13 +2467,13 @@ fn zip_list(zip: &File) -> io::Result<Option<ZipList>> {
     }))
 }
 
-/// The names in the list of files of a zip.
+/// The names in the list of files of a zip. None if that isn't whole.
 fn zip_names(zip: &File, cancel: &AtomicBool) -> io::Result<HashSet<Vec<u8>>> {
     let mut names = HashSet::new();
     let Some(list) = zip_list(zip)? else {
         return Ok(names);
     };
-    let mut at = list.start;
+    let (mut at, mut files) = (list.start, 0);
     while at < list.end {
         if cancel.load(Ordering::Relaxed) {
             return Err(ErrorKind::Interrupted.into());
@@ -2474,6 +2486,10 @@ fn zip_names(zip: &File, cancel: &AtomicBool) -> io::Result<HashSet<Vec<u8>>> {
         let [name, more, comment] = [28, 30, 32].map(|n| zip_number(&file[n..n + 2]));
         names.insert(ZipName::read(zip, at + 46, &file[28..32])?.name);
         at += 46 + name + more + comment;
+        files += 1;
+    }
+    if at != list.end || files != list.files {
+        names.clear();
     }
     Ok(names)
 }
@@ -2919,7 +2935,7 @@ struct Plan {
     /// What it opens instead of the archive, and how that is called.
     input: Option<(PathBuf, PathBuf)>,
     /// What zip has to pack, with the names in the archive.
-    items: Vec<Vec<u8>>,
+    items: Rc<Vec<Vec<u8>>>,
     /// Whether the program has run, or still does.
     started: std::cell::Cell<bool>,
 }
@@ -2935,7 +2951,7 @@ impl Plan {
             stdout: None,
             files: Vec::new(),
             input: None,
-            items: Vec::new(),
+            items: Default::default(),
             started: Default::default(),
         }
     }
@@ -3012,7 +3028,8 @@ impl Plan {
         Ok(())
     }
     /// zip leaves out what it can't read any more since Cockpit has looked at it. And if a name has the character
-    /// 127, it changes that, and says that its list has one byte less, so most programs can't read the archive.
+    /// 127, it writes that in a way that programs can't read: where the language en_US.UTF-8 is installed, it breaks
+    /// the whole list with it, elsewhere bsdtar leaves out this file.
     fn has_all(&self, zip: &File, cancel: &AtomicBool) -> Result<(), ToolErr> {
         if self.items.is_empty() {
             return Ok(());
@@ -3022,18 +3039,19 @@ impl Plan {
             false => ToolErr::Failed(format!("zip: {}", super::ops::io_msg(&e))),
         };
         let packed = zip_names(zip, cancel).map_err(failed)?;
-        let is_odd = |item: &&Vec<u8>| item.contains(&0x7f);
-        let has_odd = self.items.iter().any(|item| is_odd(&item));
-        let is_missing = |item: &&Vec<u8>| match has_odd {
-            true => is_odd(item),
-            false => !packed.contains(*item),
+        let all = self.items.iter().chain(&packed);
+        let odd: HashSet<_> = all.filter(|name| name.contains(&0x7f)).collect();
+        let is_missing = |item: &&Vec<u8>| !packed.contains(*item);
+        let mut missing: Vec<_> = match odd.is_empty() {
+            true => self.items.iter().filter(is_missing).collect(),
+            false => odd.into_iter().collect(),
         };
-        let mut missing = self.items.iter().filter(is_missing);
-        let Some(first) = missing.next() else {
+        missing.sort();
+        let Some(first) = missing.first() else {
             return Ok(());
         };
         let name = String::from_utf8_lossy(first.strip_suffix(b"/").unwrap_or(first));
-        let more = match missing.count() {
+        let more = match missing.len() - 1 {
             0 => String::new(),
             1 => " and 1 more item".into(),
             n => format!(" and {n} more items"),
@@ -6564,12 +6582,8 @@ mod tests {
         // (not in a zip)
         let made = Command::new("mkfifo").arg(photos.join("pipe")).status();
         assert!(made.unwrap().success());
-        let compress = |zip: Option<PathBuf>| {
+        let compress_by = |tools: Tools| {
             let (sources, no) = ([d.join("note"), photos.clone()], AtomicBool::new(false));
-            let tools = Tools {
-                zip,
-                ..Default::default()
-            };
             compress_with(
                 &tools,
                 &sources,
@@ -6579,6 +6593,12 @@ mod tests {
             )
             .map(|zip| {
                 fs::remove_file(zip).unwrap();
+            })
+        };
+        let compress = |zip: Option<PathBuf>| {
+            compress_by(Tools {
+                zip,
+                ..Default::default()
             })
         };
         let lacks = |what: &str| Err(format!("zip: {what} could not be packed"));
@@ -6604,11 +6624,58 @@ mod tests {
                 "{got}"
             );
         }
+        // Nor a list that isn't whole, although what is wrong is behind all that Cockpit has seen.
+        let more = list_of(&[&all[..], &["photos/new"]].concat());
+        let nothing = lacks("“note” and 5 more items");
+        assert_eq!(compress(program(&d, "zip", &more)), Ok(()));
+        let end = "\\120\\113\\005\\006";
+        let last = more.rfind("\\120\\113\\001\\002").unwrap();
+        let (before, after) = more.split_at(last);
+        for (was, now) in [
+            // (another mark, a longer name, one more file)
+            ("\\001\\002", "\\001\\003"),
+            ("\\012\\000\\004", "\\013\\000\\004"),
+            ("\\007\\000\\007", "\\010\\000\\010"),
+            // (one byte more than it says: what zip writes if a name has the character 127)
+            (end, &format!("\\000{end}")),
+        ] {
+            assert_eq!(after.matches(was).count(), 1, "{was}");
+            let script = format!("{before}{}", after.replace(was, now));
+            assert_eq!(compress(program(&d, "zip", &script)), nothing, "{now}");
+        }
+        // (or, on some computers, one name for which bsdtar leaves out the file)
+        let odd = [&all[..], &["photos/new\x7f"]].concat();
+        assert_eq!(makes(&odd), lacks("“photos/new\x7f”"));
         // What is new since Cockpit has looked doesn't make up for what is missing, nor does something else that
         // has got the name.
         assert_eq!(makes(&[&all[..], &["photos/new"]].concat()), Ok(()));
         assert_eq!(makes(&[&all[1..], &["new"]].concat()), lacks("“note”"));
         assert_eq!(makes(&[&all[1..], &["note/"]].concat()), lacks("“note”"));
+        // The next program wouldn't miss what is gone by now.
+        let sevenz = "echo x > \"$d/used\"; for arg; do [ \"$arg\" = -- ] && break; to=$arg; done; \
+                      echo x > \"$to\"";
+        for (change, back) in [
+            ("", ""),
+            ("mv note moved", "mv moved note"),
+            ("mv note moved; mkdir note", "rmdir note; mv moved note"),
+            ("mv photos/closed moved", "mv moved photos/closed"),
+        ] {
+            let script = format!("{change}\n{}", list_of(&all[2..]));
+            let got = compress_by(Tools {
+                zip: program(&d, "zip", &script),
+                sevenz: program(&d, "7z", sevenz),
+                ..Default::default()
+            });
+            let has_run = fs::remove_file(d.join("used")).is_ok();
+            assert_eq!(has_run, change.is_empty(), "{change}");
+            match has_run {
+                true => assert_eq!(got, Ok(())),
+                false => assert_eq!(got, lacks("“note” and 1 more item"), "{change}"),
+            }
+            let mut sh = Command::new("sh");
+            let back = sh.args(["-c", back]).current_dir(&d).status();
+            assert!(back.unwrap().success());
+        }
         // (looking through a long list can be canceled)
         let list = Command::new("sh").arg("-c").arg(list_of(&all)).output();
         fs::write(d.join("list"), list.unwrap().stdout).unwrap();
@@ -6635,7 +6702,7 @@ mod tests {
             }
             fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
             fs::remove_file(photos.join("new")).unwrap();
-            // It keeps every name as it is, but one, and says that this one is fine, too.
+            // It keeps every name as it is, but those with the character 127, and says that they are fine, too.
             let odd = [
                 &b"\xc3\xa4\xc3\xb6"[..],
                 b"a\xcc\x88",
@@ -6661,7 +6728,7 @@ mod tests {
             assert_eq!(compress(Some(zip.clone())), lacks("“photos/a\x7f”"));
             // (also if there is another one that Cockpit hasn't seen)
             assert_eq!(changes("echo x > photos/new"), lacks("“photos/a\x7f”"));
-            // Then nothing is found in the archive.
+            // (or if it is new itself)
             fs::remove_file(&odd).unwrap();
             assert!(changes("echo x > \"$(printf 'photos/a\\177')\"").is_err());
             assert!(odd.exists());
