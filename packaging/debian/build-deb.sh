@@ -35,7 +35,7 @@ Section: utils
 Priority: optional
 Homepage: https://github.com/workspace-desktop/filespace
 Installed-Size: $(du -ks "$PKG/usr" | cut -f1)
-Depends: $LIBS, libegl1, libgl1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
+Depends: $LIBS, hicolor-icon-theme, libegl1, libgl1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
 Recommends: ffmpeg, libarchive-tools, libmpv2, libopenmpt0t64 | libopenmpt0, poppler-utils, 7zip | p7zip-full
 Suggests: git, unzip, zip
 Description: File manager with split panels, tabs and an Inspector for every file

@@ -4,7 +4,7 @@
 | --- | --- |
 | Arch, CachyOS | `arch/PKGBUILD` |
 | Fedora, openSUSE Tumbleweed and Leap | `fedora/filespace.spec` |
-| Ubuntu, Mint, Debian | `debian/build-deb.sh` |
+| Ubuntu, Linux Mint | `debian/build-deb.sh` |
 | NixOS | `../flake.nix` and `nix/package.nix` |
 | any other | the AppImage (`appimage/build-appimage.sh`) or the `.tar.gz` of a release |
 
@@ -21,7 +21,7 @@ All recipes and the AppImage call `stage.sh`, which puts the same files in the s
 | `/usr/share/icons/hicolor/scalable/apps/filespace.svg` | the icon |
 | `/usr/share/icons/hicolor/scalable/apps/filespace-<accent>.svg` | the icon in `blue`, `teal`, `green`, `yellow`, `orange`, `red`, `pink`, `purple` and `slate`, for a desktop that takes the one with its accent color. `scripts/accent-icons.py` writes them |
 | `/usr/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml` | what app stores show |
-| `/usr/share/licenses/filespace` | our license, and those of all crates in the program |
+| `/usr/share/licenses/filespace` | our license, and those of all crates in the program. In a `.deb` it is `/usr/share/doc/filespace` |
 
 `scripts/third-party-licenses.py` writes the licenses of the crates. It fails for a crate with
 an unknown license or without its text, and CI runs it for every change.
