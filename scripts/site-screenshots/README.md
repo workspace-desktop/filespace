@@ -3,7 +3,7 @@
 The pictures in `site/img/` are real captures of the installed program. They show a home folder
 that these scripts generate, so there is nothing personal in them.
 
-1. Build the demo home. This takes about a minute and needs Python with NumPy and Pillow,
+1. Build the demo home in a new folder. This takes about a minute and needs Python with NumPy and Pillow,
    ffmpeg, openmpt123, and the fonts Adwaita Sans and Noto Serif Display.
 
    ```sh

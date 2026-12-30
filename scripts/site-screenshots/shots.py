@@ -129,14 +129,18 @@ POINTER = {
     "palette": "600:700",
     "workspace": "560:741",
 }
-run_dir = "/run/user/1000"
+run_dir = f"/run/user/{os.getuid()}"
+xauth = [os.environ.get("XAUTHORITY"), *glob.glob(run_dir + "/.mutter-Xwaylandauth*")]
+xauth = next(filter(None, xauth), None)
+if not xauth:
+    sys.exit("No GNOME session of this user is running, or it has no Xwayland")
 env = dict(
     os.environ,
     HOME=H,
     XDG_RUNTIME_DIR=run_dir,
     DBUS_SESSION_BUS_ADDRESS=f"unix:path={run_dir}/bus",
-    DISPLAY=":0",
-    XAUTHORITY=glob.glob(run_dir + "/.mutter-Xwaylandauth*")[0],
+    DISPLAY=os.environ.get("DISPLAY", ":0"),
+    XAUTHORITY=xauth,
     XDG_CURRENT_DESKTOP="GNOME",
     XDG_SESSION_TYPE="x11",
     WINIT_X11_SCALE_FACTOR="1.33333",
