@@ -493,6 +493,11 @@ fn extract_with(
             if listed.is_damaged {
                 return Err(damaged(archive));
             }
+            if listed.has_layer {
+                let why =
+                    "the disc has two layers, and only the files of the first one would come out";
+                return Err(format!("“{display}” could not be extracted: {why}"));
+            }
             let has_more = listed.has_more;
             if has_more && matches!(kind, Kind::Disc(Image::Iso | Image::Links)) {
                 let why = "it doesn't have the size of a file of more than 4 GB";
@@ -1152,16 +1157,21 @@ fn is_twice(bytes: &[u8]) -> bool {
 /// Whether the entry of a file or folder is somewhere in there. (Each one says that it is on the first disc, and one
 /// that is empty can be nowhere on that.)
 fn has_entry(bytes: &[u8]) -> bool {
-    // (Nero hides a file of its own like that. Its name can have two bytes for each character.)
-    let hidden: [&[u8]; 2] = [b"!!MSFF", b"\0!\0!\0M\0S\0F\0F"];
-    (34..=bytes.len()).any(|end| {
-        let (entry, name) = (&bytes[end - 34..end], &bytes[end - 1..]);
+    bytes.windows(34).any(|entry| {
         let is_somewhere = number(&entry[2..]) > 0 || entry[28..32] == [1, 0, 0, 1];
-        is_somewhere
-            && is_twice(&entry[2..])
-            && is_twice(&entry[10..])
-            && !hidden.iter().any(|hidden| name.starts_with(hidden))
+        is_somewhere && is_twice(&entry[2..]) && is_twice(&entry[10..])
     })
+}
+
+/// Whether Nero has hidden a file of its own in this entry: behind the name of the second one of a folder, up to the end.
+/// (Its name can have two bytes for each character.)
+fn hides_file(entry: &[u8]) -> bool {
+    let names: [&[u8]; 2] = [
+        b"\x0e!!MSFFC5.NRI;1\0",
+        b"\x1c\0!\0!\0M\0S\0F\0F\0C\x005\0.\0N\0R\0I\0;\x001\0",
+    ];
+    entry[32..34] == [1, 1]
+        && (fields_of(entry).get(32..)).is_some_and(|name| names.contains(&name))
 }
 
 /// What the list of files in an image says.
@@ -1171,6 +1181,8 @@ struct Listed {
     /// More is on the disc. The size of a file has only 32 bits in ISO 9660, so a larger one is in several parts. But
     /// genisoimage can also leave out the other bits, and then 4 GB belong to no file.
     has_more: bool,
+    /// A second layer has a list of its own, as on large discs for the PlayStation 2. No program looks for that.
+    has_layer: bool,
     is_damaged: bool,
 }
 
@@ -1203,6 +1215,8 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
     }
     let mut folders = vec![(starts.number(&list[158..]), sizes.number(&list[166..]))];
     let end = starts.number(&iso[80..]);
+    // (it is right behind the first one)
+    let has_layer = sector(image, end)?.is_some_and(|sector| sector.starts_with(b"\x01CD001"));
     let (mut files, mut places, mut seen) = (0, vec![(end, end)], HashSet::new());
     while let Some((start, size)) = folders.pop() {
         // (at least the folder itself is in there)
@@ -1222,11 +1236,10 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
             // (the first entry of a folder is the folder itself, and the second one is that which it is in, called 1)
             let second = usize::from(sector[0]);
             is_damaged |= n == start && sector[second + 32..second + 34] != [1, 1];
-            let (mut entries, mut last) = (&sector[..], 0);
+            let mut entries = &sector[..];
             while let Some(len @ 34..) = entries.first().map(|len| usize::from(*len))
                 && let Some(entry) = entries.split_off(..len)
             {
-                last = SECTOR - entries.len() - len;
                 let start = starts.number(&entry[2..]);
                 let start = start.saturating_add(u32::from(entry[1]));
                 let mut size = number(&entry[10..]);
@@ -1237,7 +1250,10 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
                 // This length is wrong if there is another entry in there, or not all of the name. (The fields of Rock Ridge
                 // can look like an entry.)
                 let is_whole = len > 32 + usize::from(entry[32]);
-                is_damaged |= !is_whole || !has_links && has_entry(fields_of(entry));
+                let can_have = !has_links && !hides_file(entry);
+                is_damaged |= !is_whole || can_have && has_entry(fields_of(entry));
+                // (nothing can be where the disc begins)
+                is_damaged |= start == 0 && size > 0;
                 let name = entry[32..].get(..1 + usize::from(entry[32]));
                 is_damaged |= more.is_some_and(|more| name != Some(&more[..]));
                 more = name.filter(|_| entry[25] & 0x80 != 0).map(Into::into);
@@ -1254,13 +1270,9 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
                 let can_be_folder = size > 0 && size.is_multiple_of(SECTOR as u32);
                 is_damaged |= can_be_folder && is_folder(image, start, entry)?;
             }
-            // The same if they don't lead to an entry. (It can be the first one here.)
             is_blank |= entries.len() == SECTOR;
-            let behind = match has_links || entries.len() == SECTOR {
-                true => entries,
-                false => fields_of(&sector[last..]),
-            };
-            is_damaged |= has_entry(behind);
+            // Only zeros are behind the last one. Otherwise, a length is wrong, and it isn't the last one.
+            is_damaged |= entries.iter().any(|byte| *byte != 0);
         }
         is_damaged |= more.is_some();
     }
@@ -1285,6 +1297,7 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
     Ok(Listed {
         files,
         has_more,
+        has_layer,
         is_damaged,
     })
 }
@@ -1359,6 +1372,7 @@ fn is_moved_folder(image: &File, entry: &[u8], checks: &mut Checks) -> io::Resul
     let mut more;
     let mut fields = fields_of(entry);
     let (mut is_moved, mut is_link, mut has_target) = (false, false, false);
+    let mut has_mode = false;
     // (the fields can go on somewhere else, more than once)
     for _ in 0..32 {
         let mut next = None;
@@ -1390,6 +1404,7 @@ fn is_moved_folder(image: &File, entry: &[u8], checks: &mut Checks) -> io::Resul
                 b"ST" => break,
                 b"CE" => next = Some([4, 12, 20].map(|at| checks.number(&field[at..]))),
                 b"PX" => {
+                    has_mode = true;
                     is_link = number(&field[4..]) & 0o170_000 == 0o120_000;
                     for both in field[4..].as_chunks::<8>().0 {
                         checks.number(both);
@@ -1417,6 +1432,8 @@ fn is_moved_folder(image: &File, entry: &[u8], checks: &mut Checks) -> io::Resul
         let all = more.get(start..start.saturating_add(len as usize));
         fields = all.unwrap_or_default();
     }
+    // (Each entry has permissions. If they are missing, a wrong length has hidden them, and the mark of a link with them.)
+    checks.add(has_mode);
     checks.add(is_link == has_target);
     Ok(is_moved)
 }
@@ -9557,7 +9574,7 @@ mod tests {
             assert_eq!(with(2, &[far, [0; 8]].concat()), (4, false, false));
             // (other files can be inside of a large one)
             let mut large = with_room(image.clone(), 200);
-            large[entry + 2..][..8].fill(0);
+            large[entry + 2..][..8].copy_from_slice(&twice(1));
             large[entry + 10..][..8].copy_from_slice(&twice(u32::MAX << 11));
             assert_eq!(list(&large), (4, false, false), "{options}");
             // (and one can be a copy of a folder, such as an image in an image)
@@ -9783,29 +9800,35 @@ mod tests {
                 other[entry + 14..][..4].copy_from_slice(&2048_u32.to_be_bytes());
                 assert_eq!(list(&other), (14, true), "{options}, {at}");
             }
-            // Nero hides a file behind the name of the second entry.
-            for (name, is_damaged) in [
-                (&b"!!MSFFC5.NRI;1\0"[..], false),
-                (b"\0!\0!\0M\0S\0F\0F\0C\x005\0.\0N\0R\0I\0;\x001\0", false),
-                (b"!!MSFGC5.NRI;1\0", true),
+            // Nero hides a file behind the name of the second entry. Anywhere else, or with another name, it isn't Nero's.
+            let top = entry / SECTOR * SECTOR;
+            let second = top + usize::from(image[top]);
+            for (name, place, is_damaged) in [
+                (&b"!!MSFFC5.NRI;1\0"[..], second, false),
+                (
+                    b"\0!\0!\0M\0S\0F\0F\0C\x005\0.\0N\0R\0I\0;\x001\0",
+                    second,
+                    false,
+                ),
+                (b"!!MSFGC5.NRI;1\0", second, true),
+                (b"!!MSFFC5.NRI;1\0", entry, true),
             ] {
                 // (Rock Ridge has other things there)
                 if !options.starts_with('!') {
                     break;
                 }
                 let mut nero = image.clone();
-                let top = entry / SECTOR * SECTOR;
-                let (first, end) = (usize::from(image[top]), top + SECTOR);
-                let (second, more) = (top + first, 33 + name.len());
-                nero.copy_within(second + 34..end - more, second + 34 + more);
-                nero.copy_within(second + 34 + more..second + 67 + more, second + 34);
-                nero[second + 34 + 33..][..name.len()].copy_from_slice(name);
-                nero[second] += more as u8;
-                nero[second + 34 + 32] = name.len() as u8;
+                let (hidden, more) = (place + usize::from(image[place]), 33 + name.len());
+                nero.copy_within(hidden..top + SECTOR - more, hidden + more);
+                nero.copy_within(hidden + more..hidden + more + 33, hidden);
+                nero[hidden + 33..][..name.len()].copy_from_slice(name);
+                nero[place] += more as u8;
+                // (the last byte only makes the length even)
+                nero[hidden + 32] = name.len() as u8 - 1;
                 assert_eq!(
                     list(&nero),
                     (14, is_damaged),
-                    "{options}, {}",
+                    "{options}, {}, {place}",
                     name.escape_ascii()
                 );
             }
@@ -10054,10 +10077,19 @@ mod tests {
     fn one_wrong_bit_in_the_list_of_a_disc_image_is_noticed() {
         let (d, no) = (tmpdir("iso-bit"), AtomicBool::new(false));
         fs::create_dir_all(d.join("src/sub")).unwrap();
-        for name in ["a", "a longer name", "sub/b", "sub/c"] {
+        fs::create_dir(d.join("src/nero")).unwrap();
+        // (the last one is called like the file that Nero hides)
+        let names = [
+            "a",
+            "a longer name",
+            "sub/b",
+            "sub/c",
+            "nero/!!MSFFC5.NRI;1",
+        ];
+        for name in names {
             fs::write(d.join("src").join(name), name).unwrap();
         }
-        std::os::unix::fs::symlink("a", d.join("src/link")).unwrap();
+        std::os::unix::fs::symlink("a longer name", d.join("src/link")).unwrap();
         for options in ["!rockridge,!joliet", "!rockridge", "rockridge=strict"] {
             let Some(image) = image_of(&d, options) else {
                 break;
@@ -10132,6 +10164,15 @@ mod tests {
                 }
                 file.write_all_at(&image[at..=at], at as u64).unwrap();
             }
+            if options == "rockridge=strict" {
+                // One wrong length can hide all that says that this is a link: the permissions, and where it leads.
+                let mut image = image.clone();
+                let name = b"NM\x09\x01\0link";
+                let at = image.windows(name.len()).position(|field| field == name);
+                image[at.unwrap() + 2] ^= 64;
+                fs::write(&path, &image).unwrap();
+                assert!(list().unwrap().is_damaged);
+            }
             // All links would be missing without the beginning of Rock Ridge, too.
             if options == "rockridge=strict" {
                 let start = top_of(&image) + 34;
@@ -10146,6 +10187,20 @@ mod tests {
                     image[start..][..len].fill(0);
                     fs::write(&path, &image).unwrap();
                     assert!(list().is_none_or(|list| list.is_damaged), "{len}, {size}");
+                }
+            }
+            // And the place of a file can be gone, or the beginning of its entry.
+            for entry in entries_of(&image) {
+                let is_read = (entry.start / SECTOR >= joliet) == (options == "!rockridge");
+                if !is_read || number(&image[entry.start + 10..]) == 0 {
+                    continue;
+                }
+                for zeros in [2..10, 0..1, 0..3, 0..34] {
+                    let mut image = image.clone();
+                    image[entry.start..][zeros.clone()].fill(0);
+                    fs::write(&path, &image).unwrap();
+                    let is_noticed = list().is_none_or(|list| list.is_damaged);
+                    assert!(is_noticed, "{options}: {entry:?}, {zeros:?}");
                 }
             }
             // And without the sector that says where the files are.
@@ -10423,6 +10478,35 @@ mod tests {
             let got = extract_with(&only("bsdtar"), &d.join("a.iso"), &out, &no).unwrap();
             assert_eq!(files_in(&got, 9, &no).unwrap().0, 2);
             fs::remove_dir_all(&out).unwrap();
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Large discs for the PlayStation 2 have a second list where the first one says that the disc ends. Its places start there, too.
+    #[test]
+    fn a_disc_with_two_layers_is_an_error() {
+        let (d, no) = (tmpdir("disc-layers"), AtomicBool::new(false));
+        let (out, archive) = (d.join("out"), d.join("a.iso"));
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::create_dir(&out).unwrap();
+        fs::write(d.join("src/file"), "text").unwrap();
+        for options in ["!rockridge,!joliet", "!rockridge", "rockridge=strict"] {
+            let Some(mut image) = image_of(&d, options) else {
+                break;
+            };
+            let end = number(&image[16 * SECTOR + 80..]) as usize * SECTOR;
+            let second = image[16 * SECTOR..].to_vec();
+            image.resize(end + SECTOR, 0);
+            fs::write(&archive, &image).unwrap();
+            extract_with(&only("bsdtar"), &archive, &out, &no).unwrap();
+            fs::remove_dir_all(&out).unwrap();
+            fs::create_dir(&out).unwrap();
+            image.truncate(end);
+            image.extend(second);
+            fs::write(&archive, &image).unwrap();
+            let e = extract_with(&only("bsdtar"), &archive, &out, &no).unwrap_err();
+            assert!(e.contains("the disc has two layers"), "{options}: {e}");
+            assert!(names(&out).is_empty(), "{options}");
         }
         fs::remove_dir_all(&d).unwrap();
     }
