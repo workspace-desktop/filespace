@@ -5,7 +5,9 @@
 //! preceded by one of a key that no keyboard has, which egui passes on in its place among the
 //! others, and [`return_keys`] turns it into the key that was meant.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use eframe::UserEvent;
@@ -16,7 +18,9 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{
     Key as WinitKey, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey,
 };
+use winit::monitor::MonitorHandle;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
+use winit::platform::wayland::ActiveEventLoopExtWayland;
 use winit::window::WindowId;
 
 /// The keys that egui keeps, and what stands in for them.
@@ -29,19 +33,31 @@ const KEPT: [(Key, KeyCode, NamedKey, Key); 3] = [
 /// [`eframe::run_native`], which sees every key first.
 pub fn run(
     name: &str,
-    options: eframe::NativeOptions,
+    mut options: eframe::NativeOptions,
     create: eframe::AppCreator<'_>,
 ) -> eframe::Result {
     if log::set_logger(&LAST_ERROR).is_ok() {
         log::set_max_level(log::LevelFilter::Error);
     }
     let mut event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    // eframe makes a window no larger than the screen. But on Wayland winit rounds the scale up: with
+    // 125% taken for 200%, the screen seems smaller than it is. There, the window keeps its size, and
+    // the desktop says how much room there is for it.
+    let rounded_scale = Rc::new(Cell::new(false));
+    let (rounded, size) = (rounded_scale.clone(), options.viewport.inner_size);
+    options.window_builder = Some(Box::new(move |mut window| {
+        if rounded.get() {
+            window.inner_size = size;
+        }
+        window
+    }));
     let app = eframe::create_native(name, options, create, &event_loop);
     // As in `run_native`, the window is gone before the connection to the desktop.
     event_loop.run_app_on_demand(&mut Window {
         app,
         modifiers: ModifiersState::empty(),
         held: Held::default(),
+        rounded_scale,
     })?;
     match LAST_ERROR.0.lock().unwrap().take() {
         Some(error) => Err(eframe::Error::AppCreation(error.into())),
@@ -121,6 +137,8 @@ struct Window<'a> {
     app: eframe::EframeWinitApplication<'a>,
     modifiers: ModifiersState,
     held: Held,
+    /// Whether the scale of a screen is larger than 100%, and perhaps rounded up.
+    rounded_scale: Rc<Cell<bool>>,
 }
 
 impl ApplicationHandler<UserEvent> for Window<'_> {
@@ -173,7 +191,10 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.app.resumed(event_loop);
+        let scaled = |screen: MonitorHandle| screen.scale_factor() > 1.0;
+        let any = event_loop.available_monitors().any(scaled);
+        self.rounded_scale.set(event_loop.is_wayland() && any);
+        self.app.resumed(event_loop); // (makes the window)
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
