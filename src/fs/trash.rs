@@ -115,23 +115,19 @@ fn record_paths(
 /// The `.trashinfo` files in the trash folder `trash`.
 fn records_in(trash: &Path, unknown: &mut Vec<String>) -> Vec<PathBuf> {
     let folder = trash.join("info");
-    let mut out = Vec::new();
+    let mut unread = |e: io::Error| unknown.push(unreadable(&folder, &e));
     let all = match fs::read_dir(&folder) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return out,
-        all => all.map_or_else(|e| vec![Err(e)], Iterator::collect),
+        Err(e) if e.kind() == ErrorKind::NotFound => return vec![],
+        all => all.map_err(&mut unread).into_iter().flatten(),
     };
-    for item in all {
-        match item {
-            Ok(item) => out.push(item.path()),
-            Err(e) => unknown.push(unreadable(&folder, &e)),
-        }
-    }
-    out.retain(|info| {
+    // (one at a time, as there can be very many other files)
+    let all = all.filter_map(|item| item.map_err(&mut unread).ok());
+    let is_record = |info: &PathBuf| {
         // (the item of one called `...trashinfo` would be the trash folder itself)
         info.extension().is_some_and(|e| e == "trashinfo")
             && info.file_stem().is_some_and(|s| s != "." && s != "..")
-    });
-    out
+    };
+    all.map(|item| item.path()).filter(is_record).collect()
 }
 
 /// Restore `items` to their original locations. Nothing is ever overwritten: an item whose
