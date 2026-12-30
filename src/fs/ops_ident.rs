@@ -419,7 +419,7 @@ fn empty_dir(
 
 /// Open the folder `p` (not through a symlink) and return it with a path that leads to exactly
 /// this folder, whatever `p` names later.
-fn pin_dir(p: &Path) -> io::Result<(File, PathBuf)> {
+pub fn pin_dir(p: &Path) -> io::Result<(File, PathBuf)> {
     let dir = File::options()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -467,7 +467,7 @@ fn make_dirs_writable(
 /// The permissions of the open file, asked for anew on a network drive. The kernel goes by the
 /// last answer of an SMB server: a folder that was made read-only a moment ago still counts as
 /// writable, and making it writable again would do nothing.
-fn mode_now(f: &File) -> io::Result<u32> {
+pub fn mode_now(f: &File) -> io::Result<u32> {
     match ask_anew(f.as_raw_fd(), c"") {
         Ok(mode) => Ok(mode),
         Err(_) => f.metadata().map(|m| m.permissions().mode()),
@@ -889,6 +889,7 @@ fn fs_kind(p: &Path) -> Option<i64> {
             "?" => None,
             _ if kind.starts_with("fuse") => Some(FUSE_SUPER_MAGIC),
             _ if kind.starts_with("nfs") => Some(NFS_SUPER_MAGIC),
+            "vfat" => Some(0x4d44),
             _ => Some(0),
         };
     }
