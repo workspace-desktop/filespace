@@ -268,7 +268,7 @@ def main():
             users[key].append(user)
 
     for crate in built_in_crates():
-        user = f"{crate['name']} {crate['version']}"
+        user = f"{crate['name']} {crate['version']}{'' if crate['source'] else ' with our changes'}"
         wanted, texts, holders = of_crate(crate)
         if "Apache-2.0" in wanted:
             add(f"{user} ({'; '.join(holders)})" if holders else user, apache)
@@ -283,7 +283,8 @@ def main():
         textwrap.fill(
             "Filespace is available under the Apache License 2.0. It contains the following software of"
             " others, each under the license below its name. NAME VERSION is a Rust crate, and its source"
-            " code is available at https://crates.io/crates/NAME/VERSION.",
+            " code is available at https://crates.io/crates/NAME/VERSION. The ones with our changes are in"
+            " the folder vendor of https://github.com/workspace-desktop/filespace.",
             100,
         )
     )
