@@ -1648,8 +1648,10 @@ fn a_small_window_squeezes_the_panels_only_for_a_while() {
         let own = [200., 400.];
         assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
         assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
-        // Somebody who drags an edge in the small window means it.
-        sizes(&mut screen, small, vec![]);
+        // A click on an edge changes nothing, but somebody who drags it means it.
+        let clicks = [click(pos2(116., 300.)), click(pos2(436., 300.))].concat();
+        assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
+        assert_eq!(sizes(&mut screen, small, clicks), ([116., 264.], own));
         let [there, press, _] = click(pos2(436., 300.));
         let [to, _, release] = click(pos2(456., 300.));
         let own = [200., 244.];

@@ -698,14 +698,18 @@ pub fn panel_edge(ui: &Ui, theme: &Theme, panel: &str, dock: Dock, reach: [f32; 
         ui.painter().vline(line, rect.y_range(), stroke);
     }
     if let Some(to) = dragged_line(ui, &resp, pos2(line, line)) {
+        let to = if dock == Dock::Bottom { to.y } else { to.x };
         // The panel keeps this within its limits when it is drawn next.
         match dock {
-            Dock::Left => rect.max.x = to.x.max(rect.min.x),
-            Dock::Right => rect.min.x = to.x.min(rect.max.x),
-            Dock::Bottom => rect.min.y = to.y.min(rect.max.y),
+            Dock::Left => rect.max.x = to.max(rect.min.x),
+            Dock::Right => rect.min.x = to.min(rect.max.x),
+            Dock::Bottom => rect.min.y = to.min(rect.max.y),
         }
         ui.ctx().data_mut(|d| {
-            d.insert_temp(id.with("dragged"), ());
+            // (a press alone doesn't give the panel another size)
+            if (to - line).abs() > 0.1 {
+                d.insert_temp(id.with("dragged"), ());
+            }
             d.insert_persisted(id, state);
         });
         ui.ctx().request_repaint();
