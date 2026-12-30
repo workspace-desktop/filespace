@@ -164,23 +164,23 @@ for name in sys.argv[2:] or SHOTS:
         layouts={},
         folder_rules={},
     )
-    settings = tempfile.mkdtemp(prefix=f"shots-{name}-")
-    for file, content in {
-        "config.json": options | cfg,
-        "session.json": dict(layout=layout),
-        "userdata.json": user,
-    }.items():
-        with open(f"{settings}/{file}", "w") as f:
-            json.dump(content, f)
-    # The bars that show how large a folder is take their time to grow to their length.
-    pointer = POINTER.get(name, "640:20")
-    steps = f"wait:20,move:{pointer},wait:20,{steps},wait:120"
-    e = env | dict(
-        FILESPACE_CONFIG_DIR=settings,
-        FILESPACE_COMMANDS=steps,
-        FILESPACE_SCREENSHOT=f"{out}/{name}.png",
-        FILESPACE_EXIT="1",
-    )
-    start = time.time()
-    subprocess.run(["filespace"], env=e, cwd=H, timeout=75, check=True)
-    print(f"{name}: {time.time() - start:.0f} s", flush=True)
+    with tempfile.TemporaryDirectory(prefix=f"shots-{name}-") as settings:
+        for file, content in {
+            "config.json": options | cfg,
+            "session.json": dict(layout=layout),
+            "userdata.json": user,
+        }.items():
+            with open(f"{settings}/{file}", "w") as f:
+                json.dump(content, f)
+        # The bars that show how large a folder is take their time to grow to their length.
+        pointer = POINTER.get(name, "640:20")
+        steps = f"wait:20,move:{pointer},wait:20,{steps},wait:120"
+        e = env | dict(
+            FILESPACE_CONFIG_DIR=settings,
+            FILESPACE_COMMANDS=steps,
+            FILESPACE_SCREENSHOT=f"{out}/{name}.png",
+            FILESPACE_EXIT="1",
+        )
+        start = time.time()
+        subprocess.run(["filespace"], env=e, cwd=H, timeout=75, check=True)
+        print(f"{name}: {time.time() - start:.0f} s", flush=True)
