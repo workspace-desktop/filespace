@@ -2629,9 +2629,9 @@ impl CockpitApp {
     }
 
     /// Is "Go to" open? There, one press comes after the other as it does in a folder: what is typed changes the list that
-    /// Enter is for.
+    /// Enter is for. (But not in the menu for a drop, which can be over it: the next one can come right after an answer.)
     fn in_goto(&self) -> bool {
-        matches!(self.popup, Some(Popup::GoTo(_)))
+        matches!(self.popup, Some(Popup::GoTo(_))) && self.drop_menu.is_none()
     }
 
     /// Is the keyboard for a text field, or for one that a command has just opened?
@@ -3372,7 +3372,7 @@ impl eframe::App for CockpitApp {
             }
         }
         self.apply_config(&ctx);
-        let (was_open, was_in_goto) = (self.dialog_open(&ctx), self.in_goto());
+        let was_in_goto = self.in_goto();
         if ui::presses::lost(&ctx) {
             // (what is pressed next is for what this click was meant for, and not for these)
             let tab = self.ws.tab_mut();
@@ -3597,7 +3597,7 @@ impl eframe::App for CockpitApp {
         let types = ui::panel::type_search_id(self.ws.tab().id);
         let goes_on = was_in_goto && self.in_goto() || ctx.memory(|m| m.has_focus(types));
         // (nothing that comes after the key that has just closed a dialog is for the files)
-        if (was_open || self.dialog_open(&ctx)) && !goes_on {
+        if (was_in_goto || self.dialog_open(&ctx)) && !goes_on {
             ui::presses::forget(&ctx);
         }
 

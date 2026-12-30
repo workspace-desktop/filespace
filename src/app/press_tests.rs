@@ -906,6 +906,70 @@ fn the_question_of_a_job_is_not_answered_unseen() {
     }
 }
 
+/// If files are dropped twice, the second menu comes right after an answer to the first.
+#[test]
+fn the_next_menu_for_a_drop_is_not_answered_unseen() {
+    let Some(profile) = own_profile("the_next_menu_for_a_drop_is_not_answered_unseen") else {
+        return;
+    };
+    let [from, dir] = ["from", "files"].map(|name| profile.join(name));
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let mut screen = Screen::new(dir.clone());
+    screen.app.cfg.breadcrumb_popup = true;
+    let ctx = screen.ctx.clone();
+    let files = ["1.txt", "2.txt"].map(|name| from.join(name));
+    let escape = key(Key::Escape, Modifiers::NONE);
+    for (over_goto, by_key) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("over_goto: {over_goto}, by_key: {by_key}");
+        screen.app.popup = None;
+        if over_goto {
+            screen.app.run(&ctx, CommandId::GoTo);
+        }
+        (0..3).for_each(|_| drop(screen.frame(vec![])));
+        for file in &files {
+            fs::write(file, "").unwrap();
+            let action = Action::AskDrop {
+                placement: None,
+                sources: vec![file.clone()],
+                dest_dir: dir.clone(),
+                offer: None,
+                pos: Some(pos2(500., 300.)),
+            };
+            screen.app.execute(&ctx, action);
+        }
+        (0..3).for_each(|_| drop(screen.frame(vec![])));
+        let texts = screen.frame(vec![]);
+        let row = texts.iter().find(|(text, _)| text == "Move Here").unwrap();
+        let answer = match by_key {
+            true => vec![escape.clone()],
+            false => click(row.1).to_vec(),
+        };
+        // (the file that the menu is about, and which of them were moved)
+        let now = |screen: &Screen| {
+            let start = Instant::now();
+            while !screen.app.ops.jobs().iter().all(|j| j.state.is_finished()) {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let menu = screen.app.drop_menu.as_ref();
+            let menu = menu.map(|menu| menu.sources.paths()[0].clone());
+            (menu, files.each_ref().map(|file| !file.exists()))
+        };
+        screen.take(&[&answer[..], &answer].concat(), 0);
+        let expected = (Some(files[1].clone()), [!by_key, false]);
+        assert_eq!(now(&screen), expected, "{what}");
+        // by now it has been on the screen
+        screen.frame(vec![]);
+        screen.take(&answer, 0);
+        assert_eq!(now(&screen), (None, [!by_key; 2]), "{what}");
+        for file in &files {
+            let _ = fs::remove_file(dir.join(file.file_name().unwrap()));
+        }
+        assert_eq!(screen.app.popup.is_some(), over_goto, "{what}");
+    }
+}
+
 #[test]
 fn the_window_moves_only_while_the_button_is_down() {
     let Some(profile) = own_profile("the_window_moves_only_while_the_button_is_down") else {
@@ -1304,6 +1368,25 @@ fn a_key_after_those_for_a_field_is_typed_there() {
             if let Some(id) = screen.ctx.memory(|m| m.focused()) {
                 screen.ctx.memory_mut(|m| m.surrender_focus(id));
             }
+            screen.frame(vec![]);
+            screen.frame(vec![]);
+        }
+        // What comes in the same frame after the key that closes the list of types is for the files again.
+        for ends in [0, 1] {
+            screen.again = false;
+            screen.shows(&[&file]);
+            let steps = [
+                key(Key::F, ctrl | Modifiers::SHIFT),
+                vec![Event::Text("t".into())],
+                key(Key::Escape, Modifiers::NONE),
+                key(Key::L, ctrl),
+            ];
+            screen.take(&steps, ends);
+            screen.frame(vec![]);
+            let tab = screen.app.ws.tab_mut();
+            assert!(tab.location_edit.take().is_some(), "{ends}");
+            let searched = egui::Id::new(("type_search", tab.id));
+            screen.ctx.data_mut(|d| d.remove_temp::<String>(searched));
             screen.frame(vec![]);
             screen.frame(vec![]);
         }
