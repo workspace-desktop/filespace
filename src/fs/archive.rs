@@ -509,7 +509,11 @@ fn extract_with(
                 Err(e) if udf.is_some() && !cancel.load(Ordering::Relaxed) => {
                     let iso = iso_files(file, Image::Iso, cancel).map_err(failed)?;
                     let is_all = udf == Some(iso.files) && !iso.is_damaged && !iso.has_more;
-                    if !is_all || !is_playstation(file).map_err(failed)? || !clear() {
+                    if !is_all
+                        || !is_playstation(file).map_err(failed)?
+                        || !has_only_files(file, iso.files, cancel).map_err(failed)?
+                        || !clear()
+                    {
                         return Err(e);
                     }
                     run(Kind::Disc(Image::Iso), iso.files)?;
@@ -532,7 +536,8 @@ fn extract_with(
                     let why = "what bsdtar has extracted can't be deleted";
                     return Err(format!("“{display}” could not be extracted: {why}"));
                 }
-                run(Kind::Disc(Image::Udf), files)?;
+                let udf = udf_files(file).map_err(failed)?;
+                run(Kind::Disc(Image::Udf), files.max(udf.unwrap_or(0)))?;
             }
             let changed = |name| Err(format!("“{name}” changed while it was being extracted"));
             if files.is_empty() {
@@ -1034,11 +1039,14 @@ fn lists_of(image: &File) -> io::Result<Lists> {
 /// UDF starts in this sector, which has a checksum.
 fn start_of_udf(image: &File) -> io::Result<Option<[u8; SECTOR]>> {
     let start = sector(image, 256)?;
-    Ok(start.filter(|start| {
-        let (tag, sum) = (&start[..16], start[4]);
-        let expected = tag.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte));
-        tag.starts_with(&[2, 0]) && number(&tag[12..]) == 256 && expected.wrapping_sub(sum) == sum
-    }))
+    Ok(start.filter(|start| has_tag(start, 2) && number(&start[12..]) == 256))
+}
+
+/// Whether this sector of UDF says that it is one of these. (That has a checksum.)
+fn has_tag(sector: &[u8; SECTOR], kind: u16) -> bool {
+    let (tag, sum) = (&sector[..16], sector[4]);
+    let expected = tag.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte));
+    tag.starts_with(&kind.to_le_bytes()) && expected.wrapping_sub(sum) == sum
 }
 
 fn is_joliet(sector: &[u8; SECTOR]) -> bool {
@@ -1118,9 +1126,15 @@ impl Checks {
     }
 }
 
-/// Whether the file that starts in sector `n` is a whole signature or key of PGP with this size. openSUSE has put them in the
-/// place of larger files, and has only changed the first number of the size.
-fn is_signature(image: &File, n: u32, size: u32) -> io::Result<bool> {
+/// Whether the file that starts in sector `n` is a whole signature or key of PGP. openSUSE has put them in the place of larger
+/// files, and has only changed the first number of the size. The second one still has all sectors of what was there.
+fn is_signature(image: &File, n: u32, sizes: &[u8]) -> io::Result<bool> {
+    let (size, before) = (number(sizes), number(&sizes[4..]).swap_bytes());
+    // (one wrong bit isn't a new number)
+    let is_new = size < before && (size ^ before).count_ones() > 1;
+    if !is_new || !before.is_multiple_of(SECTOR as u32) {
+        return Ok(false);
+    }
     let start = sector(image, n)?;
     let text = start.as_ref().and_then(|start| start.get(..size as usize));
     Ok(text.is_some_and(|text| {
@@ -1181,7 +1195,10 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
         let top = sector(image, starts.number(&iso[158..]))?;
         is_damaged |= top.is_none_or(|top| {
             let same = fields_of(&top).iter().zip(LINKS).filter(|(a, b)| a == b);
-            top[32..34] != [1, 0] || (4..LINKS.len()).contains(&same.count())
+            // (or its beginning is gone, but not the permissions of the files)
+            let mut fields = top.windows(4);
+            let has_rest = fields.any(|field| field == b"PX\x24\x01" || field == b"PX\x2c\x01");
+            top[32..34] != [1, 0] || (4..LINKS.len()).contains(&same.count()) || has_rest
         });
     }
     let mut folders = vec![(starts.number(&list[158..]), sizes.number(&list[166..]))];
@@ -1213,7 +1230,7 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
                 let start = starts.number(&entry[2..]);
                 let start = start.saturating_add(u32::from(entry[1]));
                 let mut size = number(&entry[10..]);
-                if is_twice(&entry[10..]) || !is_signature(image, start, size)? {
+                if is_twice(&entry[10..]) || !is_signature(image, start, &entry[10..])? {
                     size = sizes.number(&entry[10..]);
                 }
                 let is_moved = has_links && is_moved_folder(image, entry, &mut fields)?;
@@ -1253,7 +1270,7 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
         let others = joliet.map(|_| iso_files(image, Image::Udf, cancel));
         is_damaged |= others
             .transpose()?
-            .is_none_or(|others| others.files != files);
+            .is_none_or(|others| others.is_damaged || others.files != files);
     }
     places.sort_unstable();
     let mut end = 0;
@@ -1298,6 +1315,30 @@ fn udf_files(image: &File) -> io::Result<Option<usize>> {
         let files = state.get(parts.checked_mul(8)?.checked_add(112)?..)?;
         (files.len() >= 4).then(|| number(files) as usize)
     }))
+}
+
+/// Whether all these files in UDF are ordinary ones. It also counts links. (Each file, link and folder has a sector that says
+/// what it is.)
+fn has_only_files(image: &File, mut files: usize, cancel: &AtomicBool) -> io::Result<bool> {
+    for n in 257.. {
+        if files == 0 {
+            return Ok(true);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let Some(sector) = sector(image, n)? else {
+            break;
+        };
+        if has_tag(&sector, 261) || has_tag(&sector, 266) {
+            match sector[27] {
+                4 => {}
+                5 => files -= 1,
+                _ => break,
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the disc says that it is for a PlayStation.
@@ -9294,8 +9335,14 @@ mod tests {
 
     /// What UDF starts with in sector 256, or another one that has these bytes.
     fn anchor(sector: [u8; 2]) -> [u8; 16] {
+        tag(2, sector)
+    }
+
+    /// How each kind of thing in UDF starts.
+    fn tag(kind: u16, sector: [u8; 2]) -> [u8; 16] {
+        let [low, high] = kind.to_le_bytes();
         let mut tag = [
-            2, 0, 3, 0, 0, 0, 1, 0, 9, 9, 200, 1, sector[0], sector[1], 0, 0,
+            low, high, 3, 0, 0, 0, 1, 0, 9, 9, 200, 1, sector[0], sector[1], 0, 0,
         ];
         tag[4] = tag.iter().fold(0, |sum: u8, byte| sum.wrapping_add(*byte));
         tag
@@ -9661,8 +9708,11 @@ mod tests {
         fs::create_dir(d.join("src")).unwrap();
         let [first, last] =
             ["BEGIN", "END"].map(|word| format!("-----{word} PGP SIGNATURE-----\n"));
-        let middle = "a".repeat(481 - first.len() - last.len());
-        fs::write(d.join("src/a"), first + &middle + &last).unwrap();
+        for (name, size) in [("a", 481), ("b", 2048)] {
+            let middle = "a".repeat(size - first.len() - last.len());
+            let text = [&first, &middle, &last].map(String::as_str).concat();
+            fs::write(d.join("src").join(name), text).unwrap();
+        }
         // (files that are empty say nothing about the second numbers, however many there are)
         for n in 10..22 {
             fs::write(d.join(format!("src/e{n}")), "").unwrap();
@@ -9690,22 +9740,40 @@ mod tests {
                         once[entry.start + place..][..4].fill(0);
                     }
                 }
-                assert_eq!(list(&once), (13, false), "{options}, {places:?}");
+                assert_eq!(list(&once), (14, false), "{options}, {places:?}");
             }
             // openSUSE's signatures have been put in the place of larger files.
-            let name = image.windows(first.len()).rposition(|name| name == first);
-            let entry = name.unwrap() - 32;
-            let with_sizes = |size: u32, other: u32| {
+            let entry_of = |file: &[u8]| {
+                let name = image.windows(file.len()).rposition(|name| name == file);
+                name.unwrap() - 32
+            };
+            let entry = entry_of(first);
+            let with_sizes_at = |entry: usize, size: u32, other: u32| {
                 let mut image = image.clone();
                 image[entry + 10..][..4].copy_from_slice(&size.to_le_bytes());
                 image[entry + 14..][..4].copy_from_slice(&other.to_be_bytes());
                 list(&image)
             };
-            assert_eq!(with_sizes(481, 2048), (13, false), "{options}");
-            assert_eq!(with_sizes(481, 8192), (13, false), "{options}");
+            let with_sizes = |size, other| with_sizes_at(entry, size, other);
+            assert_eq!(with_sizes(481, 2048), (14, false), "{options}");
+            assert_eq!(with_sizes(481, 8192), (14, false), "{options}");
+            // (not all sectors of what was there, or nothing was)
+            for other in [2047, 993, 480, 0] {
+                assert_eq!(with_sizes(481, other), (14, true), "{options}, {other}");
+            }
+            // One wrong bit is no new size, also if a whole signature is before it.
+            let second = first.iter().map(|byte| match byte {
+                b'A' | b'a' => byte + 1,
+                byte => *byte,
+            });
+            let second = entry_of(&second.collect::<Vec<_>>());
+            for (other, is_damaged) in [(10240, true), (14336, false)] {
+                let listed = with_sizes_at(second, 2048, other);
+                assert_eq!(listed, (14, is_damaged), "{options}, {other}");
+            }
             // (not all of it, more than it, and more than a sector)
             for size in [30, 480, 482, 4096] {
-                assert_eq!(with_sizes(size, 2048), (13, true), "{options}, {size}");
+                assert_eq!(with_sizes(size, 2048), (14, true), "{options}, {size}");
             }
             // (another text, and other files)
             for (at, byte) in [(0, b'_'), (481 - 27, b'_'), (480, b' ')] {
@@ -9713,7 +9781,7 @@ mod tests {
                 let start = number(&image[entry + 2..]) as usize * SECTOR;
                 other[start + at] = byte;
                 other[entry + 14..][..4].copy_from_slice(&2048_u32.to_be_bytes());
-                assert_eq!(list(&other), (13, true), "{options}, {at}");
+                assert_eq!(list(&other), (14, true), "{options}, {at}");
             }
             // Nero hides a file behind the name of the second entry.
             for (name, is_damaged) in [
@@ -9736,7 +9804,7 @@ mod tests {
                 nero[second + 34 + 32] = name.len() as u8;
                 assert_eq!(
                     list(&nero),
-                    (13, is_damaged),
+                    (14, is_damaged),
                     "{options}, {}",
                     name.escape_ascii()
                 );
@@ -9776,7 +9844,9 @@ mod tests {
             image.resize(image.len().max(300 * SECTOR), 0);
             // UDF starts here, and says where it has what it is about, and how many files.
             let udf = image.len();
-            image.resize(udf + 7 * SECTOR, 0);
+            // (and behind that, what each file and the folder is)
+            let last = udf + (7 + files) * SECTOR;
+            image.resize(last + SECTOR, 0);
             let place = |n: usize| ((udf / SECTOR + n) as u32).to_le_bytes();
             let mut set =
                 |at: usize, bytes: &[u8]| image[at..][..bytes.len()].copy_from_slice(bytes);
@@ -9801,6 +9871,11 @@ mod tests {
             let count = count + SECTOR;
             set(count + 72, &[1]);
             set(count + 120, &[files as u8]);
+            for n in 0..=files {
+                let at = udf + (7 + n) * SECTOR;
+                set(at, &tag(261, [n as u8, 0]));
+                set(at + 27, &[if n == 0 { 4 } else { 5 }]);
+            }
             let seven = program(
                 &d,
                 "7z",
@@ -9812,15 +9887,23 @@ mod tests {
             };
             // (what the first sector of UDF says of itself)
             let sum = image[256 * SECTOR + 4];
-            for (more, partitions, system, wrong) in [
-                (0, 1, b'P', 0),
-                // (on others, one of the files can be a link in UDF)
-                (0, 1, b'L', 0),
-                (1, 1, b'P', 0),
-                (0, 2, b'P', 0),
-                (0, u32::MAX, b'P', 0),
-                (0, 1, b'P', 1),
+            for (more, partitions, system, wrong, (kind, is), is_right) in [
+                (0, 1, b'P', 0, (261, 5), true),
+                (0, 1, b'P', 0, (266, 5), true),
+                // (one is a link in UDF, or nothing says what it is)
+                (0, 1, b'P', 0, (261, 12), false),
+                (0, 1, b'P', 0, (266, 12), false),
+                (0, 1, b'P', 0, (261, 4), false),
+                (0, 1, b'P', 0, (260, 5), false),
+                // (on others, that has never been seen)
+                (0, 1, b'L', 0, (261, 5), false),
+                (1, 1, b'P', 0, (261, 5), false),
+                (0, 2, b'P', 0, (261, 5), false),
+                (0, u32::MAX, b'P', 0, (261, 5), false),
+                (0, 1, b'P', 1, (261, 5), false),
             ] {
+                image[last..][..16].copy_from_slice(&tag(kind, [9, 0]));
+                image[last + 27] = is;
                 image[256 * SECTOR + 4] = sum.wrapping_add(wrong);
                 image[16 * SECTOR + 8] = system;
                 image[count + 72..][..4].copy_from_slice(&partitions.to_le_bytes());
@@ -9831,11 +9914,10 @@ mod tests {
                     Some(Image::Udf)
                 );
                 let done = extract_with(&tools, &a, &out, &no);
-                let is_right = (more, partitions, system, wrong) == (0, 1, b'P', 0);
                 assert_eq!(
                     done.is_ok(),
                     is_right,
-                    "{new:?}, {more}, {partitions}, {system}, {wrong}: {done:?}"
+                    "{new:?}, {more}, {partitions}, {system}, {wrong}, {kind}, {is}: {done:?}"
                 );
                 if let Ok(done) = done {
                     assert_eq!(files_in(&done, 9, &no).unwrap().0, files);
@@ -9954,6 +10036,14 @@ mod tests {
             change.write_all_at(&longer, 0).unwrap();
             assert_eq!(list().files, 40, "{options}");
             assert_eq!(list().is_damaged, options != "!rockridge", "{options}");
+            // (but not if the other list is damaged, even if that has as many files)
+            let other = entries_of(&image).into_iter().find(|entry| {
+                let start = number(&image[16 * SECTOR + 158..]) as usize;
+                entry.start / SECTOR > start && image[entry.start + 25] & 2 == 0
+            });
+            let at = other.unwrap().start + 10;
+            change.write_all_at(&[image[at] ^ 1], at as u64).unwrap();
+            assert!(list().is_damaged && list().files == 40, "{options}");
             fs::remove_file(d.join("image")).unwrap();
         }
         fs::remove_dir_all(&d).unwrap();
@@ -10042,7 +10132,23 @@ mod tests {
                 }
                 file.write_all_at(&image[at..=at], at as u64).unwrap();
             }
-            // All links would be missing without the sector that says where the files are.
+            // All links would be missing without the beginning of Rock Ridge, too.
+            if options == "rockridge=strict" {
+                let start = top_of(&image) + 34;
+                // (the permissions are shorter in older versions of it)
+                for (len, size) in (2..=LINKS.len()).flat_map(|len| [(len, 44), (len, 36)]) {
+                    let mut image = image.clone();
+                    for at in start..start + SECTOR - 34 {
+                        if image[at..].starts_with(b"PX\x2c\x01") {
+                            image[at + 2] = size;
+                        }
+                    }
+                    image[start..][..len].fill(0);
+                    fs::write(&path, &image).unwrap();
+                    assert!(list().is_none_or(|list| list.is_damaged), "{len}, {size}");
+                }
+            }
+            // And without the sector that says where the files are.
             for (marks, at) in [&[], UDF]
                 .iter()
                 .flat_map(|m| (0..6).map(move |at| (m, at)))
