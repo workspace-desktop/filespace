@@ -171,10 +171,15 @@ impl Cockpit {
             .label(ph::SIDEBAR_SIMPLE)
             .font_family("Phosphor")
             .text_size(px(18.))
-            .tooltip(if self.core.cfg.show_sidebar {
-                "Hide sidebar (Ctrl+B)"
-            } else {
-                "Show sidebar (Ctrl+B)"
+            .tooltip({
+                let does = match self.core.cfg.show_sidebar {
+                    true => "Hide sidebar",
+                    false => "Show sidebar",
+                };
+                match crate::ui::shortcut_text(&self.core.cfg, CommandId::ToggleSidebar) {
+                    keys if keys.is_empty() => does.to_owned(),
+                    keys => format!("{does} ({keys})"),
+                }
             })
             .on_click(cx.listener(|this, _, w, cx| this.command(CommandId::ToggleSidebar, w, cx)));
         let right = self.core.cfg.show_inspector

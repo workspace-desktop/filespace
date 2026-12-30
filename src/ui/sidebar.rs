@@ -4,7 +4,7 @@
 //! No filesystem calls happen while painting: existence / symlink checks for rows go through
 //! a small background probe cache, and eject runs on its own thread.
 
-use crate::commands::Action;
+use crate::commands::{Action, CommandId};
 use crate::model::Mount;
 use crate::ui::{
     FileDrag, Shared, Theme,
@@ -71,9 +71,13 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                     if label == "Home" {
                         let recent = crate::fs::recent::location();
                         if !sh.cfg.hidden_places.contains(&recent) {
+                            let refresh = match sh.shortcut(CommandId::Refresh) {
+                                keys if keys.is_empty() => keys,
+                                keys => format!("; refresh with {keys}"),
+                            };
                             let spec = RowSpec { icon: ph::CLOCK_COUNTER_CLOCKWISE, sys: &["document-open-recent-symbolic"], icon_color: sh.theme.text_dim,
                                 label: "Recent".into(), active: crate::fs::recent::is_recent(&current), dim: false, warn: false, link: false,
-                                tip: "Files created, modified or accessed in the last 30 days in Home. Newest 1,000; refresh with F5.".into() };
+                                tip: format!("Files created, modified or accessed in the last 30 days in Home. Newest 1,000{refresh}.") };
                             let r = row(ui, sh, &spec, Id::new("qa-recent-files"));
                             if r.clicked() || r.middle_clicked() {
                                 sh.act(Action::Navigate { tab: None, path: recent.clone(), dest: if r.middle_clicked() { crate::workspace::Destination::BackgroundTab } else { crate::workspace::Destination::CurrentTab } });

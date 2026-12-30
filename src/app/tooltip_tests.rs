@@ -428,11 +428,14 @@ fn everything_has_one_tooltip_that_says_all() {
     window.app.run(&ctx, CommandId::NextTab);
 
     // keys that another command has taken over
-    let keys = ["Ctrl+T", "Ctrl+W"].map(String::from);
+    let keys = ["Ctrl+T", "Ctrl+W", "F5"].map(String::from);
     let set = &mut window.app.cfg.keymap.overrides;
     set.insert(CommandId::NewTab, keys.into());
     window.leave();
     assert_eq!(window.rest(at), ["Close tab  (Ctrl+F4)"]);
+    let all = window.all();
+    let mut all = all.values().map(|tips| &*tips[0]);
+    assert!(all.any(|tip| tip.ends_with("Newest 1,000; refresh with Ctrl+R.")));
     for (query, found, other) in [
         ("Close Tab", ["Close Tab", "Ctrl+F4"], "Ctrl+W"),
         ("Ctrl+W", ["New Tab", "Ctrl+T"], "Close Tab"),
