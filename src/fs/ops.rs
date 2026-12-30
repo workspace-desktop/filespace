@@ -2064,15 +2064,21 @@ impl<'a> Runner<'a> {
     fn transfer_again(&mut self, src: &Path, dst: &Path, mv: bool) -> Placed {
         // A server keeps the name of a deleted file while somebody still has the file open, but
         // shows nothing there. That can last, and every try could mean to copy everything again.
-        if devices::is_free(dst) {
-            self.err(
-                src,
-                format!(
-                    "“{}” cannot be used as the name: it was deleted, but seems to be open somewhere",
-                    display_name(dst)
-                ),
-            );
-            return Placed::failed();
+        let is_there = || exists_nofollow(dst) || devices::taken_by(dst).is_some();
+        let started = Instant::now();
+        while !is_there() {
+            let is_free = devices::is_free(dst);
+            // (for a second, the system still remembers that nothing was there on a phone)
+            if is_free || started.elapsed().as_millis() > 1500 {
+                let name = display_name(dst);
+                let why = match is_free {
+                    true => "it was deleted, but seems to be open somewhere",
+                    false => "something has it that can't be read",
+                };
+                self.err(src, format!("“{name}” cannot be used as the name: {why}"));
+                return Placed::failed();
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
         self.transfer(src, dst, mv)
     }
@@ -9334,6 +9340,35 @@ pub mod tests {
         wait_with(&mut s, id, &[(ConflictChoice::Skip, false)]);
         let there = contents(&phone.join("Music"));
         assert_eq!(there, texts([("photo.jpg", "old")]));
+    }
+
+    /// (Each time, a folder from another drive would be copied again.)
+    #[test]
+    fn what_can_not_be_looked_at_is_not_tried_for_ever() {
+        let t = TempDir::new("phone-unread");
+        let phone = phone(&t.0, Phone::Usual);
+        for (name, text) in [("A/x", "new"), ("B/x", "old")] {
+            write(&phone.join(name), text);
+        }
+        let mode = |mode| fs::set_permissions(phone.join("B"), fs::Permissions::from_mode(mode));
+        // (the list has it, but nothing more is known)
+        mode(0o400).unwrap();
+        let mut s = svc();
+        let d = run(
+            &mut s,
+            OpRequest::Move {
+                sources: vec![phone.join("A/x")],
+                dest_dir: phone.join("B"),
+            },
+        );
+        mode(0o700).unwrap();
+        let errors: Vec<_> = d.status.errors.iter().map(|(_, e)| e.clone()).collect();
+        let why = "“x” cannot be used as the name: something has it that can't be read";
+        assert_eq!(errors, [why]);
+        assert_eq!(
+            read(&phone.join("A/x")) + &read(&phone.join("B/x")),
+            "newold"
+        );
     }
 
     /// That takes long if there are thousands of files.

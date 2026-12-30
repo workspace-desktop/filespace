@@ -125,7 +125,7 @@ fn forget(is_old: impl Fn(&Path) -> bool) {
 /// List the folder `dir`. gvfs also learns from that what isn't there any more.
 fn list(dir: &Path) -> io::Result<Names> {
     #[cfg(test)]
-    tests::note_list(dir);
+    tests::note_list(dir)?;
     let names = fs::read_dir(dir)?.map(|entry| {
         let name = entry?.file_name();
         Ok((key(&name), name))
@@ -464,10 +464,17 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<bool> {
     if name != old {
         rename_in(&source, old, name)?;
     }
-    let is_called = |e| Err(is_called(&e, name, [&source, &dir]));
-    let give_back = || name == old || rename_in(&source, name, old).is_ok();
+    let give_back = |e| {
+        // (gvfs finds it by its old path wherever it is, so it could get that name in the other folder)
+        forget(|at| at == source);
+        let is_here = has(&source, name).unwrap_or(false);
+        if is_here && (name == old || rename_in(&source, name, old).is_ok()) {
+            return Err(e);
+        }
+        Err(is_called(&e, name, [&source, &dir]))
+    };
     if let Err(e) = move_to(&source, &dir, name) {
-        return if give_back() { Err(e) } else { is_called(e) };
+        return give_back(e);
     }
     // (it can only have got another name if gvfs has copied it, and if there is no answer now, it was moved all the same)
     if let Ok(now) = name_of_new(&dir, name, None)
@@ -488,10 +495,8 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<bool> {
         }
         // (gvfs still finds it at its old path, too, and wouldn't put it there)
         let _ = list(&source);
-        if move_to(&dir, &source, name).is_err() {
-            return is_called(e);
-        }
-        return if give_back() { Err(e) } else { is_called(e) };
+        let _ = move_to(&dir, &source, name);
+        return give_back(e);
     }
     Ok(true)
 }
@@ -535,15 +540,21 @@ fn rename_in(dir: &Path, old: &OsStr, new: &OsStr) -> io::Result<()> {
     };
     let now = match &why {
         None => name_of_new(dir, new, Some(old)),
-        // gvfs copies a file and removes the original. It can't do that with folders.
-        Some(why) if fs::symlink_metadata(&from)?.is_dir() => return Err(io::Error::other(&**why)),
-        Some(_) => {
-            let done = by_gvfs(&from, &dir.join(new));
+        Some(why) => {
+            // gvfs copies a file and removes the original. It can't do that with folders.
+            let done = match fs::symlink_metadata(&from) {
+                Ok(m) if m.is_dir() => Err(io::Error::other(&**why)),
+                _ => by_gvfs(&from, &dir.join(new)),
+            };
             forget(|at| at == dir);
-            // (if the phone can move things, gvfs can have done it, but says that it hasn't)
+            // (either of them can have done it, but say that it hasn't)
             match done {
+                Ok(()) => taken(dir, new),
                 Err(e) if has(dir, old).unwrap_or(true) => return Err(e),
-                _ => taken(dir, new),
+                Err(e) => match taken(dir, new) {
+                    Ok(None) => return Err(e),
+                    now => now,
+                },
             }
         }
     };
@@ -650,6 +661,10 @@ pub mod tests {
         ChangesNoGio,
         /// `gio` isn't installed, and gvfs renames things, but says that it hasn't.
         Unsure,
+        /// It does everything, but gvfs says that it hasn't.
+        Late,
+        /// The same, and it doesn't answer any more after it has moved something to another folder.
+        Silent,
         /// It moves things by itself, with gvfs from 1.58 on.
         Moves,
         /// The same with an older one.
@@ -669,6 +684,7 @@ pub mod tests {
         listed: usize,
         /// Where gvfs still finds what was moved. (They are links here.)
         old_paths: Vec<PathBuf>,
+        is_silent: bool,
     }
 
     /// A folder on a phone, in the folder `dir`.
@@ -682,6 +698,7 @@ pub mod tests {
             renamed: vec![],
             listed: 0,
             old_paths: vec![],
+            is_silent: false,
         });
         folder
     }
@@ -701,7 +718,7 @@ pub mod tests {
             .unwrap()
             .listed
     }
-    pub fn note_list(p: &Path) {
+    pub fn note_list(p: &Path) -> io::Result<()> {
         let mut phones = PHONES.lock().unwrap();
         if let Some(phone) = phones.iter_mut().find(|phone| p.starts_with(&phone.folder)) {
             phone.listed += usize::from(p == phone.folder);
@@ -709,12 +726,16 @@ pub mod tests {
             for old in gone {
                 let _ = fs::remove_file(old);
             }
-            let is_full = phone.kind == Phone::Full;
+            let (is_full, is_silent) = (phone.kind == Phone::Full, phone.is_silent);
             drop(phones);
             if is_full {
                 std::thread::sleep(Duration::from_millis(200));
             }
+            if is_silent {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
         }
+        Ok(())
     }
 
     /// As the program for the stand-ins of all tests.
@@ -748,8 +769,12 @@ pub mod tests {
                 fs::rename(from, to.with_file_name(name_there(new))).unwrap();
                 return Some(Ok(()));
             }
-            Phone::Unsure => {
-                fs::rename(from, to).unwrap();
+            Phone::Unsure | Phone::Late | Phone::Silent => {
+                if fs::symlink_metadata(from).is_err() {
+                    return Some(Err(ErrorKind::NotFound.into()));
+                }
+                rename_there(from, to);
+                phone.is_silent = phone.kind == Phone::Silent && dir != new_dir;
                 return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
             }
             Phone::Stuck if dir != new_dir => {
@@ -787,9 +812,10 @@ pub mod tests {
                 return Some(Err(ErrorKind::NotFound.into()));
             }
             Phone::Fixed => (256, "gio: libmtp error:  could not set object string.\n"),
+            Phone::Late => (256, "gio: libmtp error:  no answer.\n"),
             _ => (0, ""),
         };
-        if status == 0 {
+        if phone.kind != Phone::Fixed {
             let to = &match phone.kind {
                 Phone::Changes | Phone::MovesChanges => name_there(to),
                 _ => to.to_owned(),
@@ -981,6 +1007,7 @@ pub mod tests {
             Phone::Fixed,
             Phone::Stuck,
             Phone::Unsure,
+            Phone::Late,
         ];
         let kinds = kinds.into_iter().chain([Phone::Moves, Phone::MovesOld]);
         for (kind, is_dir) in kinds.flat_map(|kind| [(kind, false), (kind, true)]) {
@@ -1099,6 +1126,34 @@ pub mod tests {
             settle();
             let left = [&a, &b].map(|dir| fs::read_dir(dir).unwrap().count());
             assert_eq!(left, [2, 0], "{kind:?}");
+        }
+    }
+
+    /// gvfs would find it by its old path, and could give it a name there that something else has.
+    #[test]
+    fn what_can_be_in_the_other_folder_gets_no_other_name() {
+        for (old, others) in [("x", vec![]), ("X", vec!["b"])] {
+            let dir = tempfile::tempdir().unwrap();
+            let phone = phone(dir.path(), Phone::Silent);
+            let [a, b] = ["A", "B"].map(|name| phone.join(name));
+            for folder in [&a, &b] {
+                fs::create_dir(folder).unwrap();
+            }
+            fs::write(a.join(old), "it").unwrap();
+            fs::write(b.join("x"), "theirs").unwrap();
+            others
+                .iter()
+                .for_each(|name| fs::write(a.join(name), "").unwrap());
+            let e = rename(&a.join(old), &b.join("B")).unwrap_err().to_string();
+            let names = renamed(&phone);
+            assert_eq!(names.len(), 1, "{names:?}");
+            assert!(
+                e.contains(&format!("It is called “{}” in “", names[0].1)),
+                "{e}"
+            );
+            assert!(e.contains("/A” or “") && e.ends_with("/B” now"), "{e}");
+            let text = |name: &str| fs::read_to_string(b.join(name)).unwrap();
+            assert_eq!([text(&names[0].1), text("x")], ["it", "theirs"]);
         }
     }
 
