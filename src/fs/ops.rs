@@ -3782,8 +3782,14 @@ pub(crate) fn remove_unfinished(p: &Path, w: File, drive: Drive) -> io::Result<(
     if still_there(p, &w, drive).is_none() {
         return Ok(());
     }
+    // (another file can look like it, but as long as both are open, each has a number of its own)
+    let (pinned, made) = (pinned?, w.metadata()?);
+    let now = pinned.metadata()?;
+    if (now.dev(), now.ino()) != (made.dev(), made.ino()) {
+        return Err(io::Error::other(ident::TAKEN));
+    }
     drop(w);
-    remove_new(p, &pinned?)
+    remove_new(p, &pinned)
 }
 
 /// Remove our own unfinished copy `out` at `tmp`. It has the permissions of the original
@@ -7784,6 +7790,13 @@ pub mod tests {
             r.remove_unfinished(&t.p("half"), file, drive);
             assert_eq!(read(&t.p("half")), "theirs", "{drive:?}");
             fs::remove_file(t.p("half")).unwrap();
+            // (also if it looks like ours)
+            let file = unfinished();
+            fs::rename(t.p("half"), t.p("ours")).unwrap();
+            write(&t.p("half"), "HALF");
+            r.remove_unfinished(&t.p("half"), file, drive);
+            assert_eq!(read(&t.p("half")), "HALF", "{drive:?}");
+            fs::remove_file(t.p("half")).unwrap();
             // (where each name has a number of its own, that tells nothing)
             let file = unfinished();
             let date = file.metadata().unwrap().modified().unwrap();
@@ -9329,7 +9342,7 @@ pub mod tests {
         let mut s = svc();
         for mv in [false, true] {
             let t = TempDir::new("phone-lists");
-            let phone = phone(&t.0, Phone::Usual);
+            let phone = phone(&t.0, Phone::Full);
             let sources: Vec<_> = (0..40).map(|n| t.p("pc").join(n.to_string())).collect();
             sources.iter().for_each(|p| write(p, "text"));
             let dest_dir = phone.clone();

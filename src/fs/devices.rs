@@ -94,6 +94,7 @@ type Names = Vec<(String, OsString)>;
 /// new has to be added.)
 #[derive(Default)]
 struct Known {
+    /// (with the time until which each of them counts)
     folders: HashMap<PathBuf, (Instant, Names)>,
     /// Goes up with each change. A list that was begun before one doesn't count any more.
     changes: u64,
@@ -104,8 +105,14 @@ fn known() -> MutexGuard<'static, Known> {
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     known
         .folders
-        .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
+        .retain(|_, (until, _)| Instant::now() < *until);
     known
+}
+
+/// How long the names in a folder are remembered. Another program or the phone itself can add something in that time,
+/// so it is only as long as it has to be for the lists to take a twentieth of the time at most.
+fn how_long(took: Duration) -> Duration {
+    (took * 20).clamp(Duration::from_millis(100), Duration::from_secs(10))
 }
 
 /// Forget what was in the folders for which `is_old` is true.
@@ -136,12 +143,13 @@ fn with_names<T>(dir: &Path, look: impl FnOnce(&Names) -> T) -> io::Result<T> {
         known.changes
     };
     // (this can take a while, and others only want to look at another drive)
+    let began = Instant::now();
     let names = list(dir)?;
+    let until = Instant::now() + how_long(began.elapsed());
     let found = look(&names);
     let mut known = known();
     if known.changes == changes {
-        let now = (Instant::now(), names);
-        known.folders.insert(dir.to_path_buf(), now);
+        known.folders.insert(dir.to_path_buf(), (until, names));
     }
     Ok(found)
 }
@@ -159,53 +167,62 @@ fn add(dir: &Path, name: &OsStr, old: Option<&OsStr>) {
 
 /// Another window is another program, which can have added something to a folder since this one has looked.
 /// So only one of them at a time looks at some folders and adds something to them, as long as it has the files
-/// that this returns. They say which one did so the last time.
-fn take_turn(dirs: &[&Path]) -> Vec<File> {
+/// that this returns. They say which one did so the last time. `is_all`: also at all other folders, because one
+/// with everything in it gets another path.
+fn take_turn(dirs: &[&Path], is_all: bool) -> io::Result<Vec<File>> {
     static ME: LazyLock<String> = LazyLock::new(|| {
         let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
         format!("{}-{}", std::process::id(), now.as_nanos())
     });
-    // (not one for each folder: there can be thousands)
-    let number = |dir: &Path| {
-        let bytes = dir.as_os_str().as_bytes().iter();
-        bytes.fold(7u32, |n, byte| n.wrapping_mul(31) + u32::from(*byte)) % 64
-    };
-    let open = |number| {
+    let take = |number| {
+        // (like gvfs, which has its folder there)
         #[cfg(not(test))]
-        let own = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let own = dirs::runtime_dir().or_else(dirs::cache_dir);
         #[cfg(test)]
         let own = Some(tests::runtime_dir());
-        let own = own.filter(|dir| dir.is_absolute());
+        #[cfg(test)]
+        let own = own.filter(|_| !dirs.iter().any(|dir| dir.ends_with("no turns")));
         let dir = own.ok_or(ErrorKind::NotFound)?.join("cockpit-phones");
         fs::create_dir_all(&dir)?;
         let mut file = File::options();
         let file = file.read(true).write(true).create(true).truncate(false);
-        let file = file.open(dir.join(format!("{number}")))?;
-        file.lock()?;
+        let mut file = file.open(dir.join(format!("{number}")))?;
+        while let Err(e) = file.lock() {
+            if e.kind() != ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        let mut last = String::new();
+        if file.read_to_string(&mut last).is_err() || last != *ME {
+            forget(|dir| turn_of(dir) == number);
+            file.set_len(0)?;
+            file.write_all_at(ME.as_bytes(), 0)?;
+        }
         Ok::<_, io::Error>(file)
     };
     // (in the same order everywhere, or two could wait for each other)
-    let mut numbers: Vec<u32> = dirs.iter().map(|dir| number(dir)).collect();
+    let mut numbers: Vec<u32> = match is_all {
+        true => (0..TURNS).collect(),
+        false => dirs.iter().map(|dir| turn_of(dir)).collect(),
+    };
     numbers.sort_unstable();
     numbers.dedup();
-    let mut turn = vec![];
-    for n in numbers {
-        let mut file = open(n);
-        let mut last = String::new();
-        let read = file.as_mut().map(|file| file.read_to_string(&mut last));
-        if read.is_ok() && last == *ME {
-            turn.extend(file);
-            continue;
-        }
-        // (without such a file, there is a new look each time)
-        forget(|dir| number(dir) == n);
-        if let Ok(file) = file {
-            let _ = file.set_len(0);
-            let _ = file.write_all_at(ME.as_bytes(), 0);
-            turn.push(file);
-        }
-    }
-    turn
+    let turn = numbers.into_iter().map(take).collect::<io::Result<_>>();
+    turn.map_err(|e| {
+        let why = super::ops::io_msg(&e);
+        io::Error::other(format!(
+            "Other windows of Cockpit can't be kept away from this device: {why}"
+        ))
+    })
+}
+
+/// (Not one file for each folder: there can be thousands.)
+const TURNS: u32 = 64;
+
+/// Which of the files of [`take_turn`] is for the folder `dir`.
+fn turn_of(dir: &Path) -> u32 {
+    let bytes = dir.as_os_str().as_bytes().iter();
+    bytes.fold(7u32, |n, byte| n.wrapping_mul(31) + u32::from(*byte)) % TURNS
 }
 
 /// What in the folder `dir` has a name that the device takes for `name`.
@@ -286,7 +303,10 @@ fn can_be_short_for((start, number, ending): (&str, &str, &str), long: &OsStr) -
 
 /// What in the folder `dir` can have `name` as its short name.
 fn long_name(dir: &Path, name: &OsStr) -> io::Result<Option<OsString>> {
-    let Some(parts) = name.to_str().and_then(parts_of_short) else {
+    // (the card leaves out what is behind it)
+    let short = name.to_string_lossy().replace(is_changed, "_");
+    let short = short.trim_start_matches(' ').trim_end_matches(['.', ' ']);
+    let Some(parts) = parts_of_short(short) else {
         return Ok(None);
     };
     look_twice(dir, |names| {
@@ -363,7 +383,7 @@ pub fn make<T>(p: &Path, make: impl FnOnce() -> io::Result<T>) -> io::Result<T> 
     let (Some(dir), Some(name)) = (dir, p.file_name()) else {
         return make();
     };
-    let _turn = take_turn(&[&dir]);
+    let _turn = take_turn(&[&dir], false)?;
     if let Some(other) = taken(&dir, name)? {
         if other == name {
             return Err(ErrorKind::AlreadyExists.into());
@@ -423,7 +443,9 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<bool> {
     else {
         return Err(io::Error::from_raw_os_error(libc::EXDEV));
     };
-    let _turn = take_turn(&[&source, &dir]);
+    // (another window can know what was in a folder that had this path before)
+    let is_folder = !fs::symlink_metadata(from).is_ok_and(|m| !m.is_dir());
+    let _turn = take_turn(&[&source, &dir], is_folder)?;
     if taken(&dir, new)?.is_some() {
         return Err(ErrorKind::AlreadyExists.into());
     }
@@ -442,22 +464,10 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<bool> {
     if name != old {
         rename_in(&source, old, name)?;
     }
-    let is_called = |e: io::Error, dir: &Path| {
-        let (why, name, dir) = (
-            super::ops::io_msg(&e),
-            name.to_string_lossy(),
-            dir.display(),
-        );
-        let now = format!("{why}. It is called “{name}” in “{dir}” now");
-        Err(io::Error::other(now))
-    };
+    let is_called = |e| Err(is_called(&e, name, [&source, &dir]));
     let give_back = || name == old || rename_in(&source, name, old).is_ok();
     if let Err(e) = move_to(&source, &dir, name) {
-        return if give_back() {
-            Err(e)
-        } else {
-            is_called(e, &source)
-        };
+        return if give_back() { Err(e) } else { is_called(e) };
     }
     // (it can only have got another name if gvfs has copied it, and if there is no answer now, it was moved all the same)
     if let Ok(now) = name_of_new(&dir, name, None)
@@ -479,15 +489,28 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<bool> {
         // (gvfs still finds it at its old path, too, and wouldn't put it there)
         let _ = list(&source);
         if move_to(&dir, &source, name).is_err() {
-            return is_called(e, &dir);
+            return is_called(e);
         }
-        return if give_back() {
-            Err(e)
-        } else {
-            is_called(e, &source)
-        };
+        return if give_back() { Err(e) } else { is_called(e) };
     }
     Ok(true)
+}
+
+/// After the error `e`, something has the name `name` in one of these folders.
+fn is_called(e: &io::Error, name: &OsStr, dirs: [&Path; 2]) -> io::Error {
+    let mut at = dirs.to_vec();
+    at.retain(|dir| has(dir, name).unwrap_or(false));
+    // (if the device doesn't answer any more, it can be in each of them)
+    if at.is_empty() {
+        at.extend(dirs);
+    }
+    let at: Vec<_> = at
+        .iter()
+        .map(|dir| format!("“{}”", dir.display()))
+        .collect();
+    let (why, name) = (super::ops::io_msg(e), name.to_string_lossy());
+    let now = format!("{why}. It is called “{name}” in {} now", at.join(" or "));
+    io::Error::other(now)
 }
 
 /// Rename `old` in the folder `dir` to `new`, which is free.
@@ -548,7 +571,14 @@ static LEFT: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 /// Move `name` from the folder `dir` to the folder `to` on the same device, where that name is free.
 fn move_to(dir: &Path, to: &Path, name: &OsStr) -> io::Result<()> {
-    by_gvfs(&dir.join(name), &to.join(name))?;
+    if let Err(e) = by_gvfs(&dir.join(name), &to.join(name)) {
+        // (if the phone can move things, gvfs can have done it, but says that it hasn't)
+        forget(|at| at == dir || at == to);
+        let is_moved = !has(dir, name).unwrap_or(true) && has(to, name).unwrap_or(false);
+        if !is_moved {
+            return Err(e);
+        }
+    }
     let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
     left.get_or_insert_default().insert(dir.to_path_buf());
     drop(left);
@@ -608,6 +638,8 @@ pub mod tests {
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum Phone {
         Usual,
+        /// It has thousands of files, and takes a while to list them.
+        Full,
         /// `gio` isn't installed.
         NoGio,
         /// It refuses to rename anything.
@@ -676,6 +708,11 @@ pub mod tests {
             let gone = phone.old_paths.extract_if(.., |old| old.starts_with(p));
             for old in gone {
                 let _ = fs::remove_file(old);
+            }
+            let is_full = phone.kind == Phone::Full;
+            drop(phones);
+            if is_full {
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
     }
@@ -874,10 +911,19 @@ pub mod tests {
         // Something else makes a file there.
         fs::write(phone.join("photo.jpg"), "text").unwrap();
         let dir = phone.canonicalize().unwrap();
-        for (seconds, free) in [(8, true), (3, false)] {
-            known().folders.get_mut(&dir).unwrap().0 -= Duration::from_secs(seconds);
+        for (seconds, free) in [(60, true), (0, false)] {
+            let until = Instant::now() + Duration::from_secs(seconds);
+            known().folders.insert(dir.clone(), (until, vec![]));
             assert_eq!(is_free(&new), free, "{seconds}");
         }
+        for (took, remembered) in [(0, 100), (4, 100), (50, 1000), (3000, 10_000)] {
+            let took = how_long(Duration::from_millis(took));
+            assert_eq!(took.as_millis(), remembered);
+        }
+        forget(|at| at == dir);
+        with_names(&dir, |_| ()).unwrap();
+        let until = known().folders.get(&dir).map(|(until, _)| *until);
+        assert!(until.is_none_or(|until| until < Instant::now() + Duration::from_secs(9)));
         // (and not at all if something has changed while the folder was listed)
         forget(|at| at == dir);
         with_names(&dir, |_| forget(|_| false)).unwrap();
@@ -929,7 +975,13 @@ pub mod tests {
     /// It has one name in both folders while it is moved, and nothing else loses that.
     #[test]
     fn a_phone_moves_something_or_it_stays() {
-        let kinds = [Phone::Usual, Phone::NoGio, Phone::Fixed, Phone::Stuck];
+        let kinds = [
+            Phone::Usual,
+            Phone::NoGio,
+            Phone::Fixed,
+            Phone::Stuck,
+            Phone::Unsure,
+        ];
         let kinds = kinds.into_iter().chain([Phone::Moves, Phone::MovesOld]);
         for (kind, is_dir) in kinds.flat_map(|kind| [(kind, false), (kind, true)]) {
             // (what else is in the old and in the new folder)
@@ -986,7 +1038,9 @@ pub mod tests {
                 let is_short = new.contains('~') && !there.is_empty();
                 let is_refused = kind == Phone::Stuck
                     || is_short
-                    || old != new && is_dir && [Phone::NoGio, Phone::Fixed].contains(&kind);
+                    || old != new
+                        && is_dir
+                        && [Phone::NoGio, Phone::Fixed, Phone::Unsure].contains(&kind);
                 assert_eq!(done.is_err(), is_refused, "{what}: {done:?}");
                 let mut after = before.clone();
                 if !is_refused {
@@ -1049,6 +1103,31 @@ pub mod tests {
     }
 
     #[test]
+    fn what_can_not_go_back_is_found_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path(), Phone::Usual).canonicalize().unwrap();
+        let [a, b] = ["A", "B"].map(|name| phone.join(name));
+        for folder in [&a, &b] {
+            fs::create_dir(folder).unwrap();
+        }
+        let said = || {
+            let e = io::Error::from_raw_os_error(libc::EIO);
+            forget(|at| at.starts_with(&phone));
+            let e = is_called(&e, "x".as_ref(), [&a, &b]).to_string();
+            e.replace(phone.to_str().unwrap(), "")
+        };
+        let both = said();
+        assert!(both.ends_with(". It is called “x” in “/A” or “/B” now"));
+        for (folder, name) in [(&a, "/A"), (&b, "/B")] {
+            fs::write(folder.join("x"), "x").unwrap();
+            assert_eq!(said(), both.replace("“/A” or “/B”", &format!("“{name}”")));
+            fs::remove_file(folder.join("x")).unwrap();
+        }
+        fs::remove_dir(&b).unwrap();
+        assert_eq!(said(), both);
+    }
+
+    #[test]
     fn a_name_that_gvfs_can_not_give_is_said() {
         let dir = tempfile::tempdir().unwrap();
         let phone = phone(dir.path(), Phone::ChangesNoGio);
@@ -1091,7 +1170,7 @@ pub mod tests {
         fs::write(&a, "a").unwrap();
         make(&phone.join("b"), || Ok(())).unwrap();
         assert!(is_free(&new));
-        let turn = take_turn(&[&phone]);
+        let turn = take_turn(&[&phone], false).unwrap();
         assert_eq!(turn.len(), 1);
         fs::write(&old, "old").unwrap();
         turn[0].write_all_at(b"another", 0).unwrap();
@@ -1108,11 +1187,53 @@ pub mod tests {
         // (two folders at a time, in any order)
         let [a, b] = ["A", "B"].map(|name| phone.join(name));
         std::thread::scope(|scope| {
+            scope.spawn(|| (0..20).for_each(|_| drop(take_turn(&[&b], true))));
             for dirs in [[&a, &b], [&b, &a], [&a, &a]] {
-                scope
-                    .spawn(move || (0..200).for_each(|_| drop(take_turn(&dirs.map(|dir| &**dir)))));
+                scope.spawn(move || {
+                    (0..200).for_each(|_| drop(take_turn(&dirs.map(|dir| &**dir), false)))
+                });
             }
         });
+    }
+
+    /// What another window knows about the folders in it isn't right any more.
+    #[test]
+    fn a_folder_only_gets_another_path_if_no_window_looks_at_any() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path(), Phone::Usual).canonicalize().unwrap();
+        fs::create_dir(phone.join("Music")).unwrap();
+        fs::write(phone.join("x"), "x").unwrap();
+        // (one that has nothing to do with the folder that both are in)
+        let mut others = (0..).map(|n| phone.join(format!("Music/{n}")));
+        let other = others.find(|p| turn_of(p) != turn_of(&phone)).unwrap();
+        let turn = take_turn(&[&other], false).unwrap();
+        assert!(rename(&phone.join("x"), &phone.join("y")).unwrap());
+        let renamed = std::thread::spawn({
+            let [from, to] = ["Music", "Old"].map(|name| phone.join(name));
+            move || rename(&from, &to).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!renamed.is_finished() && phone.join("Music").exists());
+        turn[0].write_all_at(b"another", 0).unwrap();
+        drop(turn);
+        assert!(renamed.join().unwrap() && phone.join("Old").exists());
+        assert_eq!(take_turn(&[], true).unwrap().len(), TURNS as usize);
+    }
+
+    /// Two of them could make the same thing there otherwise.
+    #[test]
+    fn nothing_is_made_if_other_windows_can_not_be_kept_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path(), Phone::Usual).join("no turns");
+        fs::create_dir(&phone).unwrap();
+        fs::write(phone.join("x"), "x").unwrap();
+        let new = phone.join("new");
+        let e = make(&new, || fs::write(&new, "new")).unwrap_err();
+        let why =
+            "Other windows of Cockpit can't be kept away from this device: No such file or folder";
+        assert_eq!(e.to_string(), why);
+        assert_eq!(rename(&phone.join("x"), &new).unwrap_err().to_string(), why);
+        assert!(phone.join("x").exists() && !new.exists());
     }
 
     #[test]
@@ -1162,6 +1283,11 @@ pub mod tests {
         assert!(!is_free(&short) && taken_by(&short).is_none());
         let why = "“LONGFI~1.TXT” can be the short name of “longfilename.txt” on this device. Rename it first";
         assert_eq!(make(&short, || Ok(())).unwrap_err().to_string(), why);
+        fs::write(phone.join("longfilename.tx+"), "text").unwrap();
+        for name in ["LONGFI~1.TXT.", " longfi~1.txt . ", "LONGFI~1.TX?"] {
+            assert!(!is_free(&phone.join(name)), "{name}");
+            assert!(make(&phone.join(name), || Ok(())).is_err(), "{name}");
+        }
         assert_eq!(rename(&x, &short).unwrap_err().to_string(), why);
         fs::remove_file(&long).unwrap();
         assert!(rename(&x, &short).unwrap());
