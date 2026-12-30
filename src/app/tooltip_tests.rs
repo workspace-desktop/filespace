@@ -126,9 +126,20 @@ impl Window {
 
     fn check(&mut self, what: &str) {
         self.leave();
-        for _ in 0..20 {
+        // (what is in the folders comes from other threads)
+        let (start, mut same) = (Instant::now(), 0);
+        while same < 20 {
+            let before = [&self.cut, &self.whole].map(Clone::clone);
             std::thread::sleep(Duration::from_millis(5));
             self.frame(0.05, None);
+            let mut all = self.cut.iter().chain(&self.whole);
+            let has_name = all.any(|(text, _)| text.contains(&LONG[..9]));
+            let is_ready = has_name || what == "CommandPalette";
+            same = match is_ready && before == [&self.cut, &self.whole].map(Clone::clone) {
+                true => same + 1,
+                false => 0,
+            };
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
         }
         // each item has one tooltip
         self.ctx.memory_mut(|m| m.set_everything_is_visible(true));
@@ -157,10 +168,10 @@ impl Window {
         for (text, at) in whole {
             self.leave();
             let tips = self.rest(at.center());
+            // (a card has the one of its name everywhere, and a name the one of its path)
             let is_other = |tip: &String| {
-                // (a card has the one of its name everywhere)
-                *tip == text
-                    || what != "Grid" && cut.iter().any(|(cut, _)| tip.starts_with(&start(cut)))
+                let of_another = cut.iter().any(|(cut, _)| tip.starts_with(&start(cut)));
+                *tip == text || of_another && what != "Grid" && !tip.ends_with(&text)
             };
             assert!(
                 !tips.iter().any(is_other),
