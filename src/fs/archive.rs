@@ -36,6 +36,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, Per
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -452,7 +453,7 @@ fn extract_with(
                         "“{display}” could not be extracted: only {count} of its {all} files came out"
                     )),
                     _ if cancel.load(Ordering::Relaxed) => Err(CANCELED.into()),
-                    _ => Ok(()),
+                    count => count.map(|_| ()).map_err(failed),
                 },
             };
             // (everything in this hidden folder is Cockpit's own, whoever has put it there)
@@ -498,7 +499,27 @@ fn extract_with(
                 return Err(format!("“{display}” could not be extracted: {why}"));
             }
             let check = WriteCheck::start(&out).map_err(failed)?;
-            run(kind, listed.files)?;
+            match run(kind, listed.files) {
+                // 7-Zip can't read each UDF, such as that of games for the PlayStation 2. But ISO 9660 can have all of
+                // its files, too. (If it has only one, that can be a note that UDF is needed.)
+                Err(e) if kind == Kind::Disc(Image::Udf) && !cancel.load(Ordering::Relaxed) => {
+                    let iso = iso_files(file, Image::Iso, cancel).map_err(failed)?;
+                    let is_all = iso.files > 1
+                        && !iso.is_damaged
+                        && !iso.has_more
+                        && udf_files(file).map_err(failed)? == Some(iso.files);
+                    if !is_all
+                        || clear().is_err()
+                        || files_in(&out, 1, cancel).map_err(failed)?.0 > 0
+                    {
+                        return Err(e);
+                    }
+                    run(Kind::Disc(Image::Iso), iso.files)?;
+                }
+                extracted => {
+                    extracted?;
+                }
+            }
             if has_more && kind == Kind::Disc(Image::UdfAndLinks) {
                 let count = || files_in(&out, usize::MAX, cancel).map_err(failed);
                 let (files, has_links) = count()?;
@@ -1082,8 +1103,21 @@ impl Checks {
 
     /// A number that is there a second time, with its bytes the other way round.
     fn number(&mut self, bytes: &[u8]) -> u32 {
-        self.add(is_twice(bytes));
+        // (zeros don't tell whether a program writes both of them)
+        if bytes[..8] != [0; 8] {
+            self.add(is_twice(bytes));
+        }
         number(bytes)
+    }
+
+    /// The same for the size of a file. openSUSE has put signatures in the place of larger files, and has only changed the
+    /// first number. (A wrong bit can look like that, but then it is the only one that is different.)
+    fn size(&mut self, bytes: &[u8]) -> u32 {
+        let [size, other] = [number(bytes), number(&bytes[4..]).swap_bytes()];
+        if size < other && (size ^ other).count_ones() > 1 && size > 0 {
+            return size;
+        }
+        self.number(bytes)
     }
 
     /// (Some programs always write the second one of two numbers wrong, for example.)
@@ -1096,11 +1130,19 @@ fn is_twice(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && number(bytes) == number(&bytes[4..]).swap_bytes()
 }
 
-/// Whether the entry of a file or folder is somewhere in there.
+/// Whether the entry of a file or folder is somewhere in there. (Each one says that it is on the first disc, and one
+/// that is empty can be nowhere on that.)
 fn has_entry(bytes: &[u8]) -> bool {
-    bytes
-        .windows(34)
-        .any(|bytes| number(&bytes[2..]) > 0 && is_twice(&bytes[2..]) && is_twice(&bytes[10..]))
+    // (Nero hides a file of its own like that. Its name can have two bytes for each character.)
+    let hidden: [&[u8]; 2] = [b"!!MSFF", b"\0!\0!\0M\0S\0F\0F"];
+    (34..=bytes.len()).any(|end| {
+        let (entry, name) = (&bytes[end - 34..end], &bytes[end - 1..]);
+        let is_somewhere = number(&entry[2..]) > 0 || entry[28..32] == [1, 0, 0, 1];
+        is_somewhere
+            && is_twice(&entry[2..])
+            && is_twice(&entry[10..])
+            && !hidden.iter().any(|hidden| name.starts_with(hidden))
+    })
 }
 
 /// What the list of files in an image says.
@@ -1126,20 +1168,25 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
     let list = joliet.unwrap_or(iso);
     let has_links = matches!(kind, Image::Links | Image::UdfAndLinks);
     let sectors = |size: u32| size.div_ceil(SECTOR as u32);
-    // (those of Rock Ridge on their own)
-    let (mut checks, mut fields, mut is_damaged) = (Checks::default(), Checks::default(), false);
+    // (Each kind on its own: the places, the sizes, and what Rock Ridge has.)
+    let [mut starts, mut sizes, mut fields] = <[Checks; 3]>::default();
+    let mut is_damaged = false;
     if !has_links {
         // If its top folder isn't there, or one of these is wrong, all links and names of Rock Ridge would be missing.
-        let top = sector(image, checks.number(&iso[158..]))?;
+        let top = sector(image, starts.number(&iso[158..]))?;
         is_damaged |= top.is_none_or(|top| {
             let same = fields_of(&top).iter().zip(LINKS).filter(|(a, b)| a == b);
             top[32..34] != [1, 0] || (4..LINKS.len()).contains(&same.count())
         });
     }
-    let mut folders = vec![(checks.number(&list[158..]), checks.number(&list[166..]))];
-    let end = checks.number(&iso[80..]);
+    let mut folders = vec![(starts.number(&list[158..]), sizes.number(&list[166..]))];
+    let end = starts.number(&iso[80..]);
     let (mut files, mut places, mut seen) = (0, vec![(end, end)], HashSet::new());
     while let Some((start, size)) = folders.pop() {
+        // (at least the folder itself is in there)
+        is_damaged |= size == 0;
+        // The name of a file whose other parts have to come next.
+        let mut more: Option<Vec<u8>> = None;
         for n in start..start.saturating_add(sectors(size)) {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ErrorKind::Interrupted.into());
@@ -1150,20 +1197,24 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
             let Some(sector) = sector(image, n)? else {
                 break;
             };
-            // (the first entries of a folder are the folder itself, called 0, and the one that it is in)
-            is_damaged |= n == start && sector[32..34] != [1, 0];
+            // (the first entry of a folder is the folder itself, and the second one is that which it is in, called 1)
+            let second = usize::from(sector[0]);
+            is_damaged |= n == start && sector[second + 32..second + 34] != [1, 1];
             let (mut entries, mut last) = (&sector[..], 0);
             while let Some(len @ 34..) = entries.first().map(|len| usize::from(*len))
                 && let Some(entry) = entries.split_off(..len)
             {
                 last = SECTOR - entries.len() - len;
-                let (start, size) = (checks.number(&entry[2..]), checks.number(&entry[10..]));
+                let (start, size) = (starts.number(&entry[2..]), sizes.size(&entry[10..]));
                 let start = start.saturating_add(u32::from(entry[1]));
                 let is_moved = has_links && is_moved_folder(image, entry, &mut fields)?;
                 // This length is wrong if there is another entry in there, or not all of the name. (The fields of Rock Ridge
                 // can look like an entry.)
                 let is_whole = len > 32 + usize::from(entry[32]);
-                checks.add(is_whole && (has_links || !has_entry(fields_of(entry))));
+                is_damaged |= !is_whole || !has_links && has_entry(fields_of(entry));
+                let name = entry[32..].get(..1 + usize::from(entry[32]));
+                is_damaged |= more.is_some_and(|more| name != Some(&more[..]));
+                more = name.filter(|_| entry[25] & 0x80 != 0).map(Into::into);
                 if entry[25] & 2 != 0 {
                     folders.push((start, size));
                     continue;
@@ -1175,17 +1226,16 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
                 }
                 // One wrong bit makes a file of a folder, and nobody would miss what is in that.
                 let can_be_folder = size > 0 && size % SECTOR as u32 == 0;
-                is_damaged |= can_be_folder && is_folder(image, start)?;
+                is_damaged |= can_be_folder && is_folder(image, start, entry)?;
             }
-            // The same if they don't lead to an entry.
-            let behind = match has_links {
+            // The same if they don't lead to an entry. (It can be the first one here.)
+            let behind = match has_links || entries.len() == SECTOR {
                 true => entries,
                 false => fields_of(&sector[last..]),
             };
-            if has_entry(behind) {
-                checks.add(false);
-            }
+            is_damaged |= has_entry(behind);
         }
+        is_damaged |= more.is_some();
     }
     places.sort_unstable();
     let mut end = 0;
@@ -1196,17 +1246,46 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
         // ever just as large. (Something small can be behind the last file.)
         between >> 21 > 0 && between % (1 << 21) < 1024
     });
+    is_damaged |= [starts, sizes, fields].iter().any(Checks::is_damaged);
     Ok(Listed {
         files,
         has_more,
-        is_damaged: is_damaged || checks.is_damaged() || fields.is_damaged(),
+        is_damaged,
     })
 }
 
-/// Whether a folder is in sector `n`. The first entry of that is the folder itself, called 0.
-fn is_folder(image: &File, n: u32) -> io::Result<bool> {
+/// How many files UDF has, if it says so.
+fn udf_files(image: &File) -> io::Result<Option<usize>> {
+    // The last one of its descriptors with this number that is where `bytes` say. (After the one with 8, there are no more.)
+    let find = |kind: u8, bytes: &[u8]| {
+        let (size, start) = (number(bytes), number(&bytes[4..]));
+        let mut found = None;
+        for n in start..start.saturating_add(size.div_ceil(SECTOR as u32).min(64)) {
+            match sector(image, n)? {
+                Some(sector) if sector.starts_with(&[kind, 0]) => found = Some(sector),
+                Some(sector) if !sector.starts_with(&[8, 0]) => {}
+                _ => break,
+            }
+        }
+        Ok::<_, io::Error>(found)
+    };
+    let Some(start) = sector(image, 256)? else {
+        return Ok(None);
+    };
+    let volume = find(6, &start[16..])?;
+    let state = volume.map(|volume| find(9, &volume[432..])).transpose()?;
+    // (behind two numbers for each part of the disc, and the name of the program)
+    Ok(state.flatten().and_then(|state| {
+        let parts = number(&state[72..]) as usize;
+        let files = state.get(parts.checked_mul(8)?.checked_add(112)?..)?;
+        (files.len() >= 4).then(|| number(files) as usize)
+    }))
+}
+
+/// Whether what this entry has in sector `n` is a folder. The first entry of that is the folder itself.
+fn is_folder(image: &File, n: u32, entry: &[u8]) -> io::Result<bool> {
     let first = sector(image, n)?;
-    Ok(first.is_some_and(|first| number(&first[2..]) == n && first[32..34] == [1, 0]))
+    Ok(first.is_some_and(|first| first[2..18] == entry[2..18] && first[25] & 2 != 0))
 }
 
 /// Looks at the fields of Rock Ridge in an entry, and says whether it isn't a file, but stands for a folder that is
@@ -1277,22 +1356,50 @@ fn is_moved_folder(image: &File, entry: &[u8], checks: &mut Checks) -> io::Resul
     Ok(is_moved)
 }
 
-/// How many files and links are in the folder `out`, and whether there is a link. It stops at `most`.
+/// How many files and links are in the folder `out`, which is Cockpit's own, and whether there is a link. It stops at
+/// `most`.
 fn files_in(out: &Path, most: usize, cancel: &AtomicBool) -> io::Result<(usize, bool)> {
     let (mut files, mut has_links) = (0, false);
     // (`out` itself is a link to an open folder)
-    for item in walkdir::WalkDir::new(out).min_depth(1) {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(ErrorKind::Interrupted.into());
+    let (mut folders, mut closed) = (vec![(None, out.to_path_buf())], vec![]);
+    let mut count = || {
+        while let Some((mut open, mut folder)) = folders.pop() {
+            // (A path can't have more than 4096 bytes, but bsdtar makes folders that are deeper.)
+            if folder.as_os_str().len() > 3000 {
+                let (dir, inside) = super::ops_ident::pin_dir(&folder)?;
+                (open, folder) = (Some(Rc::new(dir)), inside);
+            }
+            // A folder can have been packed without the permission to look into it. It gets that for a moment.
+            let mode = fs::metadata(&folder)?.mode();
+            let more = fs::Permissions::from_mode(mode | 0o500);
+            if mode & 0o500 != 0o500 && fs::set_permissions(&folder, more).is_ok() {
+                closed.push((open.clone(), folder.clone(), mode));
+            }
+            for item in fs::read_dir(&folder)? {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                let item = item?;
+                let kind = item.file_type()?;
+                if kind.is_dir() {
+                    folders.push((open.clone(), item.path()));
+                    continue;
+                }
+                files += 1;
+                has_links |= kind.is_symlink();
+                if files == most {
+                    return Ok(());
+                }
+            }
         }
-        let kind = item?.file_type();
-        files += usize::from(!kind.is_dir());
-        has_links |= kind.is_symlink();
-        if files == most {
-            break;
-        }
+        Ok(())
+    };
+    let counted: io::Result<()> = count();
+    // (those that are in others first)
+    for (_open, folder, mode) in closed.into_iter().rev() {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode))?;
     }
-    Ok((files, has_links))
+    counted.map(|()| (files, has_links))
 }
 
 /// What this program extracts, if that is a RAR or a zip. (bsdtar takes the first for a RAR, too, unless it is also
@@ -6794,7 +6901,7 @@ mod tests {
             Ok::<_, String>(contents)
         };
         let fewer = "“a.zip” could not be extracted: only 1 of its 2 files came out";
-        let one = program(&d, "bsdtar", "mkdir -p x/y; echo x > x/y/x");
+        let one = program(&d, "bsdtar", "mkdir -p x/y; echo x > x/y/x; chmod 0 x");
         let two = program(&d, "unzip", "mkdir x; echo 0 > x/0; ln -s 0 x/1");
         for (tools, right) in [
             (only("bsdtar"), None),
@@ -6842,12 +6949,29 @@ mod tests {
         for name in ["x/y/0", "x/1", "x/2"] {
             fs::write(d.join(name), "").unwrap();
         }
+        // (without the permission to look into the folders)
+        let mode = |path: &str| fs::metadata(d.join(path)).unwrap().mode() & 0o777;
+        for (path, mode) in [("x/y", 0o100), ("x", 0o000)] {
+            fs::set_permissions(d.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        }
         let x = d.join("x");
         assert_eq!(
             [3, 4, 2].map(|most| files_in(&x, most, &no).unwrap().0),
             [3, 3, 2]
         );
         assert!(files_in(&x, 3, &AtomicBool::new(true)).is_err());
+        assert_eq!(mode("x"), 0o000);
+        fs::set_permissions(&x, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(mode("x/y"), 0o100);
+        fs::set_permissions(x.join("y"), fs::Permissions::from_mode(0o700)).unwrap();
+        // (the path of this one is too long to open it)
+        let deep: PathBuf = std::iter::repeat_n("a".repeat(250), 9).collect();
+        for folder in ["x", "rest"] {
+            fs::create_dir_all(d.join(folder).join(&deep)).unwrap();
+        }
+        fs::write(d.join("rest").join(&deep).join("3"), "").unwrap();
+        fs::rename(d.join("rest"), x.join(&deep).join("rest")).unwrap();
+        assert_eq!(files_in(&x, 9, &no).unwrap(), (4, false));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -9339,9 +9463,7 @@ mod tests {
                 list(&image)
             };
             assert_eq!(with(25, &[0]), (4, false, false));
-            for is_part in [4, 128] {
-                assert_eq!(with(25, &[is_part]), (3, false, false));
-            }
+            assert_eq!(with(25, &[4]), (3, false, false));
             // (without a size, its place says nothing)
             let far = twice((1 << 21) + number(&image[16 * SECTOR + 80..]));
             assert_eq!(with(2, &far), (4, true, false), "{options}");
@@ -9387,6 +9509,14 @@ mod tests {
             let mut no_folder = image.clone();
             no_folder[entry + 25] = 0;
             assert!(list(&no_folder).2, "{options}");
+            // (what is in a file can look a bit like a folder)
+            let mut alike = no_folder;
+            alike[number(&image[entry + 2..]) as usize * SECTOR + 25] = 0;
+            assert!(!list(&alike).2, "{options}");
+            // Even an empty folder has a size.
+            let mut empty = image.clone();
+            empty[entry + 10..][..8].fill(0);
+            assert!(list(&empty).2, "{options}");
             let mut behind = image.clone();
             behind[entry + 1] = 1;
             let start = twice(number(&image[entry + 2..]) - 1);
@@ -9435,6 +9565,297 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A file of more than 4 GB is in several parts, with an entry for each. If one says so by mistake, bsdtar puts the next
+    /// file behind it.
+    #[test]
+    fn the_parts_of_a_large_file_on_a_disc_have_the_same_name() {
+        let (d, no) = (tmpdir("iso-parts"), AtomicBool::new(false));
+        fs::create_dir(d.join("src")).unwrap();
+        for name in ["1", "2", "3"] {
+            fs::write(d.join("src").join(name), name).unwrap();
+        }
+        for (options, name) in [
+            ("!rockridge,!joliet", &b"\x042.;1"[..]),
+            ("rockridge=strict", b"\x042.;1"),
+            ("!rockridge", b"\x02\x002"),
+        ] {
+            let Some(image) = image_of(&d, options) else {
+                break;
+            };
+            let at = image.windows(name.len()).rposition(|bytes| bytes == name);
+            let second = at.unwrap() - 32;
+            let first = second - usize::from(image[second]);
+            let third = second + usize::from(image[second]);
+            let digit = 32 + name.iter().position(|byte| *byte == b'2').unwrap();
+            for (parts, is_same, want) in [
+                (&[first][..], false, (2, true)),
+                (&[first], true, (2, false)),
+                (&[first, second], true, (1, true)),
+                (&[third], false, (2, true)),
+            ] {
+                let mut image = image.clone();
+                for part in parts {
+                    image[part + 25] |= 0x80;
+                }
+                if is_same {
+                    image[second + digit] = b'1';
+                }
+                fs::write(d.join("image"), image).unwrap();
+                let file = File::open(d.join("image")).unwrap();
+                let kind = disc_image(&file).unwrap().unwrap();
+                let listed = iso_files(&file, kind, &no).unwrap();
+                assert_eq!(
+                    (listed.files, listed.is_damaged),
+                    want,
+                    "{options}, {parts:?}"
+                );
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Not all programs do what ISO 9660 says, but other ones can read what they have made.
+    #[test]
+    fn a_disc_image_by_an_odd_program_is_whole() {
+        let (d, no) = (tmpdir("iso-odd"), AtomicBool::new(false));
+        fs::create_dir(d.join("src")).unwrap();
+        fs::write(d.join("src/a"), [b'a'; 481]).unwrap();
+        // (files that are empty say nothing about the second numbers, however many there are)
+        for n in 10..22 {
+            fs::write(d.join(format!("src/e{n}")), "").unwrap();
+        }
+        for (options, first) in [
+            ("!rockridge,!joliet", &b"\x04A.;1"[..]),
+            ("!rockridge", b"\x02\0a"),
+            ("rockridge=strict", b"\x04A.;1"),
+        ] {
+            let Some(image) = image_of(&d, options) else {
+                break;
+            };
+            let list = |image: &[u8]| {
+                fs::write(d.join("image"), image).unwrap();
+                let file = File::open(d.join("image")).unwrap();
+                let kind = disc_image(&file).unwrap().unwrap();
+                let listed = iso_files(&file, kind, &no).unwrap();
+                (listed.files, listed.is_damaged)
+            };
+            // One leaves out the second one of the numbers that should be there twice, in one or both places.
+            for places in [&[6, 14][..], &[6], &[14]] {
+                let mut once = image.clone();
+                for entry in entries_of(&image) {
+                    for place in places {
+                        once[entry.start + place..][..4].fill(0);
+                    }
+                }
+                assert_eq!(list(&once), (13, false), "{options}, {places:?}");
+            }
+            // openSUSE's signatures have been put in the place of larger files.
+            let name = image.windows(first.len()).rposition(|name| name == first);
+            let entry = name.unwrap() - 32;
+            let with_other = |size: u32| {
+                let mut image = image.clone();
+                image[entry + 14..][..4].copy_from_slice(&size.to_be_bytes());
+                list(&image)
+            };
+            assert_eq!(with_other(2048), (13, false), "{options}");
+            assert_eq!(with_other(8192), (13, false), "{options}");
+            // (a file that is larger than its place, and one wrong bit)
+            assert_eq!(with_other(100), (13, true), "{options}");
+            assert_eq!(with_other(481 | 1 << 11), (13, true), "{options}");
+            // Nero hides a file behind the name of the second entry.
+            for (name, is_damaged) in [
+                (&b"!!MSFFC5.NRI;1\0"[..], false),
+                (b"\0!\0!\0M\0S\0F\0F\0C\x005\0.\0N\0R\0I\0;\x001\0", false),
+                (b"!!MSFGC5.NRI;1\0", true),
+            ] {
+                // (Rock Ridge has other things there)
+                if !options.starts_with('!') {
+                    break;
+                }
+                let mut nero = image.clone();
+                let top = entry / SECTOR * SECTOR;
+                let (first, end) = (usize::from(image[top]), top + SECTOR);
+                let (second, more) = (top + first, 33 + name.len());
+                nero.copy_within(second + 34..end - more, second + 34 + more);
+                nero.copy_within(second + 34 + more..second + 67 + more, second + 34);
+                nero[second + 34 + 33..][..name.len()].copy_from_slice(name);
+                nero[second] += more as u8;
+                nero[second + 34 + 32] = name.len() as u8;
+                assert_eq!(
+                    list(&nero),
+                    (13, is_damaged),
+                    "{options}, {}",
+                    name.escape_ascii()
+                );
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 7-Zip can't read each UDF. Then ISO 9660 is enough if it has all of the files.
+    #[test]
+    fn a_disc_with_udf_that_cannot_be_read_is_extracted_from_iso_9660() {
+        let (d, no) = (tmpdir("disc-udf"), AtomicBool::new(false));
+        let (out, a) = (d.join("out"), d.join("a.iso"));
+        fs::create_dir(&out).unwrap();
+        fs::create_dir(d.join("src")).unwrap();
+        for (new, options) in [
+            (&["a", "b"][..], "!rockridge,!joliet"),
+            (&["c"], "!rockridge"),
+            (&["d"], "!rockridge"),
+            // (only a note)
+            (&[], "!rockridge"),
+        ] {
+            for name in new {
+                fs::write(d.join("src").join(name), "text").unwrap();
+            }
+            if new.is_empty() {
+                for name in ["a", "b", "c"] {
+                    fs::remove_file(d.join("src").join(name)).unwrap();
+                }
+            }
+            let files = fs::read_dir(d.join("src")).unwrap().count();
+            let Some(mut image) = image_of(&d, options) else {
+                break;
+            };
+            image = with_marks(image, UDF);
+            image.resize(image.len().max(300 * SECTOR), 0);
+            // UDF starts here, and says where it has what it is about, and how many files.
+            let udf = image.len();
+            image.resize(udf + 7 * SECTOR, 0);
+            let place = |n: usize| ((udf / SECTOR + n) as u32).to_le_bytes();
+            let mut set =
+                |at: usize, bytes: &[u8]| image[at..][..bytes.len()].copy_from_slice(bytes);
+            set(256 * SECTOR, &[0; SECTOR]);
+            set(256 * SECTOR, &anchor([0, 1]));
+            set(
+                256 * SECTOR + 16,
+                &[&(4 * 2048_u32).to_le_bytes()[..], &place(0)].concat(),
+            );
+            set(udf, &[1, 0]);
+            set(udf + SECTOR, &[6, 0]);
+            set(
+                udf + SECTOR + 432,
+                &[&4096_u32.to_le_bytes()[..], &place(4)].concat(),
+            );
+            set(udf + 2 * SECTOR, &[8, 0]);
+            set(udf + 3 * SECTOR, &[6, 0]);
+            let count = udf + 4 * SECTOR;
+            set(count, &[9, 0]);
+            // (it was changed: only the last one counts)
+            set(count + SECTOR, &[9, 0]);
+            let count = count + SECTOR;
+            set(count + 72, &[1]);
+            set(count + 120, &[files as u8]);
+            let seven = program(
+                &d,
+                "7z",
+                "case \"$*\" in *-tudf*) echo x > part; exit 2;; esac; exit 1",
+            );
+            let tools = Tools {
+                sevenz: seven,
+                ..only("bsdtar")
+            };
+            for (more, partitions) in [(0, 1), (1, 1), (0, 2), (0, u32::MAX)] {
+                image[count + 72..][..4].copy_from_slice(&partitions.to_le_bytes());
+                image[count + 120] = files as u8 + more;
+                fs::write(&a, &image).unwrap();
+                assert_eq!(
+                    disc_image(&File::open(&a).unwrap()).unwrap(),
+                    Some(Image::Udf)
+                );
+                let done = extract_with(&tools, &a, &out, &no);
+                let is_right = files > 1 && (more, partitions) == (0, 1);
+                assert_eq!(
+                    done.is_ok(),
+                    is_right,
+                    "{new:?}, {more}, {partitions}: {done:?}"
+                );
+                if let Ok(done) = done {
+                    assert_eq!(files_in(&done, 9, &no).unwrap().0, files);
+                    fs::remove_dir_all(done).unwrap();
+                }
+                assert!(names(&out).is_empty());
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A folder with many files is in several sectors. The first entry of each can be damaged as well.
+    #[test]
+    fn an_entry_that_is_skipped_in_a_large_folder_of_a_disc_is_noticed() {
+        let (d, no) = (tmpdir("iso-large"), AtomicBool::new(false));
+        for (more, options) in [
+            ("", "!rockridge,!joliet,iso-level=2"),
+            ("", "!rockridge"),
+            ("", "rockridge=strict"),
+            // (nothing is in this one, so it can be anywhere)
+            ("empty", "!rockridge"),
+        ] {
+            let _ = fs::remove_dir_all(d.join("src"));
+            fs::create_dir(d.join("src")).unwrap();
+            for n in 0..40 {
+                let text = if more.is_empty() { "text" } else { "" };
+                fs::write(d.join("src").join(format!("{n:015}")), text).unwrap();
+            }
+            let Some(mut image) = image_of(&d, options) else {
+                break;
+            };
+            for entry in entries_of(&image) {
+                if number(&image[entry.start + 10..]) == 0 {
+                    image[entry.start + 2..][..8].fill(0);
+                }
+            }
+            let file = File::create_new(d.join("image")).unwrap();
+            file.write_all_at(&image, 0).unwrap();
+            let file = File::open(d.join("image")).unwrap();
+            let change = File::options().write(true).open(d.join("image")).unwrap();
+            let kind = disc_image(&file).unwrap().unwrap();
+            let list = || iso_files(&file, kind, &no).unwrap();
+            let whole = list();
+            assert!(whole.files == 40 && !whole.is_damaged, "{options}");
+            let list_at = match options {
+                "!rockridge" => image.windows(6).position(|mark| mark == b"\x02CD001"),
+                _ => Some(16 * SECTOR),
+            };
+            // (the only folder in the top folder comes behind that one itself and the one it is in)
+            let mut entry = number(&image[list_at.unwrap() + 158..]) as usize * SECTOR;
+            entry += usize::from(image[entry]);
+            entry += usize::from(image[entry]);
+            let (start, size) = (number(&image[entry + 2..]), number(&image[entry + 10..]));
+            let (start, size) = (start as usize, size as usize);
+            assert!(size > SECTOR, "{options}");
+            let (mut skipped, mut firsts) = (0, 0);
+            for n in start..start + size / SECTOR {
+                let mut at = n * SECTOR;
+                while at < (n + 1) * SECTOR && image[at] > 0 {
+                    // (the first two are folders)
+                    let is_file = image[at + 25] & 2 == 0;
+                    if is_file {
+                        change.write_all_at(&[0], at as u64).unwrap();
+                        assert!(list().is_damaged, "{options}, {at}");
+                        change.write_all_at(&image[at..=at], at as u64).unwrap();
+                        firsts += usize::from(at == n * SECTOR);
+                        skipped += 1;
+                    }
+                    at += usize::from(image[at]);
+                }
+            }
+            assert!(skipped == 40 && firsts > 0, "{options}");
+            // The only one in the last sector.
+            let last = start * SECTOR + size - SECTOR;
+            let one = usize::from(image[last]);
+            change
+                .write_all_at(&vec![0; SECTOR - one], (last + one) as u64)
+                .unwrap();
+            assert!(!list().is_damaged, "{options}");
+            change.write_all_at(&[0], last as u64).unwrap();
+            assert!(list().is_damaged, "{options}");
+            fs::remove_file(d.join("image")).unwrap();
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// bsdtar and 7-Zip don't mention it: files would be missing, or a link be an empty file.
     #[test]
     fn one_wrong_bit_in_the_list_of_a_disc_image_is_noticed() {
@@ -9450,7 +9871,7 @@ mod tests {
             };
             // Each place of a byte that is checked, and up to which value more makes no difference there: only zeros are behind
             // the last entry.
-            let (mut places, mut marks) = (vec![], vec![]);
+            let (mut places, mut marks, mut kinds) = (vec![], vec![], vec![]);
             let joliet = image.windows(6).position(|mark| mark == b"\x02CD001");
             // (where the list is that is read, and the one of ISO 9660, which says that there are links)
             let read = joliet.filter(|_| options == "!rockridge");
@@ -9465,6 +9886,8 @@ mod tests {
                 let (start, end) = (entry.start, entry.end);
                 places.push((start, if image[end] == 0 { 255 } else { 0 }));
                 places.extend((2..18).map(|byte| (start + byte, 0)));
+                // (is it a folder, and is there more of it?)
+                kinds.extend((image[start + 32] > 1).then_some(start + 25));
                 let mut fields = fields_of(&image[entry]);
                 while let Some(len @ 4..) = fields.get(2) {
                     let start = end - fields.len();
@@ -9497,8 +9920,11 @@ mod tests {
             assert!(!whole.is_damaged && whole.files >= 4, "{options}");
             assert!(places.len() > 100, "{options}");
             let marks = marks.into_iter().map(|at| (at, 0, 5..8));
+            let kinds = kinds
+                .into_iter()
+                .flat_map(|at| [(at, 0, 1..2), (at, 0, 7..8)]);
             let places = places.into_iter().map(|(at, up_to)| (at, up_to, 0..8));
-            for (at, up_to, bits) in places.chain(marks) {
+            for (at, up_to, bits) in places.chain(marks).chain(kinds) {
                 for bit in bits {
                     let byte = image[at] ^ 1 << bit;
                     file.write_all_at(&[byte], at as u64).unwrap();
