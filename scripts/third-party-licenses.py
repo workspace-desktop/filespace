@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the licenses of all the software that is built into the program, for its packages.
 
-    scripts/third-party-licenses.py > THIRD-PARTY-LICENSES.txt
+    scripts/third-party-licenses.py > FILE
 
 Fails if a crate has a license that isn't known here, or one whose text it doesn't bring along.
 """
@@ -15,6 +15,9 @@ import textwrap
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+
+# We make packages for these. The list has the crates of both, because one source archive is for all.
+TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 # How to recognize a text. Of several licenses that a crate offers, the first one here is taken.
 KNOWN = {
@@ -31,7 +34,6 @@ KNOWN = {
     "OFL-1.1": "sil open font license",
     "Ubuntu-font-1.0": "ubuntu font licence",
 }
-# never wanted, but part of some crates
 OTHERS = {
     "GPL": "gnu general public license",
     "LGPL": "gnu lesser general public license",
@@ -84,13 +86,49 @@ This is free and unencumbered software released into the public domain.
 
 Anyone is free to copy, modify, publish, use, compile, sell, or distribute
 this software, either in source code form or as a compiled binary, for any
-purpose, commercial or non-commercial, and by any means."""
+purpose, commercial or non-commercial, and by any means.
 
-# for crates that name their license, but don't bring its text along
+In jurisdictions that recognize copyright laws, the author or authors of this
+software dedicate any and all copyright interest in the software to the public
+domain. We make this dedication for the benefit of the public at large and to
+the detriment of our heirs and successors. We intend this dedication to be an
+overt act of relinquishment in perpetuity of all present and future rights to
+this software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <https://unlicense.org/>"""
+
 STANDARD = {"MIT": MIT, "BSD-2-Clause": BSD_2, "Unlicense": UNLICENSE}
+# What is above the text in the repositories of the crates that don't bring it along.
+NOTICES = {
+    "Inflector": "Copyright 2017 Josh Teeter",
+    "midly": "",
+    "pulp-wasm-simd-flag": "Copyright (c) 2021 sarah",
+    "rustysynth": """\
+MeltySynth:
+Copyright (C) 2021 Nobuaki Tanaka
+
+RustySynth:
+Copyright (C) 2022 Nobuaki Tanaka""",
+}
 
 # License texts under other names, and what a crate contains without saying so.
 MORE_FILES = {"epaint_default_fonts": ["fonts/Hack-Regular.txt"]}
+# Two fonts only say inside the font file who has the copyright.
+FONTS = {
+    ("epaint_default_fonts", "OFL.txt"): "Noto Emoji: Copyright 2013 Google Inc. All Rights Reserved.\n\n",
+    ("epaint_default_fonts", "UFL.txt"): "Ubuntu Light: Copyright 2011 Canonical Ltd.\n\n",
+}
+# Its license says that the notices are at the top of its source files.
+NOTICES_IN_SOURCES = "ring"
+# What a crate brings along is available under this or a license that is shown.
+ALTERNATIVES = [("self_cell", "LICENSE-GPLv2"), ("zstd-sys", "COPYING")]
 MORE_TEXTS = {
     "egui-phosphor": (
         "Phosphor Icons (in egui-phosphor)",
@@ -101,11 +139,12 @@ MORE_TEXTS = {
 
 def built_in_crates():
     """Without those that are only needed for the tests or for building."""
-    tree = run("cargo", "tree", "--locked", "--edges=normal", "--prefix=none", "--format={p}")
-    names = {tuple(line.split()[:2]) for line in tree.splitlines()}
-    host = re.search(r"host: (\S+)", run("rustc", "-vV")).group(1)
-    metadata = run("cargo", "metadata", "--locked", "--format-version=1", f"--filter-platform={host}")
-    metadata = json.loads(metadata)
+    targets = [f"--target={target}" for target in TARGETS]
+    edges = "--edges=normal,no-proc-macro"
+    tree = run("cargo", "tree", "--locked", edges, "--prefix=none", "--format={p}", *targets)
+    names = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
+    targets = [f"--filter-platform={target}" for target in TARGETS]
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version=1", *targets))
     crates = [
         crate
         for crate in metadata["packages"]
@@ -136,14 +175,28 @@ def license_files(folder):
     for path, folders, files in os.walk(folder):
         folders[:] = sorted(f for f in folders if f not in ("tests", "examples", "benches"))
         for name in sorted(files):
-            if re.match(r"(licen[sc]e|copying|copyright|notice|unlicense|ofl\b|ufl\b)", name, re.I) or (
-                "license" in name.lower() and name.endswith((".txt", ".md"))
+            if (
+                re.match(r"(licen[sc]e|copying|copyright|notice|unlicense|ofl\b|ufl\b)", name, re.I)
+                or ("license" in name.lower() and name.endswith((".txt", ".md")))
+                or Path(path).name == "LICENSES"
             ):
                 yield Path(path, name)
 
 
+def notices_in_sources(folder):
+    notice = re.compile(r"^\W*((?:Portions )?Copyright (?:\(c\) )?\d{4}.*?)[\s*/.]*$", re.M | re.I)
+    found = set()
+    for path in folder.rglob("*"):
+        if path.suffix in (".rs", ".c", ".h", ".inl", ".S", ".asm", ".pl"):
+            found |= set(notice.findall(path.read_text(errors="replace")))
+    if not found:
+        sys.exit(f"no notices in the source files in {folder}")
+    return sorted(found)
+
+
 def of_crate(crate):
-    """The licenses that count for a crate, and the texts to show for them."""
+    """The licenses that count for a crate, the texts to show for them, and who has the copyright if
+    its text is the one of the Apache License, which is there once for all of them."""
     name = crate["name"]
     expression = (crate["license"] or "").replace("/", " OR ")
     all_of = [part.strip("() ").split(" OR ") for part in expression.split(" AND ")]
@@ -156,29 +209,40 @@ def of_crate(crate):
         wanted.add(choice)
     folder = Path(crate["manifest_path"]).parent
     files = [*license_files(folder), *(folder / file for file in MORE_FILES.get(name, []))]
-    texts = []
+    texts, holders = [], []
     for file in files:
-        text = file.read_text(errors="replace").strip("\n")
+        text = FONTS.get((name, file.name), "") + file.read_text(errors="replace").strip("\n")
         found = kinds(text)
         is_third_party = "third" in file.name.lower()
         if found == {"Apache-2.0"} or "Cargo.lock" in file.name:
-            continue  # there once for all of them
+            # (its own example has "[yyyy]" for the year)
+            holders += re.findall(r"^\s*(Copyright (?:\(c\) )?(?!\[yyyy)[\[\dA-Z].*?)\s*$", text, re.M)
+            continue
         if len(all_of) == 1 and not is_third_party:
-            is_alternative = found <= offered | {"GPL", "LGPL"}
+            # (a file without a license text can name authors, so it stays)
+            is_alternative = found and found <= offered or (name, file.name) in ALTERNATIVES
             if is_alternative and (wanted == {"Apache-2.0"} or not found & wanted):
                 continue
         texts.append(text)
+    if name == NOTICES_IN_SOURCES:
+        texts.append(f"Notices in the source files of {name}:\n\n" + "\n".join(notices_in_sources(folder)))
+    # Wayland's protocols, which the crates for it are generated from, each have their own.
+    for path in sorted(folder.rglob("*.xml")):
+        protocol = path.read_text(errors="replace")
+        for text in re.findall(r"<copyright>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</copyright>", protocol, re.S):
+            texts.append(textwrap.dedent(text.strip("\n")).strip())
     for license in wanted - {"Apache-2.0"} - set().union(*map(kinds, texts)):
-        if license not in STANDARD:
-            sys.exit(f"{name}: no text of {license} in {folder}")
-        authors = ", ".join(re.sub(r"\s*<.*?>", "", author) for author in crate["authors"])
-        texts.append(f"Copyright (c) {authors or f'the authors of {name}'}\n\n{STANDARD[license]}")
-    return wanted, texts
+        if license not in STANDARD or name not in NOTICES:
+            sys.exit(f"{name}: no text of {license} in {folder}. Is there one in {crate['repository']}?")
+        texts.append(f"{NOTICES[name]}\n\n{STANDARD[license]}".strip())
+    return wanted, texts, list(dict.fromkeys(holders))
 
 
 def main():
     apache = (REPO / "LICENSE").read_text().strip("\n")
     assert kinds(apache) == {"Apache-2.0"}
+    end = "END OF TERMS AND CONDITIONS"
+    apache = apache[: apache.index(end)] + end  # (after that, ours says that it is for Filespace)
     users, shown = {}, {}
 
     def add(user, text):
@@ -189,9 +253,9 @@ def main():
 
     for crate in built_in_crates():
         user = f"{crate['name']} {crate['version']}"
-        wanted, texts = of_crate(crate)
+        wanted, texts, holders = of_crate(crate)
         if "Apache-2.0" in wanted:
-            add(user, apache)
+            add(f"{user} ({'; '.join(holders)})" if holders else user, apache)
         for text in texts:
             add(user, text)
         if crate["name"] in MORE_TEXTS:
