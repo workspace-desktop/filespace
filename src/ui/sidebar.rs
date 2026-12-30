@@ -9,6 +9,7 @@ use crate::model::Mount;
 use crate::ui::{
     FileDrag, Shared, Theme,
     menu::{self, Row},
+    tips::{Tip, with_cut},
 };
 use crate::workspace::{Destination, Workspace};
 use egui::{Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -62,6 +63,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                             dim: false,
                             warn: false,
                             link: info.is_some_and(|i| i.link),
+                            tip: String::new(),
                         };
                         let r = row(ui, sh, &spec, Id::new(("qa-place", path)));
                         handle_path_row(ui, sh, &r, path, PathRowKind::Place);
@@ -70,23 +72,23 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                         let recent = crate::fs::recent::location();
                         if !sh.cfg.hidden_places.contains(&recent) {
                             let spec = RowSpec { icon: ph::CLOCK_COUNTER_CLOCKWISE, sys: &["document-open-recent-symbolic"], icon_color: sh.theme.text_dim,
-                                label: "Recent".into(), active: crate::fs::recent::is_recent(&current), dim: false, warn: false, link: false };
+                                label: "Recent".into(), active: crate::fs::recent::is_recent(&current), dim: false, warn: false, link: false,
+                                tip: "Files created, modified or accessed in the last 30 days in Home. Newest 1,000; refresh with F5.".into() };
                             let r = row(ui, sh, &spec, Id::new("qa-recent-files"));
                             if r.clicked() || r.middle_clicked() {
                                 sh.act(Action::Navigate { tab: None, path: recent.clone(), dest: if r.middle_clicked() { crate::workspace::Destination::BackgroundTab } else { crate::workspace::Destination::CurrentTab } });
                             }
                             menu::context(&r, |ui| remove_place_menu(ui, sh, &recent, "Recent"));
-                            r.on_hover_text("Files created, modified or accessed in the last 30 days in Home. Newest 1,000; refresh with F5.");
                         }
                         if !sh.cfg.hidden_places.contains(&crate::fs::starred::location()) {
                             let spec = RowSpec { icon: ph::STAR, sys: &["starred-symbolic"], icon_color: sh.theme.text_dim,
-                                label: "Starred".into(), active: crate::fs::starred::is_starred(&current), dim: false, warn: false, link: false };
+                                label: "Starred".into(), active: crate::fs::starred::is_starred(&current), dim: false, warn: false, link: false,
+                                tip: "Files and folders you starred. Right-click an item to add or remove it.".into() };
                             let r = row(ui, sh, &spec, Id::new("qa-starred-files"));
                             if r.clicked() || r.middle_clicked() {
                                 sh.act(Action::Navigate { tab: None, path: crate::fs::starred::location(), dest: if r.middle_clicked() { crate::workspace::Destination::BackgroundTab } else { crate::workspace::Destination::CurrentTab } });
                             }
                             menu::context(&r, |ui| remove_place_menu(ui, sh, &crate::fs::starred::location(), "Starred"));
-                            r.on_hover_text("Files and folders you starred. Right-click an item to add or remove it.");
                         }
                     }
                 }
@@ -100,6 +102,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                         dim: false,
                         warn: false,
                         link: false,
+                        tip: String::new(),
                     };
                     let r = row(ui, sh, &spec, Id::new("qa-trash"));
                     handle_path_row(ui, sh, &r, &trash, PathRowKind::Place);
@@ -125,6 +128,10 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                     let info = probes.get(&b.path).copied();
                     let offline = info.is_some_and(|i| !i.exists);
                     let label = b.label.clone().unwrap_or_else(|| display_name(&b.path));
+                    let mut tip = b.path.display().to_string();
+                    if offline {
+                        tip.push_str("\nOffline or missing");
+                    }
                     let spec = RowSpec {
                         icon: if offline { ph::WARNING } else { ph::BOOKMARK_SIMPLE },
                         sys: if offline { &[] } else { bookmark_sys_icon(sh.places, &b.path) },
@@ -134,16 +141,12 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                         dim: offline,
                         warn: offline,
                         link: info.is_some_and(|i| i.link),
+                        tip,
                     };
                     let r = row(ui, sh, &spec, Id::new(("qa-bm", &b.path)));
                     if r.dnd_hover_payload::<FileDrag>().is_some() {
                         row_hovered_by_drag = true;
                     }
-                    let r = if offline {
-                        r.on_hover_text(format!("{}\nOffline or missing", b.path.display()))
-                    } else {
-                        r.on_hover_text(b.path.display().to_string())
-                    };
                     handle_path_row(ui, sh, &r, &b.path, PathRowKind::Bookmark { offline });
                 }
             });
@@ -177,9 +180,9 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                             dim: missing,
                             warn: false,
                             link: info.is_some_and(|i| i.link),
+                            tip: p.display().to_string(),
                         };
                         let r = row(ui, sh, &spec, Id::new(("qa-recent", p)));
-                        let r = r.on_hover_text(p.display().to_string());
                         handle_path_row(ui, sh, &r, p, PathRowKind::Recent);
                     }
                 });
@@ -262,6 +265,8 @@ struct RowSpec {
     dim: bool,
     warn: bool,
     link: bool,
+    /// Its tooltip, which also has the label if that is cut off.
+    tip: String,
 }
 
 fn row(ui: &mut egui::Ui, sh: &mut Shared, spec: &RowSpec, id: Id) -> egui::Response {
@@ -322,6 +327,7 @@ fn row(ui: &mut egui::Ui, sh: &mut Shared, spec: &RowSpec, id: Id) -> egui::Resp
         fg,
         rect.right() - 8.0 - text_x,
     );
+    let resp = resp.tip(with_cut(&galley, &spec.tip));
     ui.painter().galley(
         pos2(text_x, rect.center().y - galley.size().y / 2.0),
         galley,
@@ -659,6 +665,7 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         m.label.clone()
     };
     let g = elided(ui, &label, FontId::proportional(fs), fg, right - text_x);
+    let is_cut = g.elided;
     ui.painter()
         .galley(pos2(text_x, first_y - g.size().y / 2.0), g, fg);
 
@@ -698,13 +705,20 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         .galley(pos2(text_x, bar.bottom() + 2.0), g, dim);
 
     let ctrl = ui.input(|i| i.modifiers.command);
-    let resp = resp.on_hover_ui(|ui| {
+    let about = |ui: &mut egui::Ui| {
+        if is_cut {
+            ui.label(&label);
+        }
         ui.label(egui::RichText::new(m.mount_point.display().to_string()).strong());
         ui.label(format!("{}  ·  {}", m.device, m.fs_type));
         if m.total > 0 {
-            ui.label(format!("{:.0}% used", frac * 100.0));
+            ui.label(format!("{usage}  ·  {:.0}% used", frac * 100.0));
         }
-    });
+    };
+    let resp = match resp.is_covered() {
+        true => resp,
+        false => resp.on_hover_ui(about),
+    };
     if resp.clicked() || resp.middle_clicked() {
         let dest = if resp.middle_clicked() || ctrl {
             Destination::NewTab

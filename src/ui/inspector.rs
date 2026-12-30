@@ -18,6 +18,7 @@ use crate::fs::web::{Address, Fetched, WebAccess};
 use crate::model::{Entry, EntryKind};
 use crate::ui::assets::{Asset, AssetCache};
 use crate::ui::audio_visual::{AudioView, ModuleView, TimeZoom, VisualKey};
+use crate::ui::tips::Tip;
 use crate::ui::{
     Shared, Theme, chrome,
     markdown::{self, Document},
@@ -2580,8 +2581,11 @@ fn toolbar(
                 sh.cfg.long_names,
                 super::name_elision::stem_end(&name),
             );
-            let resp =
-                ui.add(egui::Label::new(RichText::new(text).font(font).color(t.text)).truncate());
+            let resp = ui.add(
+                egui::Label::new(RichText::new(text).font(font).color(t.text))
+                    .truncate()
+                    .show_tooltip_when_elided(false),
+            );
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
             resp.on_hover_text(match &web {
                 Some(address) => address.as_str().to_owned(),
@@ -2920,6 +2924,7 @@ fn folder_view(
                     (rect.right() - 20.0 - size_w - tx).max(20.0),
                 );
                 let g = ui.painter().layout_job(job);
+                resp.tip_if_cut(rect.with_max_x(rect.right() - 15.0 - size_w), &g);
                 ui.painter()
                     .galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, t.text);
                 if resp.double_clicked() {
@@ -3037,7 +3042,7 @@ fn player_view(
                     egui::Slider::new(&mut position, 0.0..=status.duration.max(0.01))
                         .show_value(false),
                 )
-                .on_hover_text("Seek");
+                .tip("Seek");
             if seek.changed() || seek.drag_stopped() {
                 slider_seek = true;
                 playback.follow_suspended = false;
@@ -3257,7 +3262,7 @@ fn player_view(
                             .min_size(vec2(button_width, row_h))
                             .selected(enabled),
                     )
-                    .on_hover_text(if enabled && follow_suspended {
+                    .tip(if enabled && follow_suspended {
                         "Follow playhead (suspended by panning — click to resume)"
                     } else {
                         "Follow playhead"
@@ -3273,7 +3278,7 @@ fn player_view(
                             .frame(false)
                             .min_size(vec2(button_width, row_h)),
                     )
-                    .on_hover_text("Show the whole track (double-click)");
+                    .tip("Show the whole track (double-click)");
                 let zin = ui
                     .add_enabled(
                         zoom.len() > min_len + 1e-9,
@@ -3281,7 +3286,7 @@ fn player_view(
                             .frame(false)
                             .min_size(vec2(button_width, row_h)),
                     )
-                    .on_hover_text("Zoom in (scroll over the picture)");
+                    .tip("Zoom in (scroll over the picture)");
                 let zout = ui
                     .add_enabled(
                         zoomed,
@@ -3289,7 +3294,7 @@ fn player_view(
                             .frame(false)
                             .min_size(vec2(button_width, row_h)),
                     )
-                    .on_hover_text("Zoom out");
+                    .tip("Zoom out");
                 let before = *zoom;
                 if reset.clicked() {
                     *zoom = Default::default();
@@ -4394,13 +4399,11 @@ fn properties(
                 .show(ui, |ui| {
                     for (k, v) in rows {
                         ui.label(RichText::new(k).size(small).color(t.text_dim));
-                        let r = ui
-                            .add(
-                                egui::Label::new(RichText::new(&v).size(small).color(t.text))
-                                    .truncate()
-                                    .sense(Sense::click()),
-                            )
-                            .on_hover_text(&v);
+                        let r = ui.add(
+                            egui::Label::new(RichText::new(&v).size(small).color(t.text))
+                                .truncate()
+                                .sense(Sense::click()),
+                        );
                         menu::context(&r, |ui| {
                             if ui.add(Row::new(ph::COPY, "Copy")).clicked() {
                                 ui.ctx().copy_text(v.clone());

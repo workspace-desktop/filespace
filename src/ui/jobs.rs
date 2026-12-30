@@ -131,8 +131,7 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                 ui.add_sized(
                     vec2(title_w, 18.0),
                     egui::Label::new(RichText::new(&j.title).color(t.text)).truncate(),
-                )
-                .on_hover_text(&j.title);
+                );
                 let (glyph, tip) = if finished {
                     (ph::X, "Dismiss")
                 } else {
@@ -502,8 +501,7 @@ fn side_rows(ui: &mut egui::Ui, t: &Theme, label: &str, path: &Path, info: Optio
                 .color(t.text_dim),
         )
         .truncate(),
-    )
-    .on_hover_text(path.display().to_string());
+    );
     ui.end_row();
     ui.label("");
     let text = match info {

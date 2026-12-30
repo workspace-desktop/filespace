@@ -2,6 +2,7 @@
 use crate::fs::playlist::{self, Entry, List, Playlist, Source};
 use crate::fs::web::Address;
 use crate::ui::Theme;
+use crate::ui::tips::{Tip, with_cut};
 use egui::{Sense, TextStyle, TextWrapMode, WidgetText, pos2, vec2};
 use egui_phosphor::regular as ph;
 use std::path::{Path, PathBuf};
@@ -213,25 +214,24 @@ impl ListView {
             (_, Source::File(_)) => ph::MUSIC_NOTE,
             _ => ph::PROHIBIT,
         };
+        let mut about = match playable {
+            true => String::new(),
+            false => "Cockpit cannot open this kind of address".to_owned(),
+        };
         let dim = if chosen { color } else { t.text_dim };
         paint(left, text(icon, 20.0), dim);
         left += 22.0;
         if let Some(group) = &entry.group {
             let galley = text(group, (right - left) * 0.4);
             right -= galley.size().x;
+            about = with_cut(&galley, &about);
             paint(right, galley, dim);
             right -= 12.0;
         }
         let title = text(&entry.title, (right - left).max(0.0));
-        let elided = title.elided;
+        about = with_cut(&title, &about);
         paint(left, title, color);
-        let clicked = response.clicked();
-        if !playable {
-            response.on_hover_text("Cockpit cannot open this kind of address");
-        } else if elided {
-            response.on_hover_text(&*entry.title);
-        }
-        clicked
+        response.tip(about).clicked()
     }
 }
 

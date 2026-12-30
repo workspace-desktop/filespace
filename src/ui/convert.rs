@@ -533,7 +533,11 @@ fn header(ui: &mut Ui, theme: &Theme, paths: &[PathBuf], infos: &[MediaInfo]) {
             crate::query::format_size(infos.iter().map(|i| i.size).sum())
         )
     };
-    let r = ui.add(egui::Label::new(RichText::new(&line).small().color(theme.text_dim)).truncate());
+    let r = ui.add(
+        egui::Label::new(RichText::new(&line).small().color(theme.text_dim))
+            .truncate()
+            .show_tooltip_when_elided(infos.len() != 1),
+    );
     if let [i] = infos {
         let mut details = vec![line, i.format.clone()];
         for s in &i.streams {
@@ -564,8 +568,7 @@ fn radio(ui: &mut Ui, value: &mut bool, choice: bool, label: &str) {
 fn hint(ui: &mut Ui, t: &Theme, label: &str) {
     ui.horizontal(|ui| {
         ui.add_space(19.);
-        ui.add(egui::Label::new(RichText::new(label).small().color(t.text_dim)).truncate())
-            .on_hover_text(label);
+        ui.add(egui::Label::new(RichText::new(label).small().color(t.text_dim)).truncate());
     });
 }
 pub(super) fn section(ui: &mut Ui, t: &Theme, label: &str) {

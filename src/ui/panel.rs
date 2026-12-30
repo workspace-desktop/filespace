@@ -9,6 +9,7 @@ use crate::commands::{Action, CommandId};
 use crate::config::NewFolderView;
 use crate::model::{GroupBy, ScanState, SortKey, ViewMode};
 use crate::ui::chrome::{self, BUTTON};
+use crate::ui::tips::{Tip, with_cut};
 use crate::ui::views::{self, ViewEnv};
 use crate::ui::{
     FileDrag, Shared, TabDrag, Theme, context_menu,
@@ -178,7 +179,8 @@ pub fn show(
                             .size(sh.cfg.ui_font_size * 0.9)
                             .color(theme.text_dim),
                     )
-                    .truncate(),
+                    .truncate()
+                    .show_tooltip_when_elided(false),
                 )
                 .on_hover_text(repo.tooltip());
             },
@@ -279,9 +281,9 @@ fn tip(resp: Response, sh: &Shared, text: &str, cmd: Option<CommandId>) -> Respo
     }
     let sc = cmd.map(|c| sh.shortcut(c)).unwrap_or_default();
     if sc.is_empty() {
-        resp.on_hover_text(text)
+        resp.tip(text)
     } else {
-        resp.on_hover_text(format!("{text}  ({sc})"))
+        resp.tip(format!("{text}  ({sc})"))
     }
 }
 
@@ -505,7 +507,7 @@ fn tab_strip(
             });
         }
         let resp = if sh.cfg.show_tooltips && !resp.dragged() {
-            resp.on_hover_text(t.location.display().to_string())
+            resp.tip(t.location.display().to_string())
         } else {
             resp
         };
@@ -689,7 +691,9 @@ fn tab_strip(
                                 theme.text_dim
                             },
                         );
-                        if cr.clicked() {
+                        // (the keys close the tab that the user is in)
+                        let keys = (focused && is_active).then_some(CommandId::CloseTab);
+                        if tip(cr, sh, "Close tab", keys).clicked() {
                             actions.push(Action::CloseTabAt {
                                 panel: pid,
                                 index: i,
@@ -712,8 +716,10 @@ fn tab_strip(
                         panel: pid,
                         index: i,
                     });
-                    let resp = if sh.cfg.show_tooltips && !resp.dragged() {
-                        resp.on_hover_text(t.location.display().to_string())
+                    // (it can be dragged at the close button, too, so it stays hovered there)
+                    let at_close = show_close && ui.rect_contains_pointer(close_r);
+                    let resp = if sh.cfg.show_tooltips && !resp.dragged() && !at_close {
+                        resp.tip(t.location.display().to_string())
                     } else {
                         resp
                     };
@@ -1530,7 +1536,8 @@ pub(crate) fn segmented(
             vec2(w, h - 6.0),
         );
         let reason = disabled.get(i).and_then(Option::as_ref);
-        let enabled = reason.is_none();
+        // (a group that is switched off as a whole keeps its look)
+        let enabled = reason.is_none() || !ui.is_enabled();
         let resp = ui.interact(
             r,
             id.with(i),
@@ -1542,13 +1549,10 @@ pub(crate) fn segmented(
         );
         let sel = selected == Some(i);
         resp.widget_info(|| {
+            let enabled = reason.is_none();
             egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, sel, *label)
         });
-        let resp = if let Some(reason) = reason {
-            resp.on_hover_text(reason)
-        } else {
-            resp
-        };
+        let mut about = reason.cloned().unwrap_or_default();
         if sel && enabled {
             p.rect_filled(r, theme.round(radius), theme.accent);
         } else if enabled && resp.hovered() {
@@ -1600,8 +1604,10 @@ pub(crate) fn segmented(
                 &FontId::proportional((font.size * if compact { 0.90 } else { 0.93 }).round()),
                 (r.width() - if compact { 6. } else { 8. }).max(1.0),
             ));
+            about = with_cut(&g, &about);
             p.galley(r.center() - g.size() / 2.0, g, fg);
         }
+        let resp = resp.tip(about);
         if enabled && resp.clicked() {
             if resp.clicked_by(egui::PointerButton::Primary) {
                 resp.surrender_focus();
@@ -1689,7 +1695,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
 
     if tab.prefs.mode == ViewMode::Grid {
         section_label(ui, theme, "Icon layout");
-        let reason = crate::fs::arrangements::unavailable(tab);
+        let reason = crate::fs::arrangements::unavailable(tab).map(str::to_owned);
         let r = ui.add_enabled_ui(reason.is_none(), |ui| {
             segmented(
                 ui,
@@ -1698,16 +1704,13 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                 &[("", "Flowing"), ("", "Free placement")],
                 Some(usize::from(tab.prefs.free_placement)),
                 false,
-                &[],
+                &[reason.clone(), reason],
             )
         });
         if r.inner
             .is_some_and(|i| (i == 1) != tab.prefs.free_placement)
         {
             sh.run(CommandId::FreePlacement);
-        }
-        if let Some(msg) = reason {
-            r.response.on_disabled_hover_text(msg);
         }
         if tab.free_active() {
             if switch_row(
@@ -1753,11 +1756,10 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                 } else {
                     (ph::CIRCLE, theme.text_dim)
                 };
-                let response = cols[i % 2]
-                    .add_enabled(reason.is_none(), Row::new(glyph, *label).icon_color(color));
-                if let Some(reason) = reason {
-                    response.on_disabled_hover_text(reason);
-                } else if response.clicked() && sort.key != *k {
+                let row = Row::new(glyph, *label).icon_color(color);
+                let response =
+                    cols[i % 2].add_enabled(reason.is_none(), row.tip(reason.unwrap_or_default()));
+                if response.clicked() && sort.key != *k {
                     picked = Some(*k);
                 }
             }
@@ -1953,9 +1955,10 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
             &font,
             r.width() - 8.0,
         ));
+        let resp = resp.tip(with_cut(&g, tip));
         ui.painter()
             .galley(r.center() - g.size() / 2.0, g, theme.text);
-        if resp.on_hover_text(tip).clicked() {
+        if resp.clicked() {
             sh.run(cmd);
         }
     }
@@ -2438,8 +2441,12 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
             let _ = rx;
         }
         ScanState::Error(m) if !tab.listing.entries.is_empty() => {
-            let short: String = m.chars().take(48).collect();
-            right_label(
+            let mut short: String = m.chars().take(48).collect();
+            let is_cut = short.len() < m.len();
+            if is_cut {
+                short.push('…');
+            }
+            let r = right_label(
                 ui,
                 &mut rx,
                 left_end,
@@ -2448,6 +2455,10 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
                 theme.error,
                 font.clone(),
             );
+            if is_cut && r.left() > left_end {
+                ui.interact(r, Id::new(("f_error", tid)), Sense::hover())
+                    .tip(m);
+            }
         }
         _ => {}
     }

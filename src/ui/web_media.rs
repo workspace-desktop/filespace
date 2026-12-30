@@ -365,8 +365,7 @@ impl WebState {
         let accent = sh.theme.accent;
         card(ui, sh.theme, rect, &title, &text, |ui| {
             if let Some(address) = address {
-                ui.add(egui::Label::new(RichText::new(address.as_str()).small().weak()).truncate())
-                    .on_hover_text(address.as_str());
+                ui.add(egui::Label::new(RichText::new(address.as_str()).small().weak()).truncate());
             }
             if !off && let Some(names) = every_server(hosts) {
                 ui.label(RichText::new(names).small().color(sh.theme.text));

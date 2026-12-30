@@ -3236,7 +3236,9 @@ impl CockpitApp {
                             .small()
                             .color(t.text_dim),
                     )
-                    .truncate(),
+                    .truncate()
+                    // (the list has the whole paths)
+                    .show_tooltip_when_elided(false),
                 )
                 .on_hover_ui(|ui| {
                     const SHOWN: usize = 12;
@@ -3853,6 +3855,9 @@ fn key_matches(name: &str, key: egui::Key) -> bool {
 #[cfg(test)]
 #[path = "app/refresh_tests.rs"]
 mod refresh_tests;
+#[cfg(test)]
+#[path = "app/tooltip_tests.rs"]
+mod tooltip_tests;
 
 #[cfg(test)]
 #[path = "app/program_tests.rs"]

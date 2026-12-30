@@ -18,6 +18,7 @@ use crate::{
         media::{Player, Status},
         menu::{self, Row},
         theme::Theme,
+        tips::Tip,
     },
 };
 use egui::{
@@ -1604,7 +1605,7 @@ fn draw_zoom_cluster(
                 .frame(false)
                 .min_size(btn_size),
         )
-        .on_hover_text("Show whole file (double-click)");
+        .tip("Show whole file (double-click)");
     fit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, zoomed, "Show whole file"));
 
     let can_zoom_in = edit.zoom.len() > min_len + 1e-9;
@@ -1615,7 +1616,7 @@ fn draw_zoom_cluster(
                 .frame(false)
                 .min_size(btn_size),
         )
-        .on_hover_text("Zoom in (scroll over timeline)");
+        .tip("Zoom in (scroll over timeline)");
     zin.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can_zoom_in, "Zoom in"));
 
     let zout = ui
@@ -1625,7 +1626,7 @@ fn draw_zoom_cluster(
                 .frame(false)
                 .min_size(btn_size),
         )
-        .on_hover_text("Zoom out");
+        .tip("Zoom out");
     zout.widget_info(|| WidgetInfo::labeled(WidgetType::Button, zoomed, "Zoom out"));
 
     let before = edit.zoom;
@@ -1779,7 +1780,7 @@ fn draw_timeline_section(
         // Interactive track/ruler (registered first so handles on top win pointer priority)
         let track_resp = ui
             .interact(tl_rect, ui.id().with("trim-timeline"), Sense::click_and_drag())
-            .on_hover_text(
+            .tip(
                 "Click to seek · Drag handles to trim · Scroll to zoom · Middle-drag or Shift+scroll to pan · Double-click to fit",
             );
         track_resp.widget_info(|| {
@@ -2616,7 +2617,7 @@ fn draw_transport_row(
                         .corner_radius(6.0)
                         .min_size(vec2(0.0, 28.0)),
                 )
-                .on_hover_text(tip);
+                .tip(tip);
             if clicked(btn) {
                 let pos = edit.set(handle, status.position);
                 edit.seek_paused(player, pos);
@@ -2801,7 +2802,7 @@ fn draw_options_card(
                     StrokeKind::Inside,
                 );
             }
-            if clicked(bar_resp) {
+            if clicked(bar_resp.clone()) {
                 *options_open = !*options_open;
             }
 
@@ -2870,6 +2871,7 @@ fn draw_options_card(
                 sum_painter.galley(pos2(x, cy - size_g.size().y * 0.5), size_g, theme.text_dim);
             } else {
                 let combined = summary.plain_text();
+                bar_resp.on_hover_text(&combined);
                 let elided = middle_elide(&combined, avail, |s| {
                     sum_painter
                         .layout_no_wrap(s.to_string(), sum_font.clone(), theme.text)
@@ -3015,16 +3017,14 @@ fn draw_footer(
         menu::popup(
             egui::Popup::menu(&go).align(egui::RectAlign::TOP_END),
             |ui| {
-                let save_orig = ui
-                    .add(Row::new(ph::FLOPPY_DISK, "Save").trailing("Replace"))
-                    .on_hover_text(replace_tip);
+                let row = Row::new(ph::FLOPPY_DISK, "Save").trailing("Replace");
+                let save_orig = ui.add(row.tip(replace_tip));
                 if save_orig.clicked() {
                     save_choice = Some(SaveChoice::Replace);
                     ui.close();
                 }
-                let save_copy = ui
-                    .add(Row::new(ph::COPY, "Save as copy").trailing("New file"))
-                    .on_hover_text(copy_tip);
+                let row = Row::new(ph::COPY, "Save as copy").trailing("New file");
+                let save_copy = ui.add(row.tip(copy_tip));
                 if save_copy.clicked() {
                     save_choice = Some(SaveChoice::Copy);
                     ui.close();

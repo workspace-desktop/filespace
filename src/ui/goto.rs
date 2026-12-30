@@ -489,6 +489,7 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
                     };
                     let lr = palette::paint_job_centered(
                         ui,
+                        &resp,
                         rect,
                         x1,
                         palette::highlight_job(&it.label, &it.hl, body.clone(), text, hl),
@@ -498,6 +499,7 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
                         let x2 = lr.right() + 10.0;
                         palette::paint_job_centered(
                             ui,
+                            &resp,
                             rect,
                             x2,
                             palette::plain_job(&it.detail, small.clone(), dim),
