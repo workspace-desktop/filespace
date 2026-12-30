@@ -3,17 +3,18 @@
 The pictures in `site/img/` are real captures of the installed program. They show a home folder
 that these scripts generate, so there is nothing personal in them.
 
-1. Build the demo home in a new folder. This takes about a minute and needs Python with NumPy and Pillow,
-   ffmpeg, openmpt123, and the fonts Adwaita Sans and Noto Serif Display.
+1. Build the demo home. This takes about a minute and needs Python with NumPy and Pillow, ffmpeg,
+   openmpt123, and the fonts Adwaita Sans and Noto Serif Display. The script makes a new temporary
+   folder for it and prints where that is.
 
    ```sh
-   sh scripts/site-screenshots/make-demo-home.sh /tmp/demo
+   sh scripts/site-screenshots/make-demo-home.sh
    ```
 
-2. On a computer with GNOME where nobody works, such as a virtual machine, add a user `demo` and
-   copy what is in the folder into `/home/demo` (`cp -a /tmp/demo/. /home/demo/`). Give the user a
-   screen of at least 1600 × 1013 pixels, dark appearance and the accent color orange. Install the
-   package with mpv, libopenmpt and ffmpeg.
+2. On a computer with GNOME where nobody works, such as a virtual machine, add a user `demo`. Copy
+   what is in the folder into `/home/demo`, with the dates; the files have to belong to `demo`. Give
+   the user a screen of at least 1600 × 1013 pixels, dark appearance and the accent color orange.
+   Install the package with mpv, libopenmpt and ffmpeg.
 
 3. Take all pictures there, or only those you name (`hero`, `inspect-3d`, …):
 
