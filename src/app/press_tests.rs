@@ -1523,4 +1523,14 @@ fn keys_and_mouse_buttons_run_their_own_command() {
     assert_eq!(text(&mut screen), before);
     screen.frame(key(Key::ArrowUp, Modifiers::ALT));
     assert_eq!(text(&mut screen), "~/files/");
+    // (Enter opens that one, even if both are pressed before the window is drawn again)
+    set(&mut screen, &inner);
+    text(&mut screen);
+    assert_eq!(screen.app.current_dir(), inner);
+    let mut both = key(Key::ArrowUp, Modifiers::ALT);
+    both.extend(key(Key::Enter, Modifiers::NONE));
+    screen.frame(both);
+    screen.frame(vec![]);
+    assert!(screen.app.popup.is_none());
+    assert_eq!(screen.app.current_dir(), outer);
 }

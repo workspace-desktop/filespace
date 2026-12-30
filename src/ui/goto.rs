@@ -360,6 +360,11 @@ impl GoToState {
 pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Workspace) -> bool {
     let _ = ws;
     let theme = sh.theme.clone();
+    // Alt+Up: go to the typed folder's parent. (before the list, which takes any Up, and before what is in that is looked
+    // up, as Enter can come right behind it)
+    if palette::take_chord(ctx, false, false, true, egui::Key::ArrowUp) {
+        parent_text(state);
+    }
     if state.computed_for.as_deref() != Some(state.text.as_str()) {
         state.computed_for = Some(state.text.clone());
         state.selected = 0;
@@ -375,17 +380,12 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
-    // Alt+Up: go to the typed folder's parent. (before the list, which takes any Up)
-    let go_parent = palette::take_chord(ctx, false, false, true, egui::Key::ArrowUp);
     let keys = palette::list_keys(ctx, &mut state.selected, state.items.len());
     if keys.moved {
         state.scroll = true;
     }
     if keys.escape {
         return false;
-    }
-    if go_parent {
-        parent_text(state);
     }
     if keys.tab {
         complete(state);

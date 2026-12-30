@@ -377,7 +377,7 @@ impl Chord {
 
     /// Keys that need Shift on some keyboards only: "+" is Shift+= on US ones. With and without it, they are the same.
     pub fn ignores_shift(&self) -> bool {
-        let keys = ["Plus", "Equals", "Minus", "=", "-"];
+        let keys = ["Plus", "Equals", "Minus", "=", "-", "−"];
         keys.iter().any(|key| self.key.eq_ignore_ascii_case(key))
     }
 
@@ -557,5 +557,10 @@ mod tests {
             [("Ctrl+Plus".to_string(), CommandId::ZoomIn)]
         );
         assert_eq!(k.working_keys(CommandId::ZoomIn), ["Ctrl+Equals"]);
+        // (each name that can be in the settings)
+        for key in ["Equals", "Minus", "=", "-", "−"] {
+            let [with, without] = ["Shift+", ""].map(|shift| format!("Ctrl+{shift}{key}"));
+            assert_eq!(Chord::parse(&with), Chord::parse(&without), "{key}");
+        }
     }
 }
