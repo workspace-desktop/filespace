@@ -131,7 +131,10 @@ impl Window {
     /// The tooltips of everything there is.
     fn all(&mut self) -> Tips {
         self.ctx.memory_mut(|m| m.set_everything_is_visible(true));
-        self.frame(0.05, None);
+        // (a window comes first, then what is in it, then their tooltips)
+        for _ in 0..3 {
+            self.frame(0.05, None);
+        }
         let all = self.frame(0.05, None);
         self.ctx.memory_mut(|m| m.set_everything_is_visible(false));
         self.leave();
@@ -184,6 +187,7 @@ impl Window {
         let all = self.all();
         for tips in all.values() {
             assert!(tips.len() == 1, "{what}: more than one tooltip: {tips:?}");
+            assert!(!tips[0].is_empty(), "{what}: a tooltip without a text");
         }
 
         // all of what is cut off can be read, but only there
@@ -287,7 +291,7 @@ fn everything_has_one_tooltip_that_says_all() {
     fs::write(dir.join("notes.md"), "x").unwrap();
     let list = format!(
         "#EXTM3U\n#EXTINF:-1 group-title=\"Group: {OTHER}\",Station: {OTHER}\nhttps://example.org/a.mp3\n\
-         #EXTINF:-1 group-title=\"Kind: {OTHER}\",Broken: {OTHER}\nmagnet:?a\n"
+         #EXTINF:-1 group-title=\"Kind: {OTHER}\",Broken: {OTHER}\nftp://example.org/b.mp3\n"
     );
     fs::write(dir.join("radio.m3u"), list).unwrap();
 
@@ -350,6 +354,10 @@ fn everything_has_one_tooltip_that_says_all() {
     tab.cursor = Some(path.clone());
     tab.selection = [path].into();
     window.check_with("Inspector: radio.m3u", "Station: ");
+    let all = window.all();
+    for text in ["Cockpit cannot open this kind of address", "/folder/mark"] {
+        assert!(all.values().any(|tips| tips[0].contains(text)), "{text}");
+    }
     window.app.cfg.show_inspector = false;
 
     // a menu with a large font: some things in it are cut off, and some are switched off
@@ -361,6 +369,14 @@ fn everything_has_one_tooltip_that_says_all() {
     window.check_with("view", "Same");
     window.app.ws.tab_mut().query.show_folders = false;
     window.check_with("view without folders", "Same");
+    let why = crate::fs::arrangements::unavailable(window.app.ws.tab()).unwrap();
+    let all = window.all();
+    // (both buttons of "Icon layout", and "Manual")
+    let are_off = all.values().filter(|tips| tips[0].contains(why));
+    assert_eq!(are_off.count(), 3, "{all:?}");
+    let manual = window.whole.iter().find(|(text, _)| text == "Manual");
+    let at = manual.unwrap().1.center();
+    assert_eq!(window.rest(at), [why]);
     window.app.ws.tab_mut().query.show_folders = true;
     egui::Popup::close_all(&ctx);
     window.app.cfg.ui_font_size = size;
