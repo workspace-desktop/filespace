@@ -691,7 +691,9 @@ fn tab_strip(
                                 theme.text_dim
                             },
                         );
-                        if tip(cr, sh, "Close tab", Some(CommandId::CloseTab)).clicked() {
+                        // (the keys close the tab that the user is in)
+                        let keys = (focused && is_active).then_some(CommandId::CloseTab);
+                        if tip(cr, sh, "Close tab", keys).clicked() {
                             actions.push(Action::CloseTabAt {
                                 panel: pid,
                                 index: i,

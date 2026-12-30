@@ -156,7 +156,10 @@ impl Window {
             std::mem::take(&mut self.cut),
             std::mem::take(&mut self.whole),
         );
-        let start = |text: &str| text.split('…').next().unwrap().to_owned();
+        let start = |text: &str| match text.split('…').next().unwrap() {
+            start if LONG.starts_with(start) => LONG.to_owned(),
+            start => start.to_owned(),
+        };
         for (text, at) in &cut {
             self.leave();
             let tips = self.rest(at.center());
@@ -168,10 +171,11 @@ impl Window {
         for (text, at) in whole {
             self.leave();
             let tips = self.rest(at.center());
-            // (a card has the one of its name everywhere, and a name the one of its path)
+            // (a card and a drive have the one of their name everywhere, and a name the one of its path)
             let is_other = |tip: &String| {
                 let of_another = cut.iter().any(|(cut, _)| tip.starts_with(&start(cut)));
-                *tip == text || of_another && what != "Grid" && !tip.ends_with(&text)
+                let is_card = what == "Grid" || tip.ends_with("% used");
+                *tip == text || of_another && !is_card && !tip.ends_with(&text)
             };
             assert!(
                 !tips.iter().any(is_other),
@@ -196,7 +200,7 @@ impl Window {
                 let is_free = inside.iter().all(|(_, button, _)| !button.contains(at));
                 is_free.then_some(at)
             };
-            let Some(free) = [0.02, 0.5, 0.9].into_iter().find_map(free) else {
+            let Some(free) = [0.1, 0.5, 0.9].into_iter().find_map(free) else {
                 continue;
             };
             for (button, at, _) in &inside {
@@ -250,6 +254,19 @@ fn everything_has_one_tooltip_that_says_all() {
     crate::ui::install_fonts(&ctx);
     app.apply_config(&ctx);
     app.cfg.show_inspector = false;
+    // (not those of this computer)
+    app.mounts_refreshed = Some(Instant::now() + Duration::from_secs(3600));
+    app.mounts_cache = [("stick", "Stick"), ("disk", LONG)]
+        .map(|(name, label)| Mount {
+            mount_point: dir.join(name),
+            device: format!("/dev/{name}"),
+            fs_type: "ext4".into(),
+            label: label.into(),
+            total: 100 << 30,
+            free: 25 << 30,
+            removable: true,
+        })
+        .into();
     let mut window = Window {
         ctx: ctx.clone(),
         app,
@@ -282,10 +299,22 @@ fn everything_has_one_tooltip_that_says_all() {
 
     window.app.run(&ctx, CommandId::NewTab);
     window.check("tabs");
-    let close = |(text, _): &&(String, Pos2)| text == egui_phosphor::regular::X;
-    let (_, close) = window.icons.iter().find(close).unwrap().clone();
+    let close = |window: &Window| {
+        let mut all = window.icons.iter();
+        let (_, at) = all
+            .find(|(text, _)| text == egui_phosphor::regular::X)
+            .unwrap();
+        *at
+    };
+    let at = close(&window);
     window.leave();
-    assert_eq!(window.rest(close), ["Close tab  (Ctrl+W)"]);
+    assert_eq!(window.rest(at), ["Close tab  (Ctrl+W)"]);
+    // (the keys would close the other one)
+    window.app.run(&ctx, CommandId::PrevTab);
+    window.leave();
+    window.rest(at);
+    assert_eq!(window.rest(at), ["Close tab"]);
+    window.app.run(&ctx, CommandId::NextTab);
 
     window.width = 500.;
     let deep = dir.join("inside").join(LONG);
