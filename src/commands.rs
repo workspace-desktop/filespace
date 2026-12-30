@@ -405,6 +405,23 @@ impl Keymap {
         }
     }
 
+    /// Those of [`Self::keys_for`] that run the command, as the first one in [`Self::bindings`] gets a key.
+    pub fn working_keys(&self, id: CommandId) -> Vec<String> {
+        let mut keys = self.keys_for(id);
+        keys.retain(|key| {
+            let Some(chord) = Chord::parse(key) else {
+                return false;
+            };
+            let has_it = |keys: &Vec<String>| {
+                let mut chords = keys.iter().filter_map(|key| Chord::parse(key));
+                chords.any(|other| other == chord)
+            };
+            let mut set = self.overrides.iter().filter(|(_, keys)| has_it(keys));
+            set.next().is_none_or(|(owner, _)| *owner == id)
+        });
+        keys
+    }
+
     /// All (chord, command) pairs in effect. User overrides come first and win a chord
     /// shared with a default binding (the shadowed default is dropped).
     pub fn bindings(&self) -> Vec<(Chord, CommandId)> {
@@ -491,6 +508,29 @@ mod tests {
             k.conflicts(CommandId::Trash),
             vec![("Ctrl+T".to_string(), CommandId::NewTab)]
         );
+    }
+
+    #[test]
+    fn only_keys_that_run_a_command_are_shown_for_it() {
+        let mut k = Keymap::default();
+        assert_eq!(k.working_keys(CommandId::CloseTab), ["Ctrl+W", "Ctrl+F4"]);
+        // (written in another way, and one that is none)
+        let keys = ["Ctrl+T", "control + W", "Ctrl+"].map(String::from);
+        k.overrides.insert(CommandId::NewTab, keys.to_vec());
+        k.overrides
+            .insert(CommandId::Trash, vec!["Ctrl+T".into(), "Delete".into()]);
+        let all = k.bindings();
+        for &id in CommandId::ALL {
+            let works = |key: &String| {
+                let chord = Chord::parse(key);
+                all.iter()
+                    .any(|(c, of)| Some(c) == chord.as_ref() && *of == id)
+            };
+            let mut keys = k.keys_for(id);
+            keys.retain(works);
+            assert_eq!(k.working_keys(id), keys, "{id:?}");
+        }
+        assert_eq!(k.working_keys(CommandId::CloseTab), ["Ctrl+F4"]);
     }
 
     #[test]

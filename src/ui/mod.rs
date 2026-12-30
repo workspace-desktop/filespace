@@ -616,14 +616,15 @@ impl Shared<'_> {
             self.act(action);
         }
     }
-    /// Display text of the first key binding of a command ("" if unbound).
+    /// The first keys that run a command ("" if there are none).
     pub fn shortcut(&self, id: CommandId) -> String {
         shortcut_text(self.cfg, id)
     }
 }
 
 pub fn shortcut_text(cfg: &Config, id: CommandId) -> String {
-    cfg.keymap.keys_for(id).first().cloned().unwrap_or_default()
+    let keys = cfg.keymap.working_keys(id);
+    keys.into_iter().next().unwrap_or_default()
 }
 
 /// Modal/popup surfaces. Only one is open at a time; Escape closes and returns focus to the panel.

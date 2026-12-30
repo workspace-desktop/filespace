@@ -653,7 +653,7 @@ fn palette_rows(
     }
     let mut scored: Vec<(u32, PalRow)> = Vec::new();
     for &id in CommandId::ALL {
-        let keys = cfg.keymap.keys_for(id).join(" ");
+        let keys = cfg.keymap.working_keys(id).join(" ");
         let cat_label = format!("{} {}", id.category(), id.label());
         let label = state.fuzzy.indices(q, id.label());
         let mut best = label
@@ -836,7 +836,7 @@ pub fn show(
                 let _ = star;
                 right -= 24.0;
                 // shortcut chips
-                let keys = sh.cfg.keymap.keys_for(row.id);
+                let keys = sh.cfg.keymap.working_keys(row.id);
                 for k in keys.iter().rev() {
                     right = paint_chip(ui, &theme, right, rect.center().y, k, dim) - 4.0;
                 }

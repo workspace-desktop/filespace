@@ -427,6 +427,41 @@ fn everything_has_one_tooltip_that_says_all() {
     assert_eq!(window.rest(at), ["Close tab"]);
     window.app.run(&ctx, CommandId::NextTab);
 
+    // keys that another command has taken over
+    let keys = ["Ctrl+T", "Ctrl+W", "F5"].map(String::from);
+    let set = &mut window.app.cfg.keymap.overrides;
+    set.insert(CommandId::NewTab, keys.into());
+    window.leave();
+    assert_eq!(window.rest(at), ["Close tab  (Ctrl+F4)"]);
+    let all = window.all();
+    let mut all = all.values().map(|tips| &*tips[0]);
+    assert!(all.any(|tip| tip.ends_with("Newest 1,000; refresh with Ctrl+R.")));
+    for (query, found, other) in [
+        ("Close Tab", ["Close Tab", "Ctrl+F4"], "Ctrl+W"),
+        ("Ctrl+W", ["New Tab", "Ctrl+T"], "Close Tab"),
+    ] {
+        window.app.popup = None;
+        window.app.run(&ctx, CommandId::CommandPalette);
+        let Some(Popup::Palette(palette)) = &mut window.app.popup else {
+            panic!("no palette");
+        };
+        palette.text = query.into();
+        window.check_with("palette", found[1]);
+        let has = |text| window.whole.iter().any(|(all, _)| all == text);
+        assert!(found.into_iter().all(has) && !has(other), "{query}");
+    }
+    window.app.run(&ctx, CommandId::Options);
+    let Some(Popup::Options(options)) = &mut window.app.popup else {
+        panic!("no options");
+    };
+    options.search = "close tab".into();
+    window.check_with("Key Bindings", "Ctrl+F4");
+    let all = window.all();
+    let mut all = all.values().map(|tips| &*tips[0]);
+    assert!(all.any(|tip| tip == "Also bound to: New Tab"));
+    window.app.popup = None;
+    window.app.cfg.keymap.overrides.clear();
+
     window.width = 500.;
     let deep = dir.join("inside").join(LONG);
     window.app.navigate(None, deep, Destination::CurrentTab);

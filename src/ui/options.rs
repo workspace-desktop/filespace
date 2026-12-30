@@ -1592,23 +1592,19 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(RichText::new(k).small().color(color));
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(ph::X).small().color(theme.text_dim),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Remove binding")
-                                    .clicked()
-                                {
+                                let x = RichText::new(ph::X).small().color(theme.text_dim);
+                                let x = ui
+                                    .add(egui::Button::new(x).frame(false))
+                                    .on_hover_text("Remove binding");
+                                if x.clicked() {
                                     remove = Some(i);
                                 }
-                            })
-                            .response;
-                        if !others.is_empty() {
+                                x.contains_pointer()
+                            });
+                        if !others.is_empty() && !r.inner {
                             let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
-                            r.on_hover_text(format!("Also bound to: {}", names.join(", ")));
+                            r.response
+                                .on_hover_text(format!("Also bound to: {}", names.join(", ")));
                         }
                     }
                     if let Some(i) = remove {
