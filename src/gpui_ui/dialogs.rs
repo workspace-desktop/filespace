@@ -379,7 +379,7 @@ impl Cockpit {
                                 div()
                                     .flex()
                                     .gap_3()
-                                    .child(self.core.cfg.keymap.keys_for(command).join(", "))
+                                    .child(self.core.cfg.keymap.working_keys(command).join(", "))
                                     .child(
                                         div()
                                             .id(("favorite-command", index))
