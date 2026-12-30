@@ -14,6 +14,7 @@ struct Screen {
     grabs: Vec<ViewportCommand>,
     /// Something asks for one more pass in each frame, such as a new layout.
     again: bool,
+    size: egui::Vec2,
 }
 
 /// Start the test `name` again in a process of its own, with settings of its own in a new folder.
@@ -59,6 +60,7 @@ impl Screen {
             time: 0.,
             grabs: vec![],
             again: false,
+            size: SIZE,
         }
     }
 
@@ -66,7 +68,7 @@ impl Screen {
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
         self.time += 0.3;
         let mut input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE)),
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             ..Default::default()
@@ -1577,6 +1579,24 @@ fn only_its_slider_changes_the_size_of_a_panel() {
     let [same, sidebar, still] = slide("Sidebar width");
     assert_eq!([same, still], [zoom, inspector]);
     assert_ne!(sidebar, 191.);
+    // The last value counts, also if it is the first one again right in the next frame.
+    for name in ["Sidebar width", "Inspector size"] {
+        let unit = field(&mut screen, name);
+        let mut values = [100., 60.].map(|x| {
+            for step in click(unit + vec2(x, 0.)) {
+                screen.frame(step);
+            }
+            settle(&mut screen)
+        });
+        assert_ne!(values[0], values[1], "{name}");
+        let [there, press, _] = click(unit + vec2(100., 0.));
+        let [back, _, release] = click(unit + vec2(60., 0.));
+        for step in [there, press, [back, release].concat()] {
+            screen.frame(step);
+        }
+        values[0] = settle(&mut screen);
+        assert_eq!(values[0], values[1], "{name}");
+    }
     // or the number typed there, once it is complete
     for (name, number) in [("Sidebar width", "240"), ("Inspector size", "280")] {
         let unit = field(&mut screen, name);
@@ -1591,6 +1611,125 @@ fn only_its_slider_changes_the_size_of_a_panel() {
         settle(&mut screen);
     }
     assert_eq!(sizes(&screen), [zoom, 240., 280.]);
+}
+
+/// In a small window the panels are smaller, but it isn't what somebody has set.
+#[test]
+fn a_small_window_squeezes_the_panels_only_for_a_while() {
+    use crate::config::InspectorDock::{Bottom, Right};
+    let name = "a_small_window_squeezes_the_panels_only_for_a_while";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let mut screen = Screen::new(profile);
+    // Returns how the sidebar and the Inspector are drawn, and what is saved.
+    let sizes = |screen: &mut Screen, size: egui::Vec2, events: Vec<Vec<Event>>| {
+        screen.size = size;
+        for events in events.into_iter().chain([vec![], vec![], vec![]]) {
+            screen.frame(events);
+        }
+        let edge = |panel| egui::Id::new(panel).with("edge");
+        let edge = |panel| screen.ctx.read_response(edge(panel)).unwrap().rect.min;
+        let cfg = &screen.app.cfg;
+        let inspector = match cfg.inspector_dock {
+            _ if !cfg.show_inspector => 0.,
+            Right => size.x - edge("inspector-right").x - 2.,
+            Bottom => size.y - edge("inspector-bottom").y - 4.,
+        };
+        let drawn = [edge("sidebar").x + 2., inspector];
+        (drawn, [cfg.sidebar_width, cfg.inspector_size])
+    };
+    let small = vec2(700., 500.);
+    // as the sliders in Options do it
+    let set = |screen: &mut Screen, panel: &str, size: f32| {
+        crate::ui::chrome::set_panel_size(&screen.ctx, panel, size);
+        screen.app.cfg.inspector_size = size;
+    };
+    for again in [false, true] {
+        screen.again = again;
+        screen.app.cfg.inspector_dock = Right;
+        screen.app.cfg.show_inspector = true;
+        set(&mut screen, "inspector-right", 200.);
+        let own = [200., 240.]; // (its smallest size)
+        assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
+        set(&mut screen, "inspector-right", 340.);
+        let own = [200., 340.];
+        assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
+        assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
+        assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
+        // Set while it is hidden, and shown in the small window first.
+        screen.app.cfg.show_inspector = false;
+        sizes(&mut screen, small, vec![]);
+        set(&mut screen, "inspector-right", 400.);
+        sizes(&mut screen, small, vec![]);
+        screen.app.cfg.show_inspector = true;
+        let own = [200., 400.];
+        assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
+        assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
+        // A click on an edge changes nothing, but somebody who drags it means it.
+        let clicks = [click(pos2(116., 300.)), click(pos2(436., 300.))].concat();
+        assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
+        assert_eq!(sizes(&mut screen, small, clicks), ([116., 264.], own));
+        // Nor does it if there is no room to drag it to, or if the sidebar comes or goes while the
+        // edge is held.
+        let drag = |from: f32, to: f32| {
+            let [there, press, _] = click(pos2(from, 300.));
+            let [to, _, release] = click(pos2(to, 300.));
+            vec![there, press, to, release]
+        };
+        let wider = [drag(116., 150.), drag(436., 400.)].concat();
+        assert_eq!(sizes(&mut screen, small, wider), ([116., 264.], own));
+        assert_eq!(sizes(&mut screen, small, drag(116., 90.)).1, own);
+        for shown in [true, false] {
+            screen.app.cfg.show_sidebar = !shown;
+            for _ in 0..3 {
+                screen.frame(vec![]);
+            }
+            let edge = egui::Id::new("inspector-right").with("edge");
+            let line = screen.ctx.read_response(edge).unwrap().rect.min.x + 2.;
+            let [there, press, release] = click(pos2(line, 300.));
+            screen.frame(there);
+            screen.frame(press);
+            screen.app.cfg.show_sidebar = shown;
+            // (a hand that isn't quite still, along the line)
+            let along = vec![Event::PointerMoved(pos2(line, 310.))];
+            for step in [vec![], vec![], along, vec![], release, vec![]] {
+                screen.frame(step);
+            }
+            assert_eq!(screen.app.cfg.inspector_size, 400., "{shown}");
+        }
+        screen.app.cfg.show_sidebar = true;
+        assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
+        // Nor if a key hides it in the same moment, and there is more room when it is back.
+        let [there, press, release] = click(pos2(436., 300.));
+        let mut hide = key(Key::Space, Modifiers::NONE);
+        hide.insert(0, Event::PointerMoved(pos2(426., 300.)));
+        for step in [there, press, vec![], hide, vec![], release, vec![]] {
+            screen.frame(step);
+        }
+        assert!(!screen.app.cfg.show_inspector);
+        screen.app.cfg.show_inspector = true;
+        assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
+        assert_eq!(sizes(&mut screen, small, vec![]), ([116., 264.], own));
+        let [there, press, _] = click(pos2(436., 300.));
+        let [to, _, release] = click(pos2(456., 300.));
+        let own = [200., 244.];
+        let dragged = sizes(&mut screen, small, vec![there, press, to, release]);
+        assert_eq!(dragged, ([116., 244.], own));
+        assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
+        // At the bottom it has a size of its own.
+        screen.app.cfg.inspector_dock = Bottom;
+        set(&mut screen, "inspector-bottom", 300.);
+        let own = [200., 300.];
+        assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
+        let (drawn, saved) = sizes(&mut screen, vec2(1100., 480.), vec![]);
+        assert!(drawn[1] < 300., "{drawn:?}");
+        assert_eq!(saved, own);
+        assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
+        screen.app.cfg.inspector_dock = Right;
+        let own = [200., 244.];
+        assert_eq!(sizes(&mut screen, SIZE, vec![]), (own, own));
+    }
 }
 
 /// What is pressed runs what the options say, and no other command.

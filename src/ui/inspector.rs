@@ -1571,7 +1571,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     }
 
     // ---- content
-    let rect = ui.available_rect_before_wrap();
+    let rect = content_rect(ui);
     let mut content_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -1853,7 +1853,7 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
     }
     show_list_online(state);
     toolbar(ui, state, sh, Path::new(address.as_str()), Tools::default());
-    let rect = ui.available_rect_before_wrap();
+    let rect = content_rect(ui);
     let mut content = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -2281,6 +2281,16 @@ fn tool_text_button(
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, color);
     resp.on_hover_text(tip)
+}
+
+/// Where the content goes. Without the properties below it, a list in there ends above the round
+/// corner of the window, as the one in the sidebar does.
+fn content_rect(ui: &mut egui::Ui) -> Rect {
+    let mut rect = ui.available_rect_before_wrap();
+    ui.expand_to_include_rect(rect); // (so that the panel stays as high)
+    let round = chrome::corners(ui.ctx(), rect);
+    rect.max.y -= f32::from(round.sw.max(round.se));
+    rect
 }
 
 /// The line between the content and the properties. Call after [`show`].

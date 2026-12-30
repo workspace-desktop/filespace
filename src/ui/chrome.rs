@@ -588,8 +588,46 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
 
 /// Give an egui panel another width or height than the one egui remembers.
 pub fn set_panel_size(ctx: &egui::Context, panel: &str, size: f32) {
+    let id = Id::new(panel);
+    ctx.data_mut(|d| {
+        d.insert_temp(id.with("size"), size);
+        d.insert_persisted(id, panel_state(size));
+    });
+}
+
+fn panel_state(size: f32) -> PanelState {
     let outer_rect = Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(size));
-    ctx.data_mut(|d| d.insert_persisted(Id::new(panel), PanelState { outer_rect }));
+    PanelState { outer_rect }
+}
+
+/// Show `panel`, whose id is `name`, and return its width or height: the one it was given last, by
+/// its edge or by [`set_panel_size`], and `first` before that. A window that is too small for it
+/// draws it smaller, but only for as long as it is. `limits` can have less room than its smallest
+/// size.
+pub fn docked<R>(
+    ui: &mut Ui,
+    name: &str,
+    first: f32,
+    limits: egui::Rangef,
+    panel: egui::Panel,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> f32 {
+    let ctx = ui.ctx().clone();
+    let id = Id::new(name);
+    let size = ctx.data_mut(|d| {
+        let own = d.get_temp(id.with("size")).unwrap_or(first);
+        let size = own.max(limits.min);
+        d.insert_temp(id.with("size"), size);
+        d.insert_temp(id.with("limits"), limits); // for `panel_edge`
+        d.insert_persisted(id, panel_state(size));
+        size
+    });
+    panel
+        .resizable(false) // see `panel_edge`
+        .min_size(limits.min)
+        .max_size(limits.max)
+        .show(ui, contents);
+    size
 }
 
 /// Where a panel is docked.
@@ -652,13 +690,37 @@ pub fn panel_edge(ui: &Ui, theme: &Theme, panel: &str, dock: Dock, reach: [f32; 
         ui.painter().vline(line, rect.y_range(), stroke);
     }
     if let Some(to) = dragged_line(ui, &resp, pos2(line, line)) {
+        let to = if dock == Dock::Bottom { to.y } else { to.x };
         // The panel keeps this within its limits when it is drawn next.
         match dock {
-            Dock::Left => rect.max.x = to.x.max(rect.min.x),
-            Dock::Right => rect.min.x = to.x.min(rect.max.x),
-            Dock::Bottom => rect.min.y = to.y.min(rect.max.y),
+            Dock::Left => rect.max.x = to.max(rect.min.x),
+            Dock::Right => rect.min.x = to.min(rect.max.x),
+            Dock::Bottom => rect.min.y = to.min(rect.max.y),
         }
-        ui.ctx().data_mut(|d| d.insert_persisted(id, state));
+        let (to, moved) = match dock {
+            Dock::Left | Dock::Right => (rect.width(), resp.drag_delta().x),
+            Dock::Bottom => (rect.height(), resp.drag_delta().y),
+        };
+        ui.ctx().data_mut(|d| {
+            d.insert_persisted(id, state);
+            // The size of its own that `docked` gives a panel. A press alone doesn't change it, nor
+            // does a line that moves away from the pointer, because another panel is shown or the
+            // window is resized.
+            let own = d.get_temp::<f32>(id.with("size"));
+            let limits = d.get_temp::<egui::Rangef>(id.with("limits"));
+            if moved != 0.0
+                && let (Some(own), Some(limits)) = (own, limits)
+            {
+                // Where the window leaves no more room, nothing moves, so a larger size stays.
+                let to = to.max(limits.min);
+                let size = if to < limits.max {
+                    to
+                } else {
+                    own.max(limits.max)
+                };
+                d.insert_temp(id.with("size"), size);
+            }
+        });
         ui.ctx().request_repaint();
     }
 }

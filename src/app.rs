@@ -2933,67 +2933,60 @@ impl FilespaceApp {
 
             // window chrome (ui::chrome): the sidebar and a right-docked inspector get a header-bar
             // segment on top; surfaces touching a window corner are rounded
-            use ui::chrome::{Dock, Side, corners_at, panel_edge, side_header};
+            use ui::chrome::{Dock, Side, corners_at, docked, panel_edge, side_header};
             let side = sh.cfg.show_sidebar;
             let insp_right =
                 sh.cfg.show_inspector && sh.cfg.inspector_dock == config::InspectorDock::Right;
             let insp_bottom = sh.cfg.show_inspector && !insp_right;
             if side {
-                let r = egui::Panel::left("sidebar")
-                    .resizable(false) // see `panel_edge`
-                    .default_size(sh.cfg.sidebar_width)
-                    .min_size(140.0)
-                    .max_size(
-                        (ui.available_width() - 320.0 - if insp_right { 264.0 } else { 0.0 })
-                            .max(0.0),
-                    )
-                    .frame(egui::Frame::new())
-                    .show(ui, |ui| {
-                        side_header(ui, &mut sh, Side::Sidebar);
-                        // On Workspace a border can go all around it, below the header.
-                        let part = sh.theme.parts.as_ref().map(|parts| &parts.sidebar);
-                        egui::Frame::new()
-                            .fill(part.map_or(sh.theme.surface, |part| part.flat))
-                            .stroke(part.map(|part| part.border).unwrap_or_default())
-                            .corner_radius(corners_at(&ctx, false, false, true, false))
-                            .show(ui, |ui| ui::sidebar::show(ui, &mut sh, ws))
-                    });
-                sizes.0 = Some(r.response.rect.width());
+                let room = ui.available_width() - 320.0 - if insp_right { 264.0 } else { 0.0 };
+                let limits = egui::Rangef::new(140.0, room.max(0.0));
+                let panel = egui::Panel::left("sidebar").frame(egui::Frame::new());
+                let width = sh.cfg.sidebar_width;
+                sizes.0 = Some(docked(ui, "sidebar", width, limits, panel, |ui| {
+                    side_header(ui, &mut sh, Side::Sidebar);
+                    // On Workspace a border can go all around it, below the header.
+                    let part = sh.theme.parts.as_ref().map(|parts| &parts.sidebar);
+                    let radius = corners_at(&ctx, false, false, true, false);
+                    egui::Frame::new()
+                        .fill(part.map_or(sh.theme.surface, |part| part.flat))
+                        .stroke(part.map(|part| part.border).unwrap_or_default())
+                        .corner_radius(radius)
+                        // The list ends above the round corner of the window: where it goes on, egui
+                        // paints a strip of color, which would reach out of the corner.
+                        .inner_margin(egui::Margin {
+                            bottom: radius.sw as i8,
+                            ..Default::default()
+                        })
+                        .show(ui, |ui| ui::sidebar::show(ui, &mut sh, ws))
+                }));
             }
             if sh.cfg.show_inspector {
                 let right = insp_right;
-                let panel = if right {
-                    egui::Panel::right("inspector-right")
+                let (panel, name, min, room) = if right {
+                    let room = ui.available_width() - 320.0;
+                    let name = "inspector-right";
+                    (egui::Panel::right(name), name, 240.0, room)
                 } else {
-                    egui::Panel::bottom("inspector-bottom")
+                    let room = ui.available_height() - 220.0;
+                    let name = "inspector-bottom";
+                    (egui::Panel::bottom(name), name, 160.0, room)
                 };
+                let limits = egui::Rangef::new(min, room.max(0.0));
                 let radius = if right {
                     corners_at(&ctx, false, true, false, true)
                 } else {
                     corners_at(&ctx, false, false, !side, true)
                 };
-                let r = panel
-                    .resizable(false)
-                    .default_size(sh.cfg.inspector_size)
-                    .min_size(if right { 240.0 } else { 160.0 })
-                    .max_size(if right {
-                        (ui.available_width() - 320.0).max(0.0)
-                    } else {
-                        (ui.available_height() - 220.0).max(0.0)
-                    })
-                    .frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius))
-                    .show(ui, |ui| {
-                        if right {
-                            side_header(ui, &mut sh, Side::Inspector);
-                        }
-                        ui::inspector::show(ui, inspector, &mut sh, ws);
-                        ui::inspector::properties_edge(ui, inspector, sh.theme);
-                    });
-                sizes.1 = Some(if right {
-                    r.response.rect.width()
-                } else {
-                    r.response.rect.height()
-                });
+                let panel = panel.frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius));
+                let size = sh.cfg.inspector_size;
+                sizes.1 = Some(docked(ui, name, size, limits, panel, |ui| {
+                    if right {
+                        side_header(ui, &mut sh, Side::Inspector);
+                    }
+                    ui::inspector::show(ui, inspector, &mut sh, ws);
+                    ui::inspector::properties_edge(ui, inspector, sh.theme);
+                }));
             }
             let radius = corners_at(
                 &ctx,
@@ -3027,7 +3020,7 @@ impl FilespaceApp {
                     new_favs = s.favorites_changed.clone();
                 }
                 Some(Popup::Options(s)) => {
-                    // The sizes that the panels really have, so only a slider changes them.
+                    // The sizes that the panels have by now, so only a slider changes them.
                     s.draft.sidebar_width = sh.cfg.sidebar_width;
                     s.draft.inspector_size = sh.cfg.inspector_size;
                     let (keep, c) = ui::options::show(&ctx, s, &mut sh);
@@ -3054,6 +3047,7 @@ impl FilespaceApp {
                 use ui::chrome::set_panel_size;
                 if c.sidebar_width != self.cfg.sidebar_width {
                     set_panel_size(&ctx, "sidebar", c.sidebar_width);
+                    sizes.0 = None; // (it had that one before)
                 }
                 if c.inspector_size != self.cfg.inspector_size {
                     let panel = match c.inspector_dock {
@@ -3061,6 +3055,7 @@ impl FilespaceApp {
                         config::InspectorDock::Bottom => "inspector-bottom",
                     };
                     set_panel_size(&ctx, panel, c.inspector_size);
+                    sizes.1 = None;
                 }
                 self.cfg = c;
                 self.cfg_dirty = true;

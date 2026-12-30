@@ -202,6 +202,8 @@ Filespace 1 Alpha, the first version for everybody. Not yet released.
   panels too. The columns next to it change, and the others keep their width.
 - The edges of the sidebar, the Inspector and its properties can be dragged from both sides,
   and the sidebar and Inspector sizes in Options take effect.
+- A small window no longer makes the sidebar and the Inspector narrower for good. They get their size back
+  as soon as there is room. Nor does a light strip reach out of the window's round corners there.
 - A hostile font can no longer end Filespace: the preview helper draws its letters, as it does with
   pictures. Half-transparent parts of previews are no longer too dark.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
