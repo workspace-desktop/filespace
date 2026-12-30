@@ -508,17 +508,15 @@ fn extract_with(
             place_extracted(&out, at, made, &dest_parent, &stem, private)
         };
         let made_dir = |p: &Path| super::ops_ident::made_dir(p).map_err(failed);
-        let mode = if private { 0o700 } else { 0o777 };
         // (not called like the archive: this drive may take fewer names than the one that it is on)
-        let tmp = make_temp_dir(&dest_parent, "extract", mode)?;
+        let tmp = make_temp_dir(&dest_parent, "extract", 0o700)?;
         let (folder, made) = made_dir(&tmp)?;
-        let result = if !private {
-            extract_into(&tmp, &folder, made)
-        } else if !only_for_user(&folder) {
+        let result = if private && !only_for_user(&folder) {
             Err(NOT_PRIVATE.into())
         } else {
-            // An archive can change the permissions of the folder that it is extracted into, so that
-            // is another one in there.
+            // Nobody else may add a link in there that a program follows. An archive can change the permissions of
+            // the folder that it is extracted into, so that is another one in there.
+            let mode = if private { 0o700 } else { 0o777 };
             make_temp_dir(&inside(&folder), "extract", mode).and_then(|at| {
                 let (inner, made) = made_dir(&at)?;
                 let placed = extract_into(&at, &inner, made)?;
@@ -3046,15 +3044,31 @@ fn place_extracted(
 
 /// Rename `from` to `dir/name`, or "name (2)" … if taken (never overwrites).
 fn place_unique(from: &Path, dir: &Path, name: &OsStr, is_dir: bool) -> Result<PathBuf, String> {
-    for _ in 0..1000 {
+    // (a folder that can't be written to can't get into another one)
+    let folder = is_dir
+        .then(|| super::ops_ident::pin_dir(from).ok())
+        .flatten();
+    let closed = folder.and_then(|(open, path)| {
+        let mode = super::ops_ident::mode_now(&open).ok()?;
+        (mode & 0o200 == 0).then_some((open, path, mode))
+    });
+    let allow = |more| {
+        if let Some((_, path, mode)) = &closed {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | more));
+        }
+    };
+    allow(0o200);
+    let place = |_| {
         let target = unique_target(dir, name, is_dir);
         match rename_noreplace(from, &target) {
-            Ok(()) => return Ok(target),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue, // lost a race; pick again
-            Err(e) => return Err(format!("Cannot create “{}”: {e}", target.display())),
+            Ok(()) => Some(Ok(target)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => None, // lost a race; pick again
+            Err(e) => Some(Err(format!("Cannot create “{}”: {e}", target.display()))),
         }
-    }
-    Err("Cannot find a free name".into())
+    };
+    let placed = (0..1000).find_map(place);
+    allow(0);
+    placed.unwrap_or_else(|| Err("Cannot find a free name".into()))
 }
 
 fn unique_target(dir: &Path, name: &OsStr, is_dir: bool) -> PathBuf {
@@ -4089,7 +4103,7 @@ mod tests {
                 let got = extract_with(tools, &parts[0], &out, &no).unwrap();
                 let (name, text) = match label.as_str() {
                     "mode" if private => ("mode", "700\n700\n".into()),
-                    "mode" => ("mode", format!("{usual:o}\n{usual:o}\n")),
+                    "mode" => ("mode", format!("{usual:o}\n700\n")),
                     _ => (&*secret, "text".to_string()),
                 };
                 let mode = fs::metadata(&got).unwrap().mode() & 0o777;
@@ -4156,6 +4170,39 @@ mod tests {
                 assert_eq!(asked, [0], "{modes:?}");
             }
             assert_eq!(names(&d), ["a.tar.001", "a.tar.002", "a.tar.003"]);
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn nothing_private_is_extracted_to_where_others_can_read_it() {
+        let d = tmpdir("extracted-shared");
+        let (no, out) = (AtomicBool::new(false), d.join("out"));
+        fs::create_dir(&out).unwrap();
+        let unrar = Tools {
+            unrar: program(&d, "unrar", &format!("{UNRAR}touch file \"$d/ran\"")),
+            ..Default::default()
+        };
+        // (the program reads these volumes itself, so nothing is joined there before)
+        let parts = ["x.part1.rar", "x.part2.rar"].map(|name| d.join(name));
+        for (part, rar) in parts.iter().zip(RAR) {
+            fs::write(part, rar).unwrap();
+        }
+        for (mode, expected) in [
+            (0o600, Err(NOT_PRIVATE.into())),
+            (0o644, Ok(out.join("file"))),
+        ] {
+            fs::set_permissions(&parts[1], fs::Permissions::from_mode(mode)).unwrap();
+            SHARED.set(Some(vec![]));
+            let got = extract_with(&unrar, &parts[0], &out, &no);
+            SHARED.take();
+            assert_eq!(got, expected, "{mode:o}");
+            // (not even for a moment)
+            assert_eq!(d.join("ran").exists(), got.is_ok(), "{mode:o}");
+            assert_eq!(
+                fs::read_dir(&out).unwrap().count(),
+                usize::from(got.is_ok())
+            );
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -5228,7 +5275,13 @@ mod tests {
     /// and put a link to a folder of the user in its place.
     #[test]
     fn a_link_in_the_place_of_the_folder_is_not_followed() {
-        for files in ["one", "one two"] {
+        // (or the one in it, which only the user can do)
+        for (files, inner) in [
+            ("one", ""),
+            ("one two", ""),
+            ("one", "/.*-*"),
+            ("one two", "/.*-*"),
+        ] {
             let d = tmpdir("swapped");
             let (out, private) = (d.join("out"), d.join("private"));
             fs::create_dir(&out).unwrap();
@@ -5240,10 +5293,12 @@ mod tests {
                 bsdtar: program(
                     &d,
                     "bsdtar",
-                    "tmp=$(echo \"$d\"/out/.extract.cockpit-*)\n\
-                     mv \"$tmp\" \"$d/moved\" && ln -s \"$d/private\" \"$tmp\"\n\
-                     echo 'bsdtar: Error opening archive: Unrecognized archive format' >&2\n\
-                     exit 1",
+                    &format!(
+                        "tmp=$(echo \"$d\"/out/.extract.cockpit-*{inner})\n\
+                         mv \"$tmp\" \"$d/moved\" && ln -s \"$d/private\" \"$tmp\"\n\
+                         echo 'bsdtar: Error opening archive: Unrecognized archive format' >&2\n\
+                         exit 1"
+                    ),
                 ),
                 tar: program(
                     &d,
@@ -5258,6 +5313,9 @@ mod tests {
             if files == "one" {
                 assert_eq!(got, Ok(out.join("one")));
                 assert_eq!(fs::read_to_string(out.join("one")).unwrap(), "new\n");
+            } else if inner.is_empty() {
+                assert_eq!(got, Ok(out.join("a")));
+                assert_eq!(names(&out.join("a")), ["one", "two"]);
             } else {
                 let e = "The folder with the extracted files was moved";
                 assert_eq!(got, Err(e.into()));
@@ -5266,6 +5324,38 @@ mod tests {
             }
             fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    /// Archives of programs often have such folders.
+    #[test]
+    fn a_folder_that_cannot_be_written_to_is_extracted() {
+        let d = tmpdir("read-only-folder");
+        let (no, out) = (AtomicBool::new(false), d.join("out"));
+        for name in ["folder/", "./"] {
+            let mut tar = tar_folder(name, 0o555);
+            for file in ["one", "two"] {
+                tar.extend(tar_member(&format!("{name}{file}"), b"text"));
+            }
+            tar.resize(tar.len() + 1024, 0);
+            fs::write(d.join("folder.tar"), tar).unwrap();
+            for (label, tools) in tool_sets() {
+                if !tools.can_extract(&d.join("folder.tar")) {
+                    continue;
+                }
+                fs::create_dir(&out).unwrap();
+                let got = extract_with(&tools, &d.join("folder.tar"), &out, &no);
+                assert_eq!(got, Ok(out.join("folder")), "{label} {name}");
+                assert_eq!(names(&out), ["folder"], "{label} {name}");
+                let folder = out.join("folder");
+                assert_eq!(names(&folder), ["one", "two"], "{label} {name}");
+                // (bsdtar leaves the permissions of the folder that it extracts into alone)
+                let mode = fs::metadata(&folder).unwrap().mode() & 0o777;
+                assert!(mode == 0o555 || name == "./", "{label}: {mode:o}");
+                fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::remove_dir_all(&out).unwrap();
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

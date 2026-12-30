@@ -138,6 +138,11 @@ First public version (0.1.0), not yet tagged.
   name of a drive. And Cockpit counts what came out: if a file is missing, that is an error.
 - A ZIP is an error if `unzip` made an empty file because it doesn't know how that one is compressed,
   or made a path shorter because it was too long. It only calls that a warning.
+- Files are extracted in a folder that only the user can open, and moved to their place once all of
+  them are there. In a folder where others may write as well, somebody could put a link in between,
+  and `unzip` would have written to where it leads.
+- An archive can be extracted if the only folder in it can't be written to. That was an error
+  ("Permission denied").
 - A ZIP with links that is extracted to a drive that can't hold them (many USB sticks) is an error if
   `unzip` does it, as with the other programs. The links were just missing.
 - A copy, a new file, an archive or an extracted file that doesn't fit on a network drive is an
