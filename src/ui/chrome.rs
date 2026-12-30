@@ -588,7 +588,12 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
 
 /// Give an egui panel another width or height than the one egui remembers.
 pub fn set_panel_size(ctx: &egui::Context, panel: &str, size: f32) {
-    give_panel_size(ctx, Id::new(panel), panel_state(size));
+    let id = Id::new(panel);
+    ctx.data_mut(|d| {
+        d.insert_temp(id.with("size"), size);
+        d.remove_temp::<()>(id.with("dragged"));
+        d.insert_persisted(id, panel_state(size));
+    });
 }
 
 fn panel_state(size: f32) -> PanelState {
@@ -596,38 +601,39 @@ fn panel_state(size: f32) -> PanelState {
     PanelState { outer_rect }
 }
 
-fn give_panel_size(ctx: &egui::Context, panel: Id, state: PanelState) {
-    ctx.data_mut(|d| {
-        d.insert_temp(panel.with("given"), ());
-        d.insert_persisted(panel, state);
-    });
-}
-
 /// Show `panel`, whose id is `name`, and return its width or height: the one it was given last, by
 /// its edge or by [`set_panel_size`], and `first` before that. A window that is too small for it
-/// draws it smaller, but only for as long as it is.
+/// draws it smaller, but only for as long as it is. `limits` can have less room than its smallest
+/// size.
 pub fn docked<R>(
     ui: &mut Ui,
     name: &str,
     dock: Dock,
     first: f32,
+    limits: egui::Rangef,
     panel: egui::Panel,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> f32 {
     let ctx = ui.ctx().clone();
     let id = Id::new(name);
-    let own = id.with("own size");
-    let given = ctx.data_mut(|d| d.remove_temp::<()>(id.with("given")));
-    let kept = ctx.data(|d| d.get_temp(own)).unwrap_or(first);
-    if given.is_none() {
-        ctx.data_mut(|d| d.insert_persisted(id, panel_state(kept)));
+    let own = id.with("size");
+    let dragged = ctx.data_mut(|d| d.remove_temp::<()>(id.with("dragged")));
+    let mut size = ctx.data(|d| d.get_temp(own)).unwrap_or(first);
+    size = size.max(limits.min);
+    if dragged.is_none() {
+        ctx.data_mut(|d| d.insert_persisted(id, panel_state(size)));
     }
+    let panel = panel
+        .resizable(false) // see `panel_edge`
+        .min_size(limits.min)
+        .max_size(limits.max);
     let drawn = panel.show(ui, contents).response.rect;
-    let size = match dock {
-        _ if given.is_none() => kept,
-        Dock::Bottom => drawn.height(),
-        Dock::Left | Dock::Right => drawn.width(),
-    };
+    if dragged.is_some() {
+        size = match dock {
+            Dock::Left | Dock::Right => drawn.width(),
+            Dock::Bottom => drawn.height(),
+        };
+    }
     ctx.data_mut(|d| d.insert_temp(own, size));
     size
 }
@@ -698,7 +704,10 @@ pub fn panel_edge(ui: &Ui, theme: &Theme, panel: &str, dock: Dock, reach: [f32; 
             Dock::Right => rect.min.x = to.x.min(rect.max.x),
             Dock::Bottom => rect.min.y = to.y.min(rect.max.y),
         }
-        give_panel_size(ui.ctx(), id, state);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(id.with("dragged"), ());
+            d.insert_persisted(id, state);
+        });
         ui.ctx().request_repaint();
     }
 }
