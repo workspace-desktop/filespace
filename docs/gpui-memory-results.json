@@ -10,8 +10,8 @@
     "results": [
       {
         "edition": "egui-1",
-        "binary": "target/release/filespace",
-        "folder": "/tmp/filespace-gpui-comparison-data/flat",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
         "commands": "ViewDetails",
         "warmup_seconds": 8,
         "samples": [
@@ -82,8 +82,8 @@
       },
       {
         "edition": "gpui-1",
-        "binary": "target/release/filespace-gpui",
-        "folder": "/tmp/filespace-gpui-comparison-data/flat",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
         "commands": "ViewDetails",
         "warmup_seconds": 8,
         "samples": [
@@ -154,8 +154,8 @@
       },
       {
         "edition": "gpui-2",
-        "binary": "target/release/filespace-gpui",
-        "folder": "/tmp/filespace-gpui-comparison-data/flat",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
         "commands": "ViewDetails",
         "warmup_seconds": 8,
         "samples": [
@@ -226,8 +226,8 @@
       },
       {
         "edition": "egui-2",
-        "binary": "target/release/filespace",
-        "folder": "/tmp/filespace-gpui-comparison-data/flat",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
         "commands": "ViewDetails",
         "warmup_seconds": 8,
         "samples": [
@@ -298,8 +298,8 @@
       },
       {
         "edition": "egui-3",
-        "binary": "target/release/filespace",
-        "folder": "/tmp/filespace-gpui-comparison-data/flat",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
         "commands": "ViewDetails",
         "warmup_seconds": 8,
         "samples": [
@@ -370,8 +370,8 @@
       },
       {
         "edition": "gpui-3",
-        "binary": "target/release/filespace-gpui",
-        "folder": "/tmp/filespace-gpui-comparison-data/flat",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
         "commands": "ViewDetails",
         "warmup_seconds": 8,
         "samples": [
@@ -467,8 +467,8 @@
     "results": [
       {
         "edition": "egui-1",
-        "binary": "target/release/filespace",
-        "folder": "/tmp/filespace-gpui-comparison-data/mixed",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
         "commands": "ViewGrid,select:image0.png,ToggleInspector",
         "warmup_seconds": 8,
         "samples": [
@@ -539,8 +539,8 @@
       },
       {
         "edition": "gpui-1",
-        "binary": "target/release/filespace-gpui",
-        "folder": "/tmp/filespace-gpui-comparison-data/mixed",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
         "commands": "ViewGrid,select:image0.png,ToggleInspector",
         "warmup_seconds": 8,
         "samples": [
@@ -611,8 +611,8 @@
       },
       {
         "edition": "gpui-2",
-        "binary": "target/release/filespace-gpui",
-        "folder": "/tmp/filespace-gpui-comparison-data/mixed",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
         "commands": "ViewGrid,select:image0.png,ToggleInspector",
         "warmup_seconds": 8,
         "samples": [
@@ -683,8 +683,8 @@
       },
       {
         "edition": "egui-2",
-        "binary": "target/release/filespace",
-        "folder": "/tmp/filespace-gpui-comparison-data/mixed",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
         "commands": "ViewGrid,select:image0.png,ToggleInspector",
         "warmup_seconds": 8,
         "samples": [
@@ -755,8 +755,8 @@
       },
       {
         "edition": "egui-3",
-        "binary": "target/release/filespace",
-        "folder": "/tmp/filespace-gpui-comparison-data/mixed",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
         "commands": "ViewGrid,select:image0.png,ToggleInspector",
         "warmup_seconds": 8,
         "samples": [
@@ -827,8 +827,8 @@
       },
       {
         "edition": "gpui-3",
-        "binary": "target/release/filespace-gpui",
-        "folder": "/tmp/filespace-gpui-comparison-data/mixed",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
         "commands": "ViewGrid,select:image0.png,ToggleInspector",
         "warmup_seconds": 8,
         "samples": [

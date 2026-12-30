@@ -395,7 +395,7 @@ pub struct InspectorRuntime {
     pictures: Option<Arc<markdown::Loader>>,
     /// Key whose loaded preview text was already scanned for lazy fallback fonts.
     fonts_checked_for: Option<LoadKey>,
-    /// Nearby images already submitted for background `filespace-preload` prefetching.
+    /// Nearby images already submitted for background `filespace-cache` prefetching.
     prefetched_images: Vec<(PathBuf, Option<SystemTime>, u32)>,
 }
 
@@ -2184,7 +2184,7 @@ fn audio_prefetch(
     out
 }
 
-/// Pre-decode hovered and cursor-adjacent images into `filespace-preload`'s RAM cache without
+/// Pre-decode hovered and cursor-adjacent images into `filespace-cache`'s RAM cache without
 /// allocating GPU textures in the main `filespace` process.
 fn prefetch_neighbor_images(
     ctx: &egui::Context,

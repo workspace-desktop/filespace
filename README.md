@@ -154,9 +154,9 @@ a release requirement.
   tries to keep the cursor and what is selected visible, but on some gradients no color is.
 
 Enable **Performance overlay** in the main menu or **Options → Cache & Preloading** to see
-separate resident RAM (RSS) for `filespace`, `filespace-preload`, and `filespace-media`, plus
+separate resident RAM (RSS) for `filespace`, `filespace-cache`, and `filespace-media`, plus
 estimated content/cache memory and rendered FPS. Decoding, thumbnailing, and audio visual
-preloading run in the dedicated `filespace-preload` helper process bounded by **Keep max
+preloading run in the dedicated `filespace-cache` helper process bounded by **Keep max
 content in RAM** (16–4096 MB), while active media playback runs in an on-demand
 `filespace-media` process that exits when playback stops. Individual toggles under **Options
 → Cache & Preloading** control preloading alternate audio views, neighboring audio files,

@@ -4655,7 +4655,11 @@ pub(crate) fn is_leftover(name: &str, meta: &fs::Metadata) -> bool {
         return n < first_number() && meta.ctime() < STARTED.as_secs() as i64;
     }
     let program = |process: String| fs::read(format!("/proc/{process}/comm")).ok();
-    program(pid.to_string()).is_none_or(|name| Some(name) != program("self".into()))
+    let its = match name.contains(".filespace-") {
+        true => program("self".into()),
+        false => Some(b"cockpit\n".to_vec()),
+    };
+    program(pid.to_string()).is_none_or(|name| Some(name) != its)
 }
 
 /// When this process started to work with files, since 1970.
@@ -8919,9 +8923,18 @@ pub mod tests {
         let earlier = format!(".a-1.txt.filespace-{pid}-7");
         let old = fs::metadata("/usr").unwrap();
         assert!(is_leftover(&earlier, &old) && !is_leftover(&own, &old));
+        // a program with the old name that still runs
+        std::os::unix::fs::symlink("/bin/sh", t.p("cockpit")).unwrap();
+        let mut cockpit = std::process::Command::new(t.p("cockpit"))
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
         for (name, hidden) in [
             (format!(".a-1.txt.filespace-{}-7", child.id()), false),
             (format!(".a-1.txt.cockpit-{}-7", child.id()), false),
+            (format!(".a-1.txt.cockpit-{}-7", cockpit.id()), true),
+            (format!(".a-1.txt.filespace-{}-7", cockpit.id()), false),
             // (another program has this number now)
             (format!(".a-1.txt.filespace-{}-7", parent_id()), false),
             (earlier, true),
@@ -8935,6 +8948,8 @@ pub mod tests {
             let entry = crate::model::Entry::from_path(&t.p(&name)).unwrap();
             assert_eq!(entry.hidden, hidden, "{name}");
         }
+        drop(cockpit.stdin.take());
+        cockpit.wait().unwrap();
     }
 
     #[test]

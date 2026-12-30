@@ -73,7 +73,7 @@ const MAX_FAILED: usize = 4096;
 const FOLDER_SCAN_LIMIT: usize = 100_000;
 const FOLDER_CANDIDATES: usize = 8;
 const MAX_FOLDERS: usize = 4096;
-/// Cap on GPU textures retained in the main `filespace` process when `filespace-preload` holds
+/// Cap on GPU textures retained in the main `filespace` process when `filespace-cache` holds
 /// the full configured RAM cache. Active on-screen textures are never evicted.
 const MAIN_GPU_BUDGET_CAP_MB: u32 = 48;
 

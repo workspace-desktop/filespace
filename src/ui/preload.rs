@@ -1,8 +1,8 @@
-//! Out-of-process content preloader, decoder, and bounded RAM cache (`filespace-preload`).
+//! Out-of-process content preloader, decoder, and bounded RAM cache (`filespace-cache`).
 //!
 //! Image/SVG/Blender decoding, freedesktop external thumbnailers, embedded audio cover
 //! extraction, and ffmpeg/tracker waveform & spectrogram rendering all run inside a single
-//! dedicated `filespace-preload` child process. Its bounded LRU cache holds preloaded content
+//! dedicated `filespace-cache` child process. Its bounded LRU cache holds preloaded content
 //! up to the user's "Keep max content in RAM" setting, keeping transient decode buffers,
 //! system font databases (for SVGs), and preloaded audio/image caches completely out of the
 //! main `filespace` process's RSS.
@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// First argument that turns the `filespace` binary into the `filespace-preload` helper.
-pub const HELPER_ARG: &str = "--filespace-preload-helper";
+/// First argument that turns the `filespace` binary into the `filespace-cache` helper.
+pub const HELPER_ARG: &str = "--filespace-cache-helper";
 
 const DECODE_WORKERS: usize = 2;
 const EXTERNAL_WORKERS: usize = 2;
@@ -48,13 +48,13 @@ static HELPER_PID: AtomicU32 = AtomicU32::new(0);
 static CACHED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SHARED: OnceLock<Arc<PreloadClient>> = OnceLock::new();
 
-/// PID of the active `filespace-preload` process, if running (for the Diagnostics overlay).
+/// PID of the active `filespace-cache` process, if running (for the Diagnostics overlay).
 pub fn helper_pid() -> Option<u32> {
     let pid = HELPER_PID.load(Ordering::Relaxed);
     (pid != 0).then_some(pid)
 }
 
-/// Bytes of decoded/preloaded content currently held in `filespace-preload`'s RAM cache.
+/// Bytes of decoded/preloaded content currently held in `filespace-cache`'s RAM cache.
 pub fn cached_bytes() -> u64 {
     CACHED_BYTES.load(Ordering::Relaxed)
 }
@@ -69,7 +69,7 @@ fn use_helper_process() -> bool {
     !cfg!(test)
 }
 
-/// Shared client connected to the `filespace-preload` child process (`None` under unit tests
+/// Shared client connected to the `filespace-cache` child process (`None` under unit tests
 /// or when disabled via `FILESPACE_PRELOAD_IN_PROCESS`).
 pub fn shared() -> Option<Arc<PreloadClient>> {
     if !use_helper_process() {
@@ -433,7 +433,7 @@ impl PreloadClient {
         let pending_sup = pending.clone();
         let budget_sup = budget_mb.clone();
         let _ = std::thread::Builder::new()
-            .name("filespace-preload-link".into())
+            .name("filespace-cache-link".into())
             .spawn(move || supervisor_loop(rx, pending_sup, budget_sup));
         let client = Arc::new(Self {
             next_id: AtomicU64::new(1),
@@ -592,7 +592,7 @@ fn spawn_helper() -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
     let parent_pid = unsafe { libc::getpid() };
     let mut cmd = Command::new("/proc/self/exe");
-    cmd.arg0("filespace-preload")
+    cmd.arg0("filespace-cache")
         .arg(HELPER_ARG)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -692,7 +692,7 @@ fn supervisor_loop(
         let dead_reader = dead.clone();
         let pending_reader = pending.clone();
         let reader_handle = std::thread::Builder::new()
-            .name("filespace-preload-rx".into())
+            .name("filespace-cache-rx".into())
             .spawn(move || {
                 let mut reader = BufReader::with_capacity(64 * 1024, stdout);
                 while let Ok(Some((tag, payload))) = read_frame(&mut reader) {
@@ -1337,12 +1337,12 @@ fn limit_memory(cache_mb: u32) {
     unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limit) };
 }
 
-/// Entry point of the `filespace-preload` child process.
+/// Entry point of the `filespace-cache` child process.
 pub fn helper_main() -> i32 {
     use std::os::fd::FromRawFd;
     #[cfg(target_os = "linux")]
     unsafe {
-        libc::prctl(libc::PR_SET_NAME, c"filespace-preload".as_ptr(), 0, 0, 0);
+        libc::prctl(libc::PR_SET_NAME, c"filespace-cache".as_ptr(), 0, 0, 0);
     }
     // What fills all the memory that `limit_memory` allows must not end up on the disk as well.
     let none = libc::rlimit {

@@ -58,7 +58,7 @@ impl Diagnostics {
             self.rss.map(mib).unwrap_or_else(|| "unavailable".into())
         ));
         if let Some(rss) = self.preload_rss {
-            out.push(format!("filespace-preload  {}", mib(rss)));
+            out.push(format!("filespace-cache  {}", mib(rss)));
         }
         if let Some(rss) = self.media_rss {
             out.push(format!("filespace-media  {}", mib(rss)));
@@ -82,7 +82,7 @@ fn rss_from_statm(text: &str, page_size: i64) -> Option<u64> {
     }
     pages.checked_mul(page_size as u64)
 }
-pub const EXPLANATION: &str = "RAM (filespace) is the file manager's own resident RAM. filespace-preload holds decoded thumbnails, previews and audio visuals; filespace-media runs active media playback. Content/cache estimates cached textures, helper-cached previews, file metadata and preview text. Idle FPS is deliberately low.";
+pub const EXPLANATION: &str = "RAM (filespace) is the file manager's own resident RAM. filespace-cache holds decoded thumbnails, previews and audio visuals; filespace-media runs active media playback. Content/cache estimates cached textures, helper-cached previews, file metadata and preview text. Idle FPS is deliberately low.";
 pub fn entries_bytes(entries: &[crate::model::Entry]) -> u64 {
     entries
         .iter()

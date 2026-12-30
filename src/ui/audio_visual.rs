@@ -200,9 +200,9 @@ impl VisualKey {
 /// Three views of the selected track plus the hover target and four arrow neighbors.
 const NEIGHBOR_LIMIT: usize = 5;
 const CACHE_LIMIT: usize = 3 + NEIGHBOR_LIMIT;
-/// Maximum GPU textures kept alive in the main process when `filespace-preload` holds the
+/// Maximum GPU textures kept alive in the main process when `filespace-cache` holds the
 /// full RAM cache. Older visited visuals drop their local GPU texture while staying warm
-/// in `filespace-preload`.
+/// in `filespace-cache`.
 const MAIN_AUDIO_GPU_LIMIT: usize = 4;
 const PREFETCH_PARALLEL: usize = 2;
 const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -274,7 +274,7 @@ struct Slot {
     started: bool,
     /// True once a foreground pixel fetch was launched (distinguished from `prefetch_only`).
     started_fg: bool,
-    /// True once `filespace-preload` confirmed this visual is rendered & cached in its RAM.
+    /// True once `filespace-cache` confirmed this visual is rendered & cached in its RAM.
     prefetched: bool,
     /// Active helper job id (cancelled when the slot is dropped).
     job_id: Option<u64>,
@@ -321,7 +321,7 @@ impl Slot {
         if self.done() {
             return;
         }
-        // Background prefetch finished and cached in `filespace-preload`; nothing left until shown.
+        // Background prefetch finished and cached in `filespace-cache`; nothing left until shown.
         if !foreground && self.prefetched {
             return;
         }
@@ -333,7 +333,7 @@ impl Slot {
         {
             return;
         }
-        // Background cover prefetch already started via `filespace-preload`: wait for it.
+        // Background cover prefetch already started via `filespace-cache`: wait for it.
         if !foreground && self.started && self.key.mode == AudioView::None && preload.is_some() {
             return;
         }
@@ -664,7 +664,7 @@ impl AudioCache {
                 foreground_ready = picture.is_some();
             }
         }
-        // When `filespace-preload` holds the full RAM cache, cap the number of live GPU
+        // When `filespace-cache` holds the full RAM cache, cap the number of live GPU
         // textures kept in the main `filespace` process while leaving them warm in the helper.
         if preload.is_some() {
             let mut held: Vec<(u64, usize)> = self
@@ -1011,7 +1011,7 @@ impl TimeZoom {
 }
 
 /// Render `mode` for the whole track, or for `window` (start, length in seconds), as a
-/// `width` × `H` RGBA picture. Exposed for the `filespace-preload` helper process.
+/// `width` × `H` RGBA picture. Exposed for the `filespace-cache` helper process.
 pub(crate) fn render_rgba(
     path: &Path,
     mode: AudioView,

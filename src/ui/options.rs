@@ -442,7 +442,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Cache,
             "Keep max content in RAM",
-            "Memory allowance for cached thumbnails, previews, and audio visuals in the filespace-preload process. Larger budgets preload more surrounding files automatically.",
+            "Memory allowance for cached thumbnails, previews, and audio visuals in the filespace-cache process. Larger budgets preload more surrounding files automatically.",
             Kind::Custom(content_ram_control),
         ),
         s(
@@ -866,7 +866,7 @@ fn content_ram_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
         let (audio_slots, neighbors) = c.audio_preload_limits();
         ui.label(
             RichText::new(format!(
-                "Up to {neighbors} nearby audio files ({audio_slots} cached visuals) in filespace-preload"
+                "Up to {neighbors} nearby audio files ({audio_slots} cached visuals) in filespace-cache"
             ))
             .small()
             .color(theme.text_dim),

@@ -59,7 +59,7 @@ First public version (0.1.0), not yet tagged.
   exact re-encode.
 - **Keep view when switching files** setting (Options → Layout) preserving audio zoom/follow,
   image zoom/pan, and 3D camera state across file switches.
-- Isolated `filespace-preload` and `filespace-media` helper processes for content decoding,
+- Isolated `filespace-cache` and `filespace-media` helper processes for content decoding,
   preloading, and active media playback, keeping the main `filespace` process lean and making
   memory attribution clear in system monitors and the Performance overlay.
 - **Options → Cache & Preloading** tab with an editable **Keep max content in RAM** budget
