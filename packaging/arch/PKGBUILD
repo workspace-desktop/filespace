@@ -24,7 +24,8 @@ optdepends=(
     'unzip: extracting ZIP archives without libarchive'
     'zip: making ZIP archives without libarchive'
 )
-options=(!debug)
+# (Arch builds the C code of the crates for link-time optimization by GCC, and Rust's linker can't read that)
+options=(!debug !lto)
 source=(filespace-v@VERSION@.tar.zst)
 sha256sums=(@SUM@)
 
