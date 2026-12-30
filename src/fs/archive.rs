@@ -755,6 +755,7 @@ fn compress_with(
     };
     let clear = || {
         let Ok((folder, made)) = &own else {
+            running.set(running.get() + 1);
             return true;
         };
         let _ = super::ops_ident::clear_own_tree(&tmp, *made, &is_ours);
@@ -764,16 +765,25 @@ fn compress_with(
         running.set(running.get() + usize::from(is_empty));
         is_empty
     };
-    // (If a program has left something out, that can be gone by now, and the next one wouldn't miss it.)
-    let is_there = |item: &Vec<u8>| {
-        let now = fs::symlink_metadata(parent.join(OsStr::from_bytes(item)));
-        now.is_ok_and(|now| now.is_dir() == item.ends_with(b"/"))
+    // If a program has left something out, that can be gone by now, and the next one wouldn't miss it. (With a "/"
+    // behind it, a link to a folder would be one.)
+    let is_gone = |item: &&Vec<u8>| {
+        let name = item.strip_suffix(b"/");
+        let path = parent.join(OsStr::from_bytes(name.unwrap_or(item)));
+        let is_there = fs::symlink_metadata(path).is_ok_and(|now| now.is_dir() == name.is_some());
+        !is_there && !cancel.load(Ordering::Relaxed)
     };
-    let can_go_on = || {
-        clear()
-            && items
-                .iter()
-                .all(|item| cancel.load(Ordering::Relaxed) || is_there(item))
+    let can_go_on = || clear() && !items.iter().any(|item| is_gone(&item));
+    // (or since it has started, but the names in a zip that `zip` has made were compared)
+    let has_all = || {
+        let is_next = running.get() > 0 && plans[running.get()].items.is_empty();
+        match items.iter().filter(|_| is_next).find(is_gone) {
+            Some(item) => Err(format!(
+                "“{}” was moved, replaced or deleted in the meantime",
+                String::from_utf8_lossy(item).trim_end_matches('/')
+            )),
+            None => Ok(()),
+        }
     };
     let failed = |e: io::Error| {
         let why = super::ops::io_msg(&e);
@@ -791,7 +801,10 @@ fn compress_with(
         };
         // (7-Zip has made it by itself)
         let made = made.or_else(|| file_at(&archive)).ok_or_else(taken)?;
-        let whole = check.finish(&[folder]).map_err(failed);
+        let whole = check
+            .finish(&[folder])
+            .map_err(failed)
+            .and_then(|()| has_all());
         let placed = whole.and_then(|()| place_unique(&archive, dest_dir, dest_name, false));
         // (on sshfs, nothing tells whether it still is that one)
         if placed.is_err() && !is_on_sshfs(&archive) && is_still(&archive, made) {
@@ -2467,7 +2480,7 @@ fn zip_list(zip: &File) -> io::Result<Option<ZipList>> {
     }))
 }
 
-/// The names in the list of files of a zip. None if that isn't whole.
+/// The names in the list of files of a zip. Empty if that isn't whole.
 fn zip_names(zip: &File, cancel: &AtomicBool) -> io::Result<HashSet<Vec<u8>>> {
     let mut names = HashSet::new();
     let Some(list) = zip_list(zip)? else {
@@ -6659,6 +6672,10 @@ mod tests {
             ("mv note moved", "mv moved note"),
             ("mv note moved; mkdir note", "rmdir note; mv moved note"),
             ("mv photos/closed moved", "mv moved photos/closed"),
+            (
+                "mv photos/closed moved; ln -s ../moved photos/closed",
+                "rm photos/closed; mv moved photos/closed",
+            ),
         ] {
             let script = format!("{change}\n{}", list_of(&all[2..]));
             let got = compress_by(Tools {
@@ -6676,6 +6693,52 @@ mod tests {
             let back = sh.args(["-c", back]).current_dir(&d).status();
             assert!(back.unwrap().success());
         }
+        // (nor what goes after it has started)
+        let gone = |what: &str| {
+            Err(format!(
+                "“{what}” was moved, replaced or deleted in the meantime"
+            ))
+        };
+        for (change, back, got) in [
+            ("", "", Ok(())),
+            (
+                "mv photos/closed/a moved",
+                "mv moved photos/closed/a",
+                gone("photos/closed/a"),
+            ),
+            (
+                "mv photos/closed moved; ln -s ../moved photos/closed",
+                "rm photos/closed; mv moved photos/closed",
+                gone("photos/closed"),
+            ),
+        ] {
+            for zip in [None, program(&d, "zip", "exit 1")] {
+                let is_next = zip.is_some();
+                let tools = Tools {
+                    zip,
+                    sevenz: program(&d, "7z", &format!("{change}\n{sevenz}")),
+                    ..Default::default()
+                };
+                // (the first one is what looks for itself)
+                assert_eq!(
+                    compress_by(tools),
+                    if is_next { got.clone() } else { Ok(()) },
+                    "{change}"
+                );
+                let mut sh = Command::new("sh");
+                let back = sh.args(["-c", back]).current_dir(&d).status();
+                assert!(back.unwrap().success());
+                assert!(names(&out).is_empty());
+            }
+        }
+        // (`zip` has packed what goes after that)
+        let got = compress_by(Tools {
+            bsdtar: program(&d, "bsdtar", "exit 1"),
+            zip: program(&d, "zip", &format!("{}\nrm note", list_of(&all))),
+            ..Default::default()
+        });
+        assert_eq!(got, Ok(()));
+        fs::write(d.join("note"), "x").unwrap();
         // (looking through a long list can be canceled)
         let list = Command::new("sh").arg("-c").arg(list_of(&all)).output();
         fs::write(d.join("list"), list.unwrap().stdout).unwrap();
