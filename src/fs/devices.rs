@@ -618,8 +618,9 @@ fn move_to(dir: &Path, to: &Path, name: &OsStr) -> io::Result<()> {
 /// To be called when a job is done: gvfs goes on to find what was moved by its old path, until it lists the folder
 /// that it was in. (Not after each item, because that takes long with many files.)
 pub fn settle() {
-    let left = LEFT.lock().unwrap_or_else(|e| e.into_inner()).take();
-    for dir in left.into_iter().flatten() {
+    // (another job that comes to its end now waits until this is done)
+    let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    for dir in left.take().into_iter().flatten() {
         // (it can be gone itself)
         let _ = list(&dir);
     }

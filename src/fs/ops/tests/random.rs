@@ -746,11 +746,11 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
             if is_archive(p) {
                 continue;
             }
-            // (a file another program was still writing may be copied unfinished)
-            assert!(
-                !matches!(i, Item::Other(Some(n)) if had.contains(n)),
-                "{log}\n  INCOMPLETE {p:?} {i:?}"
-            );
+            // (A file another program was still writing may be copied unfinished. Later, that copy can go to another
+            // folder.)
+            let was_whole = matches!(i, Item::Other(Some(n)) if had.contains(n))
+                && !before.values().any(|old| old == i);
+            assert!(!was_whole, "{log}\n  INCOMPLETE {p:?} {i:?}");
         }
     };
     let mut must = had.clone();
