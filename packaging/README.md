@@ -106,7 +106,7 @@ Ubuntu and the `PKGBUILD` for Arch. Three things have to be set in the project t
   `cargo-web`, which are new enough, and the service picks them by itself.
 - The repositories for Arch, Debian and Ubuntu need `rebuild="local"`. Without it the service
   builds the same version again when a library changes. A mirror can still have the old file
-  then, and `apt` refuses the package.
+  then, and `apt` or `pacman` refuses the package.
 
 ## A release
 

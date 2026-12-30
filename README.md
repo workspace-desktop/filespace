@@ -268,10 +268,19 @@ sudo zypper addrepo https://workspacedesktop.org/packages/workspace-tumbleweed.r
 sudo zypper install filespace
 ```
 
-Ubuntu 26.04 and Linux Mint 27, or Debian 13 with `workspace-debian.sources` in the first line:
+Ubuntu 26.04 and Linux Mint 27:
 
 ```sh
 sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-ubuntu.sources
+sudo apt update
+sudo apt install filespace
+```
+
+Debian 13. If your account may not use `sudo`, become root with `su -` first and leave out every
+`sudo`:
+
+```sh
+sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-debian.sources
 sudo apt update
 sudo apt install filespace
 ```
@@ -614,4 +623,4 @@ upstream MIT/Apache-2.0 licenses, and `vendor/pulldown-cmark` its MIT license.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks and pull-request
 guidelines, [SECURITY.md](SECURITY.md) for private vulnerability reporting, and
-[CHANGELOG.md](CHANGELOG.md) for changes toward the first release.
+[CHANGELOG.md](CHANGELOG.md) for the changes in each version.
