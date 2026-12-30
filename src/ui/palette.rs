@@ -905,7 +905,7 @@ pub fn show(
 
 /// Headless smoke tests: drive the popups through real egui frames with synthetic input.
 #[cfg(test)]
-mod smoke {
+pub(super) mod smoke {
     use crate::commands::{Action, CommandId};
     use crate::config::{Config, UserData};
     use crate::fs::clipboard::FileClipboard;
@@ -918,10 +918,10 @@ mod smoke {
     use egui::{Event, Key, Modifiers};
     use std::path::PathBuf;
 
-    struct Env {
+    pub(in crate::ui) struct Env {
         ctx: egui::Context,
         cfg: Config,
-        user: UserData,
+        pub(in crate::ui) user: UserData,
         theme: Theme,
         dirs: DirService,
         clip: FileClipboard,
@@ -933,7 +933,7 @@ mod smoke {
     }
 
     impl Env {
-        fn new(dir: &std::path::Path) -> Env {
+        pub(in crate::ui) fn new(dir: &std::path::Path) -> Env {
             let ctx = egui::Context::default();
             crate::ui::install_fonts(&ctx);
             Env {
@@ -952,7 +952,7 @@ mod smoke {
         }
 
         /// Run one frame with `events`; `f` gets a Shared and the workspace.
-        fn frame<R>(
+        pub(in crate::ui) fn frame<R>(
             &mut self,
             events: Vec<Event>,
             mut f: impl FnMut(&egui::Context, &mut Shared, &Workspace) -> R,

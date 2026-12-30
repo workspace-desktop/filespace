@@ -10,7 +10,7 @@ use crate::ui::palette::{self, row_colors};
 use crate::ui::{Shared, Theme, icons};
 use crate::workspace::{Destination, Workspace};
 use crossbeam_channel::{Receiver, Sender};
-use egui::{Color32, Event, Id, Key, Modifiers, vec2};
+use egui::{Color32, Id, Modifiers, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -66,6 +66,13 @@ pub struct GoItem {
     pub hl: Vec<usize>,
     /// For completions: the text to put in the box on Tab.
     pub complete_to: Option<String>,
+}
+
+impl GoItem {
+    /// No other row has the same.
+    fn id(&self) -> (&'static str, &Path) {
+        (self.section.label(), &self.path)
+    }
 }
 
 /// One cached directory listing: (name, is_dir).
@@ -232,8 +239,6 @@ pub struct GoToState {
     scroll: bool,
     /// Put the cursor at the end of the text next frame (after Tab completion).
     cursor_to_end: bool,
-    /// Typed after Alt+Up, so for the list that comes next.
-    later: Vec<Event>,
 }
 
 impl GoToState {
@@ -253,7 +258,6 @@ impl GoToState {
             fuzzy: Fuzzy::default(),
             scroll: true,
             cursor_to_end: false,
-            later: Vec::new(),
         }
     }
 
@@ -265,6 +269,11 @@ impl GoToState {
         // (a test needn't wait for an answer of this one)
         let (_, rx) = crossbeam_channel::unbounded();
         self.completer = Some(Completer { tx, rx });
+    }
+
+    /// The highlighted row, unless that is only the first one.
+    fn chosen(&self) -> Option<&GoItem> {
+        self.items.get(self.selected).filter(|_| self.selected > 0)
     }
 
     /// Ask the worker for completions of the current text (or clear them for empty text).
@@ -373,39 +382,10 @@ impl GoToState {
 pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Workspace) -> bool {
     let _ = ws;
     let theme = sh.theme.clone();
-    // Alt+Up: go to the typed folder's parent. What was pressed before that is for this list, and what comes after it
-    // for the next one, even if all of it is here at once.
-    let is_up = |e: &Event| {
-        matches!(
-            e,
-            Event::Key {
-                key: Key::ArrowUp,
-                pressed: true,
-                modifiers: Modifiers::ALT,
-                ..
-            }
-        )
-    };
-    let is_typed = |e: &mut Event| {
-        matches!(
-            e,
-            Event::Key { .. }
-                | Event::Text(_)
-                | Event::Ime(_)
-                | Event::Copy
-                | Event::Cut
-                | Event::Paste(_)
-        )
-    };
-    let goes_up = ctx.input_mut(|i| {
-        i.events.splice(..0, std::mem::take(&mut state.later));
-        let at = i.events.iter().position(is_up);
-        if let Some(at) = at {
-            i.events.remove(at);
-            state.later = i.events.extract_if(at.., is_typed).collect();
-        }
-        at.is_some()
-    });
+    // Alt+Up: go to the typed folder's parent.
+    if palette::take_chord(ctx, false, false, true, egui::Key::ArrowUp) {
+        parent_text(state);
+    }
     if state.computed_for.as_deref() != Some(state.text.as_str()) {
         state.computed_for = Some(state.text.clone());
         state.selected = 0;
@@ -415,7 +395,6 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
         recompute(state, sh);
     } else if state.poll_completions(Duration::ZERO) {
         recompute(state, sh);
-        state.selected = state.selected.min(state.items.len().saturating_sub(1));
     }
     if state.pending.is_some() {
         ctx.request_repaint_after(Duration::from_millis(100));
@@ -510,7 +489,9 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
                     last = Some(it.section);
                 }
                 let sel = i == state.selected;
-                let (resp, rect) = palette::list_row(ui, &theme, sel, 24.0, scroll);
+                // (a click is for the row that was on the screen, see `crate::ui::presses`)
+                let row = |ui: &mut egui::Ui| palette::list_row(ui, &theme, sel, 24.0, scroll);
+                let (resp, rect) = ui.push_id(it.id(), row).inner;
                 if ui.is_rect_visible(rect) {
                     let (text, dim) = row_colors(&theme, sel);
                     let (glyph, color) = item_icon(it, &theme);
@@ -569,9 +550,8 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
             ],
         );
     });
-    if up_clicked || goes_up {
+    if up_clicked {
         parent_text(state);
-        ctx.request_repaint();
     }
     if let Some((i, m)) = clicked {
         state.selected = i;
@@ -662,13 +642,16 @@ fn open_item(sh: &mut Shared, path: &Path, is_dir: bool, m: Modifiers) {
 /// The highlighted entry, but none that may belong to an older text. Until the worker has answered, that is any typed-path
 /// row. If the text is a folder, that folder will be the first row, so another one that is there now isn't meant.
 fn highlighted(state: &mut GoToState, sh: &Shared) -> Option<GoItem> {
+    let chosen = state.chosen().cloned();
     if state.pending.is_some() && state.poll_completions(VALIDATE_TIMEOUT / 2) {
         recompute(state, sh);
     }
     let is_old = state.pending.is_some();
     let is_missing = is_old && state.selected == 0 && state.text.trim().ends_with('/');
     let it = state.items.get(state.selected)?;
-    (!is_missing && (!is_old || it.section != Section::Paths)).then(|| it.clone())
+    let is_gone = chosen.is_some_and(|chosen| chosen.id() != it.id());
+    let is_of_old = is_missing || is_old && it.section == Section::Paths;
+    (!is_gone && !is_of_old).then(|| it.clone())
 }
 
 /// Enter: the highlighted entry, or the typed path when it exists and nothing is listed.
@@ -765,9 +748,15 @@ pub fn display_path(p: &Path) -> String {
 }
 
 /// Rebuild the rows: the worker's latest typed-path completions, then bookmarks / recents /
-/// places / drives filtered by the current text (no filesystem access here).
+/// places / drives filtered by the current text (no filesystem access here). If one was chosen,
+/// that stays so, wherever it is now.
 fn recompute(state: &mut GoToState, sh: &Shared) {
+    let chosen = state.chosen().cloned();
     recompute_sources(state, sh.user, sh.places, sh.mounts);
+    let row = chosen.and_then(|chosen| state.items.iter().position(|it| it.id() == chosen.id()));
+    let row = row.unwrap_or(0);
+    state.scroll |= row != state.selected;
+    state.selected = row;
 }
 fn recompute_sources(
     state: &mut GoToState,
@@ -1199,6 +1188,7 @@ pub fn resolve_input(input: &str, base: &std::path::Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::palette::smoke::Env;
 
     fn home() -> PathBuf {
         PathBuf::from(std::env::var("HOME").unwrap())
@@ -1303,6 +1293,62 @@ mod tests {
         st.request_completions(&ctx, false);
         assert!(st.path_items.is_empty() && st.pending.is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The answer of the worker can come between a key and what that does.
+    #[test]
+    fn the_chosen_row_stays_so_in_a_new_list() {
+        let dir = PathBuf::from("/files");
+        let mut env = Env::new(&dir);
+        env.user.bookmarks = ["first", "second"]
+            .map(|name| crate::config::Bookmark {
+                path: dir.join(name),
+                label: None,
+            })
+            .into();
+        let rows = |names: &[&str]| -> Vec<_> {
+            let row = |name: &&str| GoItem {
+                section: Section::Paths,
+                label: name.to_string(),
+                detail: String::new(),
+                path: dir.join(name),
+                is_dir: true,
+                hl: vec![],
+                complete_to: None,
+            };
+            names.iter().map(row).collect()
+        };
+        for (old, selected, new, expected) in [
+            (&[][..], 1, &["a", "b"][..], Some("second")),
+            (&["a", "b"], 3, &[], Some("second")),
+            (&["a", "b"], 1, &["b"], Some("b")),
+            // (that one is gone)
+            (&["a", "b"], 1, &["a", "c"], None),
+            // the first one is the best one, whichever that is
+            (&["a", "b"], 0, &["b", "a"], Some("b")),
+            (&[], 0, &["a"], Some("a")),
+        ] {
+            let mut state = GoToState::new(dir.clone());
+            state.text = "/files/".into();
+            let (tx, _requests) = crossbeam_channel::unbounded();
+            let (answers, rx) = crossbeam_channel::unbounded();
+            state.completer = Some(Completer { tx, rx });
+            state.path_items = rows(old);
+            env.frame(vec![], |_, sh, _| recompute(&mut state, sh));
+            state.selected = selected;
+            state.pending = Some(Pending {
+                generation: 1,
+                since: Instant::now(),
+            });
+            let answer = CompletionResp {
+                generation: 1,
+                items: rows(new),
+            };
+            answers.send(answer).unwrap();
+            let row = env.frame(vec![], |_, sh, _| highlighted(&mut state, sh));
+            let expected = expected.map(|name| dir.join(name));
+            assert_eq!(row.map(|row| row.path), expected, "{old:?} {selected}");
+        }
     }
 
     #[test]

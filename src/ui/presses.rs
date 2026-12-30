@@ -211,6 +211,9 @@ impl Presses {
                 Event::Key { key, .. } if held.contains(key) => Kind::Held,
                 // (only a held Ctrl+V comes without its key, see `crate::window`)
                 Event::Copy | Event::Cut | Event::Paste(_) => Kind::Held,
+                Event::Text(_) if at > 0 && is_key(&self.waiting[at - 1].0) => continue,
+                // (some letters come without a key)
+                Event::Text(_) | Event::Ime(_) => Kind::Text,
                 Event::Key { modifiers, .. }
                     if !modifiers.alt && matches!(after, [(Event::Text(_), _), ..]) =>
                 {
@@ -349,6 +352,10 @@ fn of_key(event: &Event) -> bool {
     )
 }
 
+fn is_key(event: &Event) -> bool {
+    matches!(event, Event::Key { pressed: true, .. })
+}
+
 fn is_press(event: &Event) -> bool {
     matches!(
         event,
@@ -477,7 +484,7 @@ mod tests {
 
     /// Draw a frame with these events, and look at each pass: Move, Drag (further than a click
     /// may), Gone, Press and Release of the button, keys (`a` pressed, `A` let go, `!` with Alt),
-    /// Text, `+` for Copy and `^` for modifiers.
+    /// Text, Input method, `+` for Copy and `^` for modifiers.
     fn draw(ctx: &Context, events: &str, mut look: impl FnMut(&mut egui::Ui)) {
         let events = events.chars().map(|c| match c {
             'M' => Event::PointerMoved(Pos2::ZERO),
@@ -485,6 +492,7 @@ mod tests {
             'G' => Event::PointerGone,
             'P' | 'R' => button(Pos2::ZERO, c == 'P'),
             'T' => Event::Text("t".into()),
+            'I' => Event::Ime(egui::ImeEvent::Commit("i".into())),
             '+' => Event::Copy,
             '^' => Event::ModifiersChanged(Modifiers::NONE),
             '!' => with_alt(key(Key::Num1, true)),
@@ -510,6 +518,7 @@ mod tests {
                 Event::PointerButton { pressed: true, .. } => 'P',
                 Event::PointerButton { .. } => 'R',
                 Event::Text(_) => 'T',
+                Event::Ime(_) => 'I',
                 Event::Copy => '+',
                 Event::ModifiersChanged(_) => '^',
                 Event::Key { modifiers, .. } if modifiers.alt => '!',
@@ -553,6 +562,11 @@ mod tests {
             ("aTbTABc", "aTbTAB - c"),
             ("aTPR", "aT - P R"),
             ("PRaTbT", "P R - aTbT"),
+            ("IIaTI", "IIaTI"),
+            ("IIa", "II a"),
+            ("TTaT", "TTaT"),
+            ("Ta", "T a"),
+            ("aAT", "aAT"),
         ] {
             let ctx = context();
             passes(&ctx, "");

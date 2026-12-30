@@ -2628,6 +2628,12 @@ impl CockpitApp {
             || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
     }
 
+    /// Is "Go to" open? There, one press comes after the other as it does in a folder: what is typed changes the list that
+    /// Enter is for.
+    fn in_goto(&self) -> bool {
+        matches!(self.popup, Some(Popup::GoTo(_)))
+    }
+
     /// Is the keyboard for a text field, or for one that a command has just opened?
     fn typing(&self, ctx: &egui::Context) -> bool {
         let tab = self.ws.tab();
@@ -3586,9 +3592,11 @@ impl eframe::App for CockpitApp {
         self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
-        // (what comes after the keys for the list of file types is typed into its search)
+        // (what comes after the keys for the list of file types is typed into its search, and "Go to" also goes on)
         let types = ui::panel::type_search_id(self.ws.tab().id);
-        if self.dialog_open(&ctx) && !ctx.memory(|m| m.has_focus(types)) {
+        let goes_on = self.in_goto() || ctx.memory(|m| m.has_focus(types));
+        // (a dialog that a key has just closed still counts as open, so nothing after that is for the files)
+        if self.dialog_open(&ctx) && !goes_on {
             ui::presses::forget(&ctx);
         }
 
@@ -3623,7 +3631,7 @@ impl eframe::App for CockpitApp {
         if let Some(a) = self.automation.as_mut() {
             a.inject(raw_input);
         }
-        ui::presses::together(ctx, self.dialog_open(ctx));
+        ui::presses::together(ctx, self.dialog_open(ctx) && !self.in_goto());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
