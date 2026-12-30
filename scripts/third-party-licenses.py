@@ -125,8 +125,15 @@ FONTS = {
     ("epaint_default_fonts", "OFL.txt"): "Noto Emoji: Copyright 2013 Google Inc. All Rights Reserved.\n\n",
     ("epaint_default_fonts", "UFL.txt"): "Ubuntu Light: Copyright 2011 Canonical Ltd.\n\n",
 }
-# Its license says that the notices are at the top of its source files.
-NOTICES_IN_SOURCES = "ring"
+# To notice if the search through the source files misses something: somebody it has to find.
+AUTHORS_IN_SOURCES = {
+    "color_quant": "Anthony Dekker",
+    "image": "Independent JPEG Group",
+    "pulldown-cmark": "2018 Google LLC",
+    "ring": "The OpenSSL Project Authors",
+    "rustls-webpki": "Rafael Fernández López",
+    "zstd-sys": "2013-2016, Yann Collet",
+}
 # What a crate brings along is available under this or a license that is shown.
 ALTERNATIVES = [("self_cell", "LICENSE-GPLv2"), ("zstd-sys", "COPYING")]
 MORE_TEXTS = {
@@ -171,27 +178,32 @@ def kinds(text):
     return found - {"BSD-2-Clause"} if "BSD-3-Clause" in found else found
 
 
-def license_files(folder):
+def files_in(folder):
     for path, folders, files in os.walk(folder):
         folders[:] = sorted(f for f in folders if f not in ("tests", "examples", "benches"))
-        for name in sorted(files):
-            if (
-                re.match(r"(licen[sc]e|copying|copyright|notice|unlicense|ofl\b|ufl\b)", name, re.I)
-                or ("license" in name.lower() and name.endswith((".txt", ".md")))
-                or Path(path).name == "LICENSES"
-            ):
-                yield Path(path, name)
+        yield from (Path(path, name) for name in sorted(files))
 
 
-def notices_in_sources(folder):
-    notice = re.compile(r"^\W*((?:Portions )?Copyright (?:\(c\) )?\d{4}.*?)[\s*/.]*$", re.M | re.I)
-    found = set()
-    for path in folder.rglob("*"):
-        if path.suffix in (".rs", ".c", ".h", ".inl", ".S", ".asm", ".pl"):
-            found |= set(notice.findall(path.read_text(errors="replace")))
-    if not found:
-        sys.exit(f"no notices in the source files in {folder}")
-    return sorted(found)
+def is_license(path):
+    name = path.name.lower()
+    return (
+        re.match(r"(licen[sc]e|copying|copyright|notice|unlicense|ofl\b|ufl\b)", name)
+        or ("license" in name and name.endswith((".txt", ".md")))
+        or path.parent.name == "LICENSES"
+    )
+
+
+COMMENT = re.compile(r"/\*.*?\*/|(?:^[ \t]*(?://|;|#+(?!\S))[^\n]*\n)+", re.M | re.S)
+SIGNS = re.compile(r"^[ \t]*(/\*+!?|\*+/|\*+(?!\S)|//+!?|;+|#+)? ?(// ?)?|\s*\*+/$", re.M)
+COPYRIGHT = re.compile(
+    r"^\W*(portions )?copyright(\W+\w+){2}|copyright.{0,25}\d{4}|(\(c\)|©)\s*\d{4}", re.M | re.I
+)
+
+
+def notices_in(source):
+    """The comments that say who has the copyright, without the signs that make them comments."""
+    comments = filter(COPYRIGHT.search, COMMENT.findall(source))
+    return [SIGNS.sub("", comment).strip() for comment in comments]
 
 
 def of_crate(crate):
@@ -208,7 +220,7 @@ def of_crate(crate):
             sys.exit(f"{name}: unknown license {crate['license']!r}")
         wanted.add(choice)
     folder = Path(crate["manifest_path"]).parent
-    files = [*license_files(folder), *(folder / file for file in MORE_FILES.get(name, []))]
+    files = [*filter(is_license, files_in(folder)), *(folder / file for file in MORE_FILES.get(name, []))]
     texts, holders = [], []
     for file in files:
         text = FONTS.get((name, file.name), "") + file.read_text(errors="replace").strip("\n")
@@ -224,13 +236,17 @@ def of_crate(crate):
             if is_alternative and not found & wanted:
                 continue
         texts.append(text)
-    if name == NOTICES_IN_SOURCES:
-        texts.append(f"Notices in the source files of {name}:\n\n" + "\n".join(notices_in_sources(folder)))
     # Wayland's protocols, which the crates for it are generated from, each have their own.
     for path in sorted(folder.rglob("*.xml")):
         protocol = path.read_text(errors="replace")
         for text in re.findall(r"<copyright>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</copyright>", protocol, re.S):
             texts.append(textwrap.dedent(text.strip("\n")).strip())
+    # Some files are by somebody else, or have a license that asks to show the notice at their top.
+    for path in files_in(folder):
+        if path.suffix in (".rs", ".c", ".h", ".inl", ".S", ".asm", ".pl"):
+            texts.extend(notices_in(path.read_text(errors="replace")))
+    if name in AUTHORS_IN_SOURCES and not any(AUTHORS_IN_SOURCES[name] in text for text in texts):
+        sys.exit(f"{name}: no notice of {AUTHORS_IN_SOURCES[name]} in its source files")
     for license in wanted - {"Apache-2.0"} - set().union(*map(kinds, texts)):
         if license not in STANDARD or name not in NOTICES:
             sys.exit(f"{name}: no text of {license} in {folder}. Is there one in {crate['repository']}?")
