@@ -687,9 +687,9 @@ fn compress_with(
             format.extension()
         ));
     }
-    let mut items = 0;
+    let mut items = Vec::new();
     for source in sources {
-        items += look_at_all(source, cancel)?;
+        items.extend(look_at_all(source, cancel)?);
     }
     // The archive is made in a folder of its own, which on most drives only the user can change, because 7-Zip
     // opens it by its name. Where the user can't make or use such a folder, the archive has the hidden name.
@@ -719,7 +719,10 @@ fn compress_with(
     });
     let mut plans = compress_plans(tools, format, &archive, &names);
     plans.retain_mut(|plan| {
-        (plan.cwd, plan.items) = (Some(parent.clone()), items);
+        plan.cwd = Some(parent.clone());
+        if plan.tool() == "zip" {
+            plan.items = std::mem::take(&mut items);
+        }
         let is_open = plan.open_output(&archive);
         if let (false, Ok((folder, _))) = (is_open, &own) {
             plan.files = vec![folder.as_raw_fd()];
@@ -2394,7 +2397,7 @@ struct ZipList {
 fn zip_list(zip: &File) -> io::Result<Option<ZipList>> {
     let number = zip_number;
     let numbers = |mut bytes: &[u8], sizes: [usize; 6]| {
-        sizes.map(|size| number(bytes.split_off(..size).unwrap_or_default()))
+        sizes.map(|size| zip_number(bytes.split_off(..size).unwrap_or_default()))
     };
     let len = zip.metadata()?.len();
     // (all programs take the last record, but bsdtar only looks for it in the last 16 KB)
@@ -2416,7 +2419,7 @@ fn zip_list(zip: &File) -> io::Result<Option<ZipList>> {
     let is_large = place.starts_with(b"PK\x06\x07");
     if is_large {
         let large_end = list_end - 20;
-        list_end = number(&place[8..16]);
+        list_end = zip_number(&place[8..16]);
         let mut large = [0; 56];
         match zip.read_exact_at(&mut large, list_end) {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
@@ -2450,6 +2453,29 @@ fn zip_list(zip: &File) -> io::Result<Option<ZipList>> {
         front: start - list,
         for_bsdtar,
     }))
+}
+
+/// The names in the list of files of a zip.
+fn zip_names(zip: &File, cancel: &AtomicBool) -> io::Result<HashSet<Vec<u8>>> {
+    let mut names = HashSet::new();
+    let Some(list) = zip_list(zip)? else {
+        return Ok(names);
+    };
+    let mut at = list.start;
+    while at < list.end {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let mut file = [0; 46];
+        zip.read_exact_at(&mut file, at)?;
+        if !file.starts_with(b"PK\x01\x02") {
+            break;
+        }
+        let [name, more, comment] = [28, 30, 32].map(|n| zip_number(&file[n..n + 2]));
+        names.insert(ZipName::read(zip, at + 46, &file[28..32])?.name);
+        at += 46 + name + more + comment;
+    }
+    Ok(names)
 }
 
 /// Whether bsdtar, unzip and 7-Zip find all files of a zip. What they don't, they don't mention.
@@ -2892,8 +2918,8 @@ struct Plan {
     files: Vec<RawFd>,
     /// What it opens instead of the archive, and how that is called.
     input: Option<(PathBuf, PathBuf)>,
-    /// How many files, folders and links there are for the archive. zip has to name that many.
-    items: usize,
+    /// What zip has to pack, with the names in the archive.
+    items: Vec<Vec<u8>>,
     /// Whether the program has run, or still does.
     started: std::cell::Cell<bool>,
 }
@@ -2909,7 +2935,7 @@ impl Plan {
             stdout: None,
             files: Vec::new(),
             input: None,
-            items: 0,
+            items: Vec::new(),
             started: Default::default(),
         }
     }
@@ -2984,6 +3010,37 @@ impl Plan {
             self.input = Some((open, archive.to_path_buf()));
         }
         Ok(())
+    }
+    /// zip leaves out what it can't read any more since Cockpit has looked at it. And if a name has the character
+    /// 127, it changes that, and says that its list has one byte less, so most programs can't read the archive.
+    fn has_all(&self, zip: &File, cancel: &AtomicBool) -> Result<(), ToolErr> {
+        if self.items.is_empty() {
+            return Ok(());
+        }
+        let failed = |e: io::Error| match cancel.load(Ordering::Relaxed) {
+            true => ToolErr::Canceled,
+            false => ToolErr::Failed(format!("zip: {}", super::ops::io_msg(&e))),
+        };
+        let packed = zip_names(zip, cancel).map_err(failed)?;
+        let is_odd = |item: &&Vec<u8>| item.contains(&0x7f);
+        let has_odd = self.items.iter().any(|item| is_odd(&item));
+        let is_missing = |item: &&Vec<u8>| match has_odd {
+            true => is_odd(item),
+            false => !packed.contains(*item),
+        };
+        let mut missing = self.items.iter().filter(is_missing);
+        let Some(first) = missing.next() else {
+            return Ok(());
+        };
+        let name = String::from_utf8_lossy(first.strip_suffix(b"/").unwrap_or(first));
+        let more = match missing.count() {
+            0 => String::new(),
+            1 => " and 1 more item".into(),
+            n => format!(" and {n} more items"),
+        };
+        Err(ToolErr::Failed(format!(
+            "zip: “{name}”{more} could not be packed"
+        )))
     }
     fn tool(&self) -> String {
         Path::new(&self.argv[0])
@@ -3133,16 +3190,25 @@ fn extract_plans(
 }
 
 /// Whether everything in there can be found, for zip: it leaves out an item that is gone, and what it can't get
-/// at in a folder, and doesn't say so. Returns how many files, folders and links there are.
-fn look_at_all(source: &Path, cancel: &AtomicBool) -> Result<usize, String> {
-    let mut items = 0;
+/// at in a folder, and doesn't say so. Returns the names that the files, folders and links in there get in a zip.
+fn look_at_all(source: &Path, cancel: &AtomicBool) -> Result<Vec<Vec<u8>>, String> {
+    let mut items = Vec::new();
+    let around = source.parent().unwrap_or(source);
     for entry in walkdir::WalkDir::new(source).follow_root_links(false) {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELED.into());
         }
-        let e = match entry.and_then(|e| e.metadata()) {
-            Ok(meta) => {
-                items += usize::from(meta.is_dir() || meta.is_file() || meta.is_symlink());
+        let look = |e: walkdir::DirEntry| e.metadata().map(|meta| (e.into_path(), meta));
+        let e = match entry.and_then(look) {
+            Ok((path, meta)) => {
+                let name = path.strip_prefix(around).unwrap_or(&path);
+                let mut name = name.as_os_str().as_bytes().to_vec();
+                if meta.is_dir() {
+                    name.push(b'/');
+                }
+                if meta.is_dir() || meta.is_file() || meta.is_symlink() {
+                    items.push(name);
+                }
                 continue;
             }
             Err(e) => e,
@@ -3402,6 +3468,10 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<Option<FileId>, ToolErr>
     // and doesn't count as what the program has made.
     let made = file.metadata().map(|m| (m.dev(), m.ino())).ok();
     let made = made.filter(|made| file_at(out) == Some(*made));
+    let result = result.and_then(|()| match made {
+        Some(_) => plan.has_all(&file, cancel),
+        None => Ok(()),
+    });
     if let (Err(_), Some(made)) = (&result, made) {
         remove_output(out, file, made);
     } else {
@@ -3499,7 +3569,7 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut truncated = false;
-        let (mut lost, mut named) = (None, 0);
+        let mut lost = None;
         if let Some(e) = stderr.as_mut() {
             loop {
                 let start = buf.len();
@@ -3508,11 +3578,8 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
                 if !matches!(line, Ok(1..)) {
                     break;
                 }
-                // (It also names every item: "  adding: …". If a name has the character 127, most programs can't
-                // read the archive.)
+                // (It also names every item: "  adding: …".)
                 if is_zip && !buf[start..].trim_ascii_start().starts_with(b"zip ") {
-                    let line = &buf[start..];
-                    named += usize::from(line.starts_with(b"  adding: ") && !line.contains(&0x7f));
                     buf.truncate(start);
                 }
                 // (what it says can begin in the part before)
@@ -3532,7 +3599,7 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
                 }
             }
         }
-        (buf, truncated, lost, named)
+        (buf, truncated, lost)
     });
     let pid = child.id() as libc::pid_t;
     let mut delay = Duration::from_millis(5);
@@ -3554,14 +3621,7 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
         std::thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_millis(50));
     };
-    let (err, truncated, mut lost, named) = reader.join().unwrap_or_default();
-    // What can't be read any more since Cockpit has looked at it, zip leaves out.
-    if is_zip && named < plan.items {
-        let (missing, items) = (plan.items - named, plan.items);
-        lost.get_or_insert(format!(
-            "zip: {missing} of {items} items could not be packed"
-        ));
-    }
+    let (err, truncated, lost) = reader.join().unwrap_or_default();
     let code = status.code();
     let does = plan.argv.get(1).and_then(|arg| arg.to_str());
     let warning_ok = match (tool.as_str(), code) {
@@ -3773,6 +3833,26 @@ mod tests {
         let made = sh.args(["-c", write]).arg(&path).arg(text).status();
         assert!(made.unwrap().success());
         Some(path)
+    }
+
+    /// For a stand-in for zip: the end of an archive with these names.
+    fn list_of(names: &[&str]) -> String {
+        let mut end = vec![];
+        for name in names {
+            let mut file = [0; 46];
+            file[..4].copy_from_slice(b"PK\x01\x02");
+            file[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            // (more about it, and a comment)
+            (file[30], file[32]) = (4, 2);
+            end.extend([&file, name.as_bytes(), b"\0\0\0\0hi"].concat());
+        }
+        let (files, size) = (names.len() as u16, end.len() as u32);
+        end.extend(b"PK\x05\x06\0\0\0\0");
+        end.extend([files.to_le_bytes(); 2].concat());
+        end.extend([size.to_le_bytes(), [0; 4]].concat());
+        end.extend([0; 2]);
+        let codes: String = end.iter().map(|byte| format!("\\{byte:03o}")).collect();
+        format!("printf '{codes}'")
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -6144,7 +6224,7 @@ mod tests {
             ..Default::default()
         };
         let zip = Tools {
-            zip: program(&d, "zip", "echo '  adding: x' >&2; echo new"),
+            zip: program(&d, "zip", &format!("echo new; {}", list_of(&["file"]))),
             ..Default::default()
         };
         for (name, tools) in [("7z", sevenz), ("zip", zip)] {
@@ -6446,7 +6526,8 @@ mod tests {
         let says = |line: &str, end: &str| {
             let script = format!(
                 "for n in $(seq 3000); do echo \"  adding: $n (stored 0%)\"; echo \"zip warning: ignoring FIFO: $n\"; \
-                 [ $n != 9 ] || {line}; done >&2; {end}"
+                 [ $n != 9 ] || {line}; done >&2; {}; {end}",
+                list_of(&["zip"])
             );
             let zip = program(&d, "zip", &script);
             let tools = Tools {
@@ -6500,37 +6581,90 @@ mod tests {
                 fs::remove_file(zip).unwrap();
             })
         };
-        let missing = |n| Err(format!("zip: {n} of 6 items could not be packed"));
-        let says = |lines: String| {
-            let script = format!("cat >&2 << 'END'\n{lines}\nEND");
-            compress(program(&d, "zip", &script))
-        };
-        // (a warning can come in the middle of such a line)
-        let item = "  adding: photos\n (stored 0%)\n";
-        assert_eq!(says(item.repeat(6)), Ok(()));
-        for n in [1, 6] {
-            let warning = "\tzip warning: ignoring FIFO: photos/pipe";
-            assert_eq!(says(item.repeat(6 - n) + warning), missing(n));
+        let lacks = |what: &str| Err(format!("zip: {what} could not be packed"));
+        let all = [
+            "note",
+            "photos/",
+            "photos/closed/",
+            "photos/closed/a",
+            "photos/line\nbreak",
+            "photos/link",
+        ];
+        let makes = |names: &[&str]| compress(program(&d, "zip", &list_of(names)));
+        assert_eq!(makes(&all), Ok(()));
+        assert_eq!(makes(&all[1..]), lacks("“note”"));
+        assert_eq!(makes(&all[..5]), lacks("“photos/link”"));
+        let less = [&all[..2], &all[4..]].concat();
+        assert_eq!(makes(&less), lacks("“photos/closed” and 1 more item"));
+        // (it has made no archive)
+        for script in ["", "echo new"] {
+            let got = compress(program(&d, "zip", script)).unwrap_err();
+            assert!(
+                got.ends_with(" and 5 more items could not be packed"),
+                "{got}"
+            );
+        }
+        // What is new since Cockpit has looked doesn't make up for what is missing, nor does something else that
+        // has got the name.
+        assert_eq!(makes(&[&all[..], &["photos/new"]].concat()), Ok(()));
+        assert_eq!(makes(&[&all[1..], &["new"]].concat()), lacks("“note”"));
+        assert_eq!(makes(&[&all[1..], &["note/"]].concat()), lacks("“note”"));
+        // (looking through a long list can be canceled)
+        let list = Command::new("sh").arg("-c").arg(list_of(&all)).output();
+        fs::write(d.join("list"), list.unwrap().stdout).unwrap();
+        let list = File::open(d.join("list")).unwrap();
+        for cancel in [false, true] {
+            let names = zip_names(&list, &AtomicBool::new(cancel));
+            assert_eq!(names.is_ok_and(|names| names.len() == 6), !cancel);
         }
         // (with the name of the file, this helps more)
         let changed = "file size changed while zipping note";
-        let got = says(format!("{item}\tzip warning:  {changed}"));
+        let script = format!("echo '\tzip warning:  {changed}' >&2");
+        let got = compress(program(&d, "zip", &script));
         assert_eq!(got, Err(format!("zip: {changed}")));
-        assert_eq!(says(item.repeat(5) + "  adding: \x7f"), missing(1));
         if let Some(zip) = &available_tools().zip {
             assert_eq!(compress(Some(zip.clone())), Ok(()));
-            let closes = format!("chmod 0 photos/closed; exec '{}' \"$@\"", zip.display());
-            let got = compress(program(&d, "zip", &closes));
+            let changes = |change: &str| {
+                let script = format!("{change}; exec '{}' \"$@\"", zip.display());
+                compress(program(&d, "zip", &script))
+            };
+            let got = changes("chmod 0 photos/closed; echo x > photos/new");
             // (root can read everything)
             if fs::read_dir(&closed).is_err() {
-                assert_eq!(got, missing(1));
+                assert_eq!(got, lacks("“photos/closed/a”"));
             }
             fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
-            // It says that this one is fine.
-            fs::rename(d.join("note"), photos.join("a\x7f")).unwrap();
-            fs::write(d.join("note"), "x").unwrap();
-            let got = compress(Some(zip.clone()));
-            assert_eq!(got, Err("zip: 1 of 7 items could not be packed".into()));
+            fs::remove_file(photos.join("new")).unwrap();
+            // It keeps every name as it is, but one, and says that this one is fine, too.
+            let odd = [
+                &b"\xc3\xa4\xc3\xb6"[..],
+                b"a\xcc\x88",
+                b"\xf0\x9f\x98\x80",
+                b"bad\xff\xfe",
+                b"caf\xc3",
+                b"\x01\x1b[1m",
+                b"#U00e4",
+                b"back\\slash",
+                b"c:x",
+                b"[x]*?",
+                b"-r",
+                b"@",
+                b" ",
+                &[b'a'; 255],
+            ];
+            for name in odd.map(OsStr::from_bytes) {
+                fs::write(photos.join(name), "x").unwrap();
+            }
+            assert_eq!(compress(Some(zip.clone())), Ok(()));
+            let odd = photos.join("a\x7f");
+            fs::write(&odd, "x").unwrap();
+            assert_eq!(compress(Some(zip.clone())), lacks("“photos/a\x7f”"));
+            // (also if there is another one that Cockpit hasn't seen)
+            assert_eq!(changes("echo x > photos/new"), lacks("“photos/a\x7f”"));
+            // Then nothing is found in the archive.
+            fs::remove_file(&odd).unwrap();
+            assert!(changes("echo x > \"$(printf 'photos/a\\177')\"").is_err());
+            assert!(odd.exists());
         }
         assert!(names(&out).is_empty());
         fs::remove_dir_all(&d).unwrap();
@@ -7654,9 +7788,9 @@ mod tests {
             return;
         }
         // new files get the group of the folder, if it says so
-        let zip = "stat -c %a \"$d\"/out/.a.* > \"$d/mode\"; echo new; echo '  adding: file' >&2";
+        let zip = "stat -c %a \"$d\"/out/.a.* > \"$d/mode\"; ";
         let tools = Tools {
-            zip: program(&d, "zip", zip),
+            zip: program(&d, "zip", &(zip.to_owned() + &list_of(&["file"]))),
             ..Default::default()
         };
         for (mode, inside) in [(0o755, "700\n"), (0o2755, "2700\n")] {
@@ -7950,7 +8084,7 @@ mod tests {
                       echo new; [ ! -e \"$d/fail\" ]";
         let links = Tools {
             bsdtar: program(&d, "bsdtar", script),
-            zip: program(&d, "zip", &format!("echo '  adding: x' >&2; {script}")),
+            zip: program(&d, "zip", script),
             tar: program(&d, "tar", script),
             sevenz: program(&d, "7z", "touch \"$d/started\""),
             ..available_tools().clone()
