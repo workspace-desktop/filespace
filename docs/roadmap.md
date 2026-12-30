@@ -7,7 +7,9 @@ Ideas for after the first release. Nothing here holds up the alpha, and the orde
 A star can have a color, like the tags in Finder on macOS. Click the star for the usual one, right-click it to
 pick a color. The sidebar lists starred files by color.
 
-- The list of stars is shared with the file picker of Workspace, so the color has to be part of that format.
+- Workspace's file picker has a list of stars of its own and shows ours beside it. First, both should use
+  [its file](https://github.com/workspace-desktop/workspace/blob/develop/docs/stars.md), so that a star is the same in
+  both. That format has a place for the color already.
 - Stars from before keep their place and get the usual color.
 
 ## Tags, for example one per project
