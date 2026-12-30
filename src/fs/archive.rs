@@ -1173,6 +1173,9 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
                 if size > 0 {
                     places.push((start, start.saturating_add(sectors(size))));
                 }
+                // One wrong bit makes a file of a folder, and nobody would miss what is in that.
+                let can_be_folder = size > 0 && size % SECTOR as u32 == 0;
+                is_damaged |= can_be_folder && is_folder(image, start)?;
             }
             // The same if they don't lead to an entry.
             let behind = match has_links {
@@ -1200,6 +1203,12 @@ fn iso_files(image: &File, kind: Image, cancel: &AtomicBool) -> io::Result<Liste
     })
 }
 
+/// Whether a folder is in sector `n`. The first entry of that is the folder itself, called 0.
+fn is_folder(image: &File, n: u32) -> io::Result<bool> {
+    let first = sector(image, n)?;
+    Ok(first.is_some_and(|first| number(&first[2..]) == n && first[32..34] == [1, 0]))
+}
+
 /// Looks at the fields of Rock Ridge in an entry, and says whether it isn't a file, but stands for a folder that is
 /// somewhere else. (ISO 9660 allows only eight levels, so those that are deeper are moved.)
 fn is_moved_folder(image: &File, entry: &[u8], checks: &mut Checks) -> io::Result<bool> {
@@ -1219,12 +1228,24 @@ fn is_moved_folder(image: &File, entry: &[u8], checks: &mut Checks) -> io::Resul
                 checks.add(fields.iter().all(|byte| *byte == 0));
                 break;
             };
+            // (these always have the same length. If it is wrong, the next ones are missing.)
+            let lengths: &[usize] = match &field[..2] {
+                b"SP" => &[7],
+                b"CE" => &[28],
+                b"PX" => &[36, 44],
+                b"CL" | b"PL" => &[12],
+                b"RE" => &[4],
+                b"RR" => &[5],
+                _ => &[field.len()],
+            };
+            if !lengths.contains(&field.len()) {
+                checks.add(false);
+                continue;
+            }
             match &field[..2] {
                 b"ST" => break,
-                b"CE" if field.len() >= 28 => {
-                    next = Some([4, 12, 20].map(|at| checks.number(&field[at..])))
-                }
-                b"PX" if field.len() >= 36 => {
+                b"CE" => next = Some([4, 12, 20].map(|at| checks.number(&field[at..]))),
+                b"PX" => {
                     is_link = number(&field[4..]) & 0o170_000 == 0o120_000;
                     for both in field[4..].as_chunks::<8>().0 {
                         checks.number(both);
@@ -1234,7 +1255,8 @@ fn is_moved_folder(image: &File, entry: &[u8], checks: &mut Checks) -> io::Resul
                 b"SL" => has_target = true,
                 b"NM" | b"PL" | b"RE" | b"RR" | b"SP" | b"TF" => {}
                 other => {
-                    checks.add(other.iter().all(u8::is_ascii_alphanumeric));
+                    // (bsdtar takes anything else for the end of them)
+                    checks.add(other.iter().all(u8::is_ascii_uppercase));
                     continue;
                 }
             }
@@ -9329,6 +9351,21 @@ mod tests {
             large[entry + 2..][..8].fill(0);
             large[entry + 10..][..8].copy_from_slice(&twice(u32::MAX << 11));
             assert_eq!(list(&large), (4, false, false), "{options}");
+            // (and one can be a copy of a folder, such as an image in an image)
+            let mut copy = image.clone();
+            let place = number(&image[entry + 2..]) as usize * SECTOR;
+            copy.copy_within(top_of(&image)..top_of(&image) + SECTOR, place);
+            copy[entry + 10..][..8].copy_from_slice(&twice(2048));
+            assert_eq!(list(&copy), (4, false, false), "{options}");
+            // (without the serial number of a file, as older programs do it)
+            let mut older = image.clone();
+            for at in 0..older.len() - 44 {
+                if older[at..].starts_with(b"PX\x2c\x01") {
+                    older[at + 2] = 36;
+                    older[at + 36..][..8].copy_from_slice(b"PD\x08\x01\0\0\0\0");
+                }
+            }
+            assert_eq!(list(&older), (4, false, false), "{options}");
             // The next entry is hidden in this one.
             if options.starts_with('!') {
                 let len = image[entry];
@@ -9347,6 +9384,9 @@ mod tests {
             };
             let name = image.windows(sub.len()).rposition(|name| name == sub);
             let entry = name.unwrap() - 32;
+            let mut no_folder = image.clone();
+            no_folder[entry + 25] = 0;
+            assert!(list(&no_folder).2, "{options}");
             let mut behind = image.clone();
             behind[entry + 1] = 1;
             let start = twice(number(&image[entry + 2..]) - 1);
@@ -9434,9 +9474,10 @@ mod tests {
                     // (a wrong length can also hide only the next field, such as a name)
                     let checked = match &field[..2] {
                         b"SP" => 0..6,
-                        b"PX" => 3..field.len(),
-                        b"CE" => 3..28,
+                        b"PX" => 2..field.len(),
+                        b"CE" => 2..28,
                         b"SL" => 0..4,
+                        b"RR" => 2..4,
                         b"NM" | b"TF" => 3..4,
                         _ => 0..0,
                     };
@@ -9455,7 +9496,7 @@ mod tests {
             // (without Rock Ridge, the link is left out)
             assert!(!whole.is_damaged && whole.files >= 4, "{options}");
             assert!(places.len() > 100, "{options}");
-            let marks = marks.into_iter().map(|at| (at, 0, 7..8));
+            let marks = marks.into_iter().map(|at| (at, 0, 5..8));
             let places = places.into_iter().map(|(at, up_to)| (at, up_to, 0..8));
             for (at, up_to, bits) in places.chain(marks) {
                 for bit in bits {
