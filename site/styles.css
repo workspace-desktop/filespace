@@ -178,12 +178,11 @@ kbd + kbd { margin-left: 0.25em; }
 .systems summary:hover { color: var(--accent-hi); }
 .systems details[open] { padding-bottom: 1.35rem; }
 .systems details:last-child { border-bottom: 0; }
-/* People should see all of what they run with sudo. */
-.systems .cmd pre { padding: 3rem 1.25rem 1.05rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .systems .cmd + .systems__note { margin-top: 0.75rem; }
 .systems__note { font-size: 0.9375rem; color: var(--text-3); }
 .cmd { position: relative; background: #0b0c0e; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line); }
-.cmd pre { margin: 0; padding: 1.05rem 6rem 1.05rem 1.25rem; overflow-x: auto; font: 400 0.9063rem/1.7 var(--mono); }
+/* People should see all of what they run with sudo. */
+.cmd pre { margin: 0; padding: 3rem 1.25rem 1.05rem; white-space: pre-wrap; overflow-wrap: anywhere; font: 400 0.9063rem/1.7 var(--mono); }
 .cmd code { background: none; padding: 0; font-size: inherit; }
 .cmd__copy {
   position: absolute; top: 0.6rem; right: 0.6rem;
@@ -200,7 +199,7 @@ kbd + kbd { margin-left: 0.25em; }
 .helpers > p { margin-top: 0.35rem; font-size: 0.9375rem; color: var(--text-3); }
 .helpers dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.9rem 2rem; margin: 1.25rem 0 0; }
 .helpers dl > div { display: flex; gap: 0.75rem; align-items: baseline; }
-.helpers dt { font: 500 0.875rem/1.4 var(--mono); color: var(--text); min-width: 6.5rem; }
+.helpers dt { font: 500 0.875rem/1.4 var(--mono); color: var(--text); flex: none; width: 7.5rem; }
 .helpers dd { margin: 0; font-size: 0.9375rem; color: var(--text-2); }
 
 /* Footer */
@@ -220,7 +219,6 @@ kbd + kbd { margin-left: 0.25em; }
   .hero__actions .btn { flex: 1 1 100%; }
   .hero__meta span { margin-inline: 0.3rem; }
   .helpers dl { grid-template-columns: minmax(0, 1fr); }
-  .cmd pre { padding-right: 1.25rem; padding-top: 3rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }

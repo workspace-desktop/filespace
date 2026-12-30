@@ -84,7 +84,7 @@
               <figcaption>Cut audio and video where you find them. A fast cut keeps the quality, an exact one is encoded again. Save a copy, or replace the file and undo it if you change your mind.</figcaption>
             </figure>
             <figure class="panel" role="tabpanel" id="panel-tracker" aria-labelledby="tab-tracker" hidden>
-              <img src="img/inspect-tracker.webp" width="1600" height="1013" loading="lazy" alt="Inspector playing a tracker module: the notes of its four channels with their level meters, the order of the patterns, and controls to play and seek.">
+              <img src="img/inspect-tracker.webp" width="1600" height="1013" loading="lazy" alt="Inspector showing a tracker module: the notes of its four channels with their level meters, the order of the patterns, and controls to play and seek.">
               <figcaption>MOD, XM, S3M, IT and more, with the pattern scrolling along. Mute a channel, or click a pattern in the order to jump there. MIDI files play as well.</figcaption>
             </figure>
             <figure class="panel" role="tabpanel" id="panel-3d" aria-labelledby="tab-3d" hidden>
@@ -174,7 +174,7 @@
         <div class="install__intro">
           <h2 id="install-title">Install</h2>
           <p>Filespace is an early preview, so keep a backup of files that matter to you.</p>
-          <p>It is in the package repository of <a href="https://workspacedesktop.org">Workspace</a>, so new versions come with the updates of your system. Run the commands for your system once.</p>
+          <p>It is in the package repository of <a href="https://workspacedesktop.org">Workspace</a>, so new versions come with the updates of your system. Run the commands for your system once. If it asks whether to trust the key that signs the packages, that is <code>6408 51E3 AA19 FBF5 4DA4 DFDF 39A4 B71B 221B 4E0B</code>.</p>
           <p>You can also <a href="https://github.com/workspace-desktop/filespace#build-from-source">build it from source</a>.</p>
         </div>
 
@@ -210,7 +210,7 @@ sudo pacman -Syu filespace</code></pre><button class="cmd__copy" type="button" d
           <details name="system">
             <summary>NixOS</summary>
             <div class="cmd"><pre><code>nix run github:workspace-desktop/filespace</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
-            <p class="systems__note">For NixOS 26.11 or newer. <code>nix profile add</code> with the same address keeps it installed.</p>
+            <p class="systems__note">For NixOS 26.11 or newer, with flakes. <code>nix profile add</code> with the same address keeps it installed.</p>
           </details>
           <details name="system">
             <summary>Any other system</summary>
@@ -220,7 +220,7 @@ sudo pacman -Syu filespace</code></pre><button class="cmd__copy" type="button" d
 
         <div class="helpers">
           <h3>Optional helpers</h3>
-          <p>Filespace works without these. They unlock more previews and formats, and most packages bring them along.</p>
+          <p>Filespace works without these. They unlock more previews and formats. Except on Arch, the packages bring all of them along but the SoundFont.</p>
           <dl>
             <div><dt>libmpv</dt><dd>Audio and video playback</dd></div>
             <div><dt>libopenmpt</dt><dd>Tracker modules with pattern view</dd></div>
