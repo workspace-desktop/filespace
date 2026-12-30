@@ -1523,14 +1523,83 @@ fn keys_and_mouse_buttons_run_their_own_command() {
     assert_eq!(text(&mut screen), before);
     screen.frame(key(Key::ArrowUp, Modifiers::ALT));
     assert_eq!(text(&mut screen), "~/files/");
-    // (Enter opens that one, even if both are pressed before the window is drawn again)
-    set(&mut screen, &inner);
-    text(&mut screen);
-    assert_eq!(screen.app.current_dir(), inner);
-    let mut both = key(Key::ArrowUp, Modifiers::ALT);
-    both.extend(key(Key::Enter, Modifiers::NONE));
-    screen.frame(both);
-    screen.frame(vec![]);
-    assert!(screen.app.popup.is_none());
-    assert_eq!(screen.app.current_dir(), outer);
+
+    // What is pressed before the window is drawn again counts one after the other, and nothing of the old list is used
+    // if the new one takes long.
+    let [other, third] = ["other", "third"].map(|name| outer.join(name));
+    for path in [&other, &third] {
+        fs::create_dir(path).unwrap();
+        let bookmark = crate::config::Bookmark {
+            path: path.clone(),
+            label: None,
+        };
+        screen.app.user.bookmarks.push(bookmark);
+    }
+    let above = key(Key::ArrowUp, Modifiers::ALT);
+    let [up, down, enter, tab] =
+        [Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Tab].map(|name| key(name, Modifiers::NONE));
+    let a = vec![Event::Text("a".into())];
+    let [quick, slow] = [false, true];
+    // (the text at the start, what is pressed at once, and the folder that is opened, or else the text at the end)
+    for (hangs, start, pressed, opens) in [
+        (quick, "~/files/inner/", vec![&above, &enter], Ok(&outer)),
+        (
+            quick,
+            "~/files/inner/",
+            vec![&up, &above, &enter],
+            Ok(&outer),
+        ),
+        (
+            quick,
+            "~/files/inner/",
+            vec![&above, &above, &enter],
+            Ok(&profile),
+        ),
+        (
+            quick,
+            "~/files/inner/",
+            vec![&a, &above, &a],
+            Err("~/files/a"),
+        ),
+        (slow, "~/files/inner/", vec![&above, &tab], Err("~/files/")),
+        (slow, "~/files/inner/", vec![&above, &enter], Ok(&outer)),
+        (slow, "", vec![&above, &enter], Ok(&outer)),
+        // (bookmarks are known at once)
+        (slow, "", vec![&above, &down, &enter], Ok(&third)),
+        (slow, " -> other", vec![&enter], Ok(&other)),
+        (
+            slow,
+            "~/files/ -> ~/files/none",
+            vec![&enter],
+            Err("~/files/none"),
+        ),
+    ] {
+        screen.app.navigate(None, inner.clone(), here);
+        screen.app.popup = None;
+        screen.app.run(&screen.ctx.clone(), CommandId::GoTo);
+        let texts: Vec<_> = start.split(" -> ").collect();
+        for (n, start) in texts.iter().enumerate() {
+            if let Some(Popup::GoTo(state)) = &mut screen.app.popup {
+                state.text = start.to_string();
+            }
+            if n == 0 {
+                text(&mut screen);
+            }
+        }
+        if let Some(Popup::GoTo(state)) = &mut screen.app.popup
+            && hangs
+        {
+            state.hang();
+        }
+        let what = format!("{hangs} {start} {pressed:?}");
+        screen.frame(pressed.into_iter().flatten().cloned().collect());
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        match opens {
+            Ok(folder) => assert!(screen.app.popup.is_none(), "{what}: not {folder:?}"),
+            Err(end) => assert_eq!(text(&mut screen), end, "{what}"),
+        }
+        assert_eq!(&screen.app.current_dir(), opens.unwrap_or(&inner), "{what}");
+    }
 }

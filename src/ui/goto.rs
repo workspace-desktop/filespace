@@ -10,7 +10,7 @@ use crate::ui::palette::{self, row_colors};
 use crate::ui::{Shared, Theme, icons};
 use crate::workspace::{Destination, Workspace};
 use crossbeam_channel::{Receiver, Sender};
-use egui::{Color32, Id, Modifiers, vec2};
+use egui::{Color32, Event, Id, Key, Modifiers, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -232,6 +232,8 @@ pub struct GoToState {
     scroll: bool,
     /// Put the cursor at the end of the text next frame (after Tab completion).
     cursor_to_end: bool,
+    /// Typed after Alt+Up, so for the list that comes next.
+    later: Vec<Event>,
 }
 
 impl GoToState {
@@ -251,7 +253,18 @@ impl GoToState {
             fuzzy: Fuzzy::default(),
             scroll: true,
             cursor_to_end: false,
+            later: Vec::new(),
         }
+    }
+
+    /// From now on, the folders are on a drive that doesn't answer.
+    #[cfg(test)]
+    pub(crate) fn hang(&mut self) {
+        let (tx, requests) = crossbeam_channel::unbounded();
+        std::mem::forget(requests);
+        // (a test needn't wait for an answer of this one)
+        let (_, rx) = crossbeam_channel::unbounded();
+        self.completer = Some(Completer { tx, rx });
     }
 
     /// Ask the worker for completions of the current text (or clear them for empty text).
@@ -360,11 +373,34 @@ impl GoToState {
 pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Workspace) -> bool {
     let _ = ws;
     let theme = sh.theme.clone();
-    // Alt+Up: go to the typed folder's parent. (before the list, which takes any Up, and before what is in that is looked
-    // up, as Enter can come right behind it)
-    if palette::take_chord(ctx, false, false, true, egui::Key::ArrowUp) {
-        parent_text(state);
-    }
+    // Alt+Up: go to the typed folder's parent. What was pressed before that is for this list, and what comes after it
+    // for the next one, even if all of it is here at once.
+    let is_up = |e: &Event| {
+        matches!(
+            e,
+            Event::Key {
+                key: Key::ArrowUp,
+                pressed: true,
+                modifiers: Modifiers::ALT,
+                ..
+            }
+        )
+    };
+    let is_typed = |e: &mut Event| {
+        matches!(
+            e,
+            Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Ime(_)
+        )
+    };
+    let goes_up = ctx.input_mut(|i| {
+        i.events.splice(..0, std::mem::take(&mut state.later));
+        let at = i.events.iter().position(is_up);
+        if let Some(at) = at {
+            i.events.remove(at);
+            state.later = i.events.extract_if(at.., is_typed).collect();
+        }
+        at.is_some()
+    });
     if state.computed_for.as_deref() != Some(state.text.as_str()) {
         state.computed_for = Some(state.text.clone());
         state.selected = 0;
@@ -388,7 +424,7 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
         return false;
     }
     if keys.tab {
-        complete(state);
+        complete(state, sh);
     }
     if let Some(m) = keys.accept
         && accept(state, sh, m)
@@ -528,8 +564,9 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
             ],
         );
     });
-    if up_clicked {
+    if up_clicked || goes_up {
         parent_text(state);
+        ctx.request_repaint();
     }
     if let Some((i, m)) = clicked {
         state.selected = i;
@@ -617,6 +654,18 @@ fn open_item(sh: &mut Shared, path: &Path, is_dir: bool, m: Modifiers) {
     }
 }
 
+/// The highlighted entry, but none that may belong to an older text. Until the worker has answered, that is any typed-path
+/// row. If the text is a folder, that folder will be the first row, so another one that is there now isn't meant.
+fn highlighted(state: &mut GoToState, sh: &Shared) -> Option<GoItem> {
+    if state.pending.is_some() && state.poll_completions(VALIDATE_TIMEOUT / 2) {
+        recompute(state, sh);
+    }
+    let is_old = state.pending.is_some();
+    let is_missing = is_old && state.selected == 0 && state.text.trim().ends_with('/');
+    let it = state.items.get(state.selected)?;
+    (!is_missing && (!is_old || it.section != Section::Paths)).then(|| it.clone())
+}
+
 /// Enter: the highlighted entry, or the typed path when it exists and nothing is listed.
 /// Returns true when the popup should close.
 /// Typed-path rows that may belong to an older text are not opened by Enter; the typed path
@@ -626,13 +675,7 @@ fn accept(state: &mut GoToState, sh: &mut Shared, m: Modifiers) -> bool {
         sh.act(Action::OpenWeb(address));
         return true;
     }
-    if state.pending.is_some() && state.poll_completions(VALIDATE_TIMEOUT / 2) {
-        recompute(state, sh);
-    }
-    let paths_current = state.pending.is_none();
-    if let Some(it) = state.items.get(state.selected).cloned()
-        && (it.section != Section::Paths || paths_current)
-    {
+    if let Some(it) = highlighted(state, sh) {
         open_item(sh, &it.path, it.is_dir, m);
         return true;
     }
@@ -664,8 +707,8 @@ fn accept(state: &mut GoToState, sh: &mut Shared, m: Modifiers) -> bool {
 }
 
 /// Tab: replace the text with the highlighted entry (folders get a trailing '/').
-fn complete(state: &mut GoToState) {
-    let Some(it) = state.items.get(state.selected) else {
+fn complete(state: &mut GoToState, sh: &Shared) {
+    let Some(it) = highlighted(state, sh) else {
         return;
     };
     let mut t = match &it.complete_to {
