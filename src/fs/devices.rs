@@ -576,8 +576,9 @@ fn rename_in(dir: &Path, old: &OsStr, new: &OsStr) -> Result<(), NotDone> {
         NotDone { why, keeps: false }
     };
     let from = dir.join(old);
+    let is_folder = || fs::symlink_metadata(&from).is_ok_and(|m| m.is_dir());
     // (it can have the new name after an error, too)
-    let is_folder = fs::symlink_metadata(&from).is_ok_and(|m| m.is_dir());
+    let was_folder = is_folder();
     // (`gio` takes a name with a dash in front for an option)
     let gio_rename = |from: &Path, new: &OsStr| match new.as_bytes() {
         [b'-', ..] => Err(io::Error::other("A name there can't start with “-”")),
@@ -598,8 +599,9 @@ fn rename_in(dir: &Path, old: &OsStr, new: &OsStr) -> Result<(), NotDone> {
     let now = match &why {
         None => name_of_new(dir, new, Some(old)),
         Some(why) => {
-            // gvfs copies a file and removes the original. It can't do that with folders.
-            let done = match is_folder {
+            // gvfs copies a file and removes the original. It can't do that with folders. (And another program can
+            // have put one there meanwhile.)
+            let done = match was_folder || is_folder() {
                 true => Err(io::Error::other(&**why)),
                 false => by_gvfs(&from, &dir.join(new)),
             };
@@ -615,7 +617,7 @@ fn rename_in(dir: &Path, old: &OsStr, new: &OsStr) -> Result<(), NotDone> {
                         _ => None,
                     };
                     if now.is_none() {
-                        let why = match is_folder {
+                        let why = match was_folder {
                             true => e,
                             false => with_rest(e, dir, new),
                         };
@@ -735,6 +737,8 @@ pub mod tests {
         NoGio,
         /// It refuses to rename anything.
         Fixed,
+        /// The same, and another program puts a folder in the place of the item meanwhile.
+        Swapped,
         /// It makes "_" of some characters. Then gvfs doesn't find a new folder.
         Changes,
         /// The same without `gio`.
@@ -923,11 +927,16 @@ pub mod tests {
             | Phone::BreaksSilent => {
                 return Some(Err(ErrorKind::NotFound.into()));
             }
-            Phone::Fixed => (256, "gio: libmtp error:  could not set object string.\n"),
+            Phone::Fixed | Phone::Swapped => {
+                (256, "gio: libmtp error:  could not set object string.\n")
+            }
             _ if is_late => (256, "gio: libmtp error:  no answer.\n"),
             _ => (0, ""),
         };
-        if phone.kind != Phone::Fixed {
+        if phone.kind == Phone::Swapped {
+            fs::remove_file(from).unwrap();
+            fs::create_dir(from).unwrap();
+        } else if phone.kind != Phone::Fixed {
             let to = &match phone.kind {
                 Phone::Changes
                 | Phone::MovesChanges
@@ -1344,6 +1353,17 @@ pub mod tests {
         for name in ["a", "b"] {
             assert_eq!(fs::read_to_string(phone.join(name)).unwrap(), name);
         }
+    }
+
+    #[test]
+    fn a_folder_that_comes_in_the_place_of_a_file_stays_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path(), Phone::Swapped);
+        let [old, new] = ["a", "b"].map(|name| phone.join(name));
+        fs::write(&old, "text").unwrap();
+        let e = rename(&old, &new).unwrap_err().to_string();
+        assert_eq!(e, "libmtp error:  could not set object string.");
+        assert!(old.is_dir() && !new.exists());
     }
 
     /// A phone doesn't answer any more, or makes only a part of a copy.
