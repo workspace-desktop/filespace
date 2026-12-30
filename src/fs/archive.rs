@@ -140,7 +140,8 @@ impl Tools {
     /// Is `archive` a recognized archive that some installed tool can extract?
     pub fn can_extract(&self, archive: &Path) -> bool {
         kind_of(archive).is_some_and(|(k, _)| {
-            !extract_plans(self, k, Path::new("/a"), Path::new("/t"), Path::new("/t/x")).is_empty()
+            let [a, t, x] = ["/a", "/t", "/t/x"].map(Path::new);
+            !extract_plans(self, k, a, t, x, false).is_empty()
         })
     }
 
@@ -299,7 +300,8 @@ fn extract_with(
             _ if is_volumes => "7-Zip",
             _ => "bsdtar/libarchive or 7-Zip",
         };
-        match extract_plans(&tools, kind, &archive, Path::new(""), Path::new("")).is_empty() {
+        let no_path = Path::new("");
+        match extract_plans(&tools, kind, &archive, no_path, no_path, false).is_empty() {
             true => Err(no_program(install)),
             false => Ok((tools, kind)),
         }
@@ -316,7 +318,7 @@ fn extract_with(
         for file in files.iter().filter(|_| is_volumes) {
             open.push((file, file.metadata().map_err(failed)?));
         }
-        let mut files_in_zip = 0;
+        let (mut files_in_zip, mut has_same) = (0, false);
         // Only the list at the end of a zip has all of its files, and says which ones are links or programs.
         if kind == Kind::Zip && !is_volumes {
             let is_zip =
@@ -334,8 +336,8 @@ fn extract_with(
                 }
                 None => {}
                 Some(_) => {
-                    let ([bsdtar, unzip, sevenz], count) = find_all()?;
-                    files_in_zip = count;
+                    let ([bsdtar, unzip, sevenz], count, same) = find_all()?;
+                    (files_in_zip, has_same) = (count, same);
                     // (7-Zip only gets a zip if there is no bsdtar, see below)
                     tools.sevenz = tools.sevenz.filter(|_| sevenz && tools.bsdtar.is_none());
                     tools.bsdtar = tools.bsdtar.filter(|_| bsdtar);
@@ -431,11 +433,11 @@ fn extract_with(
             }
         }
         // `at` is the name of the folder, which is `made` and held open.
-        let extract_into = |at: &Path, folder: &File, made| {
+        let extract_into = |tools: &Tools, at: &Path, folder: &File, made| {
             // Someone else who may write to `dest_parent` could give its name to a link, so the
             // programs and the result only go through the open folder.
             let out = inside(folder);
-            let mut plans = extract_plans(&tools, kind, archive, &out, &out.join(&stem));
+            let mut plans = extract_plans(tools, kind, archive, &out, &out.join(&stem), has_same);
             let mut cannot = None;
             plans.retain_mut(|plan| {
                 plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
@@ -511,15 +513,28 @@ fn extract_with(
         // (not called like the archive: this drive may take fewer names than the one that it is on)
         let tmp = make_temp_dir(&dest_parent, "extract", 0o700)?;
         let (folder, made) = made_dir(&tmp)?;
+        // (then it could also replace a file to which somebody else has added a link in there)
+        if has_same && !only_changed_by_user(&folder) {
+            tools.unzip = None;
+        }
+        let has_none = kind == Kind::Zip
+            && [&tools.bsdtar, &tools.unzip, &tools.sevenz]
+                .into_iter()
+                .all(Option::is_none);
         let result = if private && !only_for_user(&folder) {
             Err(NOT_PRIVATE.into())
+        } else if has_none {
+            Err(format!(
+                "“{display}” has two files with the same name, and others may write to this drive. \
+                 Extract it on another one, or install bsdtar/libarchive"
+            ))
         } else {
             // Nobody else may add a link in there that a program follows. An archive can change the permissions of
             // the folder that it is extracted into, so that is another one in there.
             let mode = if private { 0o700 } else { 0o777 };
             make_temp_dir(&inside(&folder), "extract", mode).and_then(|at| {
                 let (inner, made) = made_dir(&at)?;
-                let placed = extract_into(&at, &inner, made)?;
+                let placed = extract_into(&tools, &at, &inner, made)?;
                 let _ = fs::remove_dir(&tmp);
                 Ok(placed)
             })
@@ -1649,6 +1664,16 @@ fn only_for_user(new: &File) -> bool {
         .is_ok_and(|m| m.uid() == me() && m.mode() & 0o077 == 0)
 }
 
+/// Whether nobody else can add something to this new folder.
+fn only_changed_by_user(new: &File) -> bool {
+    #[cfg(test)]
+    if tests::is_shared(new) {
+        return false;
+    }
+    new.metadata()
+        .is_ok_and(|m| m.uid() == me() && m.mode() & 0o022 == 0)
+}
+
 fn me() -> u32 {
     // SAFETY: always succeeds
     unsafe { libc::geteuid() }
@@ -1839,10 +1864,12 @@ fn zip_list(zip: &File) -> io::Result<Option<ZipList>> {
 /// and then one replaces the other. If the place of a file is damaged, it can be that of another one. And bsdtar and
 /// 7-Zip make a folder if the list says that it is one, whatever is in it, and unzip leaves out a file that is the name of
 /// the drive.
-fn find_all_of_zip(zip: &File, cancel: &AtomicBool) -> io::Result<([bool; 3], usize)> {
+///
+/// Also how many files come out, and whether unzip has to replace one of them with a later one of the same name.
+fn find_all_of_zip(zip: &File, cancel: &AtomicBool) -> io::Result<([bool; 3], usize, bool)> {
     let number = zip_number;
     let Some(list) = zip_list(zip)? else {
-        return Ok(([false, true, true], 0));
+        return Ok(([false, true, true], 0, false));
     };
     let (mut at, mut count) = (list.start, 0u64);
     let mut places = HashSet::new();
@@ -1917,6 +1944,11 @@ fn find_all_of_zip(zip: &File, cancel: &AtomicBool) -> io::Result<([bool; 3], us
                 let name = (!is_damaged).then(|| own.used());
                 *find &= names[i].add(&path.parts, is_folder, name);
             }
+            // (a name can have thousands of folders)
+            if names.iter().any(|names| names.paths.len() > MOST_PATHS) {
+                let e = "there are too many files and folders in it";
+                return Err(io::Error::other(e));
+            }
             if own.is_disputed(&header[6..8]) || listed.is_disputed(&file[8..10]) {
                 (find[1], find[2]) = (false, false);
             }
@@ -1933,7 +1965,7 @@ fn find_all_of_zip(zip: &File, cancel: &AtomicBool) -> io::Result<([bool; 3], us
     find[0] &= at == list.end && count as u16 == list.files as u16;
     let those = names.iter().zip(find).filter(|(_, find)| *find);
     let files = those.map(|(names, _)| names.files()).min();
-    Ok((find, files.unwrap_or(0)))
+    Ok((find, files.unwrap_or(0), names[1].has_same))
 }
 
 /// How many files and links are in this folder and those in it. It stops at `most`.
@@ -2065,6 +2097,9 @@ struct ZipPath {
     is_slashed: bool,
 }
 
+/// How many different paths Cockpit remembers for a zip, so that its list doesn't fill the memory (that is up to 300 MB).
+const MOST_PATHS: usize = if cfg!(test) { 200_000 } else { 3_500_000 };
+
 /// The paths in a zip, for finding two files that would get the same one: because a damaged name is now that of another
 /// file, or because a program changes the names.
 #[derive(Default)]
@@ -2072,6 +2107,8 @@ struct ZipNames {
     /// (only a number for each path, because there can be millions of them)
     paths: HashMap<u64, ZipItem>,
     hasher: RandomState,
+    /// Two files have the same name, and not by mistake.
+    has_same: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2095,6 +2132,7 @@ impl ZipNames {
             };
             let had = self.paths.insert(number, item);
             fits &= had.is_none_or(|had| had == item && item != ZipItem::File(None));
+            self.has_same |= had.is_some() && item != ZipItem::Folder;
         }
         fits
     }
@@ -2420,13 +2458,14 @@ fn comp_tool(t: &Tools, c: Comp) -> Option<&PathBuf> {
 }
 
 /// Candidate commands to extract `a` into the (empty) folder `t`, which they run in, best first.
-/// Single compressed files are decompressed into `single_out`.
+/// Single compressed files are decompressed into `single_out`. `has_same`: see [`find_all_of_zip`].
 fn extract_plans(
     tools: &Tools,
     kind: Kind,
     archive: &Path,
     t: &Path,
     single_out: &Path,
+    has_same: bool,
 ) -> Vec<Plan> {
     let a = archive.as_os_str();
     let mut out = Vec::new();
@@ -2456,8 +2495,9 @@ fn extract_plans(
         Kind::Zip => {
             bsdtar(&mut out);
             if let Some(u) = &tools.unzip {
-                // (-o: if two files have the same name, the last one counts, as for the others)
-                out.push(Plan::new(u, &[s("-qq"), s("-o"), a]));
+                // (if two files have the same name, the last one counts, as for the others)
+                let replace = s(if has_same { "-o" } else { "-n" });
+                out.push(Plan::new(u, &[s("-qq"), replace, a]));
             }
             // 7-Zip's path hardening is the weakest: only when bsdtar can't have looked first
             if tools.bsdtar.is_none() {
@@ -3344,6 +3384,7 @@ mod tests {
             Path::new("/a/x.zip"),
             Path::new("/t"),
             Path::new("/t/x"),
+            false,
         );
         assert_eq!(
             p.iter().map(Plan::tool).collect::<Vec<_>>(),
@@ -3359,6 +3400,7 @@ mod tests {
             Path::new("/a/x.zip"),
             Path::new("/t"),
             Path::new("/t/x"),
+            false,
         );
         assert_eq!(
             p2.iter().map(Plan::tool).collect::<Vec<_>>(),
@@ -3379,6 +3421,7 @@ mod tests {
             Path::new("/a/x.tgz"),
             Path::new("/t"),
             Path::new("/t/x"),
+            false,
         );
         assert_eq!(p.iter().map(Plan::tool).collect::<Vec<_>>(), ["bsdtar"]);
         assert!(!t.can_compress(ArchiveFormat::TarGz) || t.bsdtar.is_some());
@@ -6241,6 +6284,20 @@ mod tests {
                 [true; 3]
             );
         }
+        // Names with very many folders don't fill the memory.
+        let many = |files: u8| {
+            let names = (b'A'..b'A' + files).map(|n| [&[n][..], &b"/d".repeat(30_000)].concat());
+            let names: Vec<_> = names.collect();
+            let files: Vec<_> = names
+                .iter()
+                .map(|name| [(&name[..], &b""[..]); 2])
+                .collect();
+            fs::write(&a, zip_of(&files)).unwrap();
+            find_all_of_zip(&File::open(&a).unwrap(), &no).map_err(|e| e.to_string())
+        };
+        assert_eq!(many(6), Ok(([true; 3], 6, false)));
+        let e = "there are too many files and folders in it";
+        assert_eq!(many(7), Err(e.into()));
         // Very deep folders take no longer than other names that are as long.
         let deep = b"d/".repeat(30_000);
         let names: Vec<_> = (b'A'..=b'Z').map(|n| [&deep[..], &[n]].concat()).collect();
@@ -6253,6 +6310,55 @@ mod tests {
         let found = find_all_of_zip(&File::open(&a).unwrap(), &no).unwrap().0;
         assert_eq!(found, [true; 3]);
         assert!(work.elapsed() < Duration::from_secs(20));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// unzip writes to where a link leads, if somebody else has added one to the folder.
+    #[test]
+    fn unzip_replaces_no_file_of_the_user() {
+        let d = tmpdir("unzip-replaces");
+        let (no, out, a) = (AtomicBool::new(false), d.join("out"), d.join("a.zip"));
+        fs::create_dir(&out).unwrap();
+        let file = d.join("private/f");
+        fs::create_dir(d.join("private")).unwrap();
+        let real = available_tools().unzip.as_deref();
+        let real = real.map(|path| format!("exec '{}' \"$@\"", path.display()));
+        let script = format!(
+            "printf %s \"$2\" > \"$d/how\"; ln -s \"$d/private\" s; {}",
+            real.unwrap_or_default()
+        );
+        let unzip = Tools {
+            unzip: program(&d, "unzip", &script),
+            ..Default::default()
+        };
+        let [one, two] = [1, 2].map(|n| zip_of(&vec![[(&b"s/f"[..], &b"new"[..]); 2]; n]));
+        for (zip, is_shared, how) in [
+            (&one, false, "-n"),
+            (&one, true, "-n"),
+            // the last one of them counts, and nobody else gets into the folder
+            (&two, false, "-o"),
+            (&two, true, ""),
+        ] {
+            fs::write(&a, zip).unwrap();
+            fs::write(&file, "old").unwrap();
+            SHARED.set(is_shared.then(Vec::new));
+            let done = extract_with(&unzip, &a, &out, &no);
+            SHARED.take();
+            assert_eq!(
+                fs::read_to_string(d.join("how")).unwrap_or_default().trim(),
+                how
+            );
+            if how != "-o" {
+                assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+            }
+            if how.is_empty() {
+                let e = done.unwrap_err();
+                assert!(e.contains("two files with the same name"), "{e}");
+                assert!(names(&out).iter().all(|name| !name.starts_with('.')));
+            } else {
+                fs::remove_file(d.join("how")).unwrap();
+            }
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -6275,13 +6381,13 @@ mod tests {
         }
         fs::write(&a, zip).unwrap();
         let found = find_all_of_zip(&File::open(&a).unwrap(), &no).unwrap();
-        assert_eq!(found, ([true; 3], 2));
+        assert_eq!(found, ([true; 3], 2, false));
         // (a program that loses one doesn't say how many there are)
         let drives = d.join("drives.zip");
         let names_of_two = ["A:x", "B:x"].map(|name| [(name.as_bytes(), &b""[..]); 2]);
         fs::write(&drives, zip_of(&names_of_two)).unwrap();
         let found = find_all_of_zip(&File::open(drives).unwrap(), &no).unwrap();
-        assert_eq!(found, ([false, true, true], 2));
+        assert_eq!(found, ([false, true, true], 2, false));
         let all = available_tools();
         let extract = |tools: &Tools| {
             let done = extract_with(tools, &a, &out, &no)?;
@@ -6507,7 +6613,7 @@ mod tests {
         drive[at + 38] = 8;
         fs::write(&a, &drive).unwrap();
         let all = find_all_of_zip(&File::open(&a).unwrap(), &no).unwrap();
-        assert_eq!(all, ([true; 3], 1));
+        assert_eq!(all, ([true; 3], 1, false));
         for tools in ["bsdtar", "unzip", "7z"].map(only) {
             if tools.can_extract(&a) {
                 let done = extract_with(&tools, &a, &out, &no).unwrap();
@@ -8561,7 +8667,7 @@ mod tests {
             gzip: find_in_path("cat").and(program(&d, "gzip", "exec cat")),
             ..Default::default()
         };
-        let mut plans = extract_plans(&tools, Kind::Single(Comp::Gz), &a, &d, &out);
+        let mut plans = extract_plans(&tools, Kind::Single(Comp::Gz), &a, &d, &out, false);
         assert_eq!(plans.len(), 1);
         let file = File::open(&a).unwrap();
         plans[0].open_input(&a, &file, None).unwrap();
