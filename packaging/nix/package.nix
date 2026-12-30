@@ -16,8 +16,10 @@
   libxi,
   libxkbcommon,
   mpv-unwrapped,
+  pkg-config,
   poppler-utils,
   wayland,
+  zstd,
 }:
 
 let
@@ -66,8 +68,11 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     makeBinaryWrapper
+    pkg-config
     python3
   ];
+  # (nixpkgs has Rust programs use this one instead of their own copy)
+  buildInputs = [ zstd ];
   postPatch = ''
     patchShebangs packaging/stage.sh scripts/third-party-licenses.py
   '';
