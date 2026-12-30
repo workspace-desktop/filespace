@@ -394,10 +394,11 @@ impl Config {
         if self.appearance_version >= APPEARANCE_VERSION {
             return false;
         }
-        if self.dark_scheme == "Filespace Dark" {
+        // (Filespace was called Cockpit then)
+        if self.dark_scheme == "Cockpit Dark" {
             self.dark_scheme = "System".into();
         }
-        if self.light_scheme == "Filespace Light" {
+        if self.light_scheme == "Cockpit Light" {
             self.light_scheme = "System".into();
         }
         self.ui_font_follow_system = self.ui_font_size == 13.0;
@@ -1309,7 +1310,7 @@ mod tests {
     #[test]
     fn old_appearance_migrates_once() {
         let mut c: Config = serde_json::from_str(
-            r#"{"dark_scheme":"Filespace Dark","light_scheme":"Paper","ui_font_size":13.0}"#,
+            r#"{"dark_scheme":"Cockpit Dark","light_scheme":"Paper","ui_font_size":13.0}"#,
         )
         .unwrap();
         assert_eq!(c.appearance_version, 0);

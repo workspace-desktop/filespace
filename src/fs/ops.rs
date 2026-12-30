@@ -4634,32 +4634,38 @@ pub(super) fn passing_name(dir: &Path, like: &Path) -> PathBuf {
 }
 
 /// The number of the process that gave something this name and that of the name, if it is one of
-/// [`temp_name`]. (Before its first release, Filespace was called Cockpit.)
+/// [`temp_name`].
 pub(crate) fn temp_name_owner(name: &str) -> Option<(u32, u64)> {
-    [".filespace-", ".cockpit-"].iter().find_map(|mark| {
+    temp_name_parts(name).map(|(_, pid, n)| (pid, n))
+}
+
+/// The same with what is in front of the numbers. (Before its first release, Filespace was called Cockpit.)
+fn temp_name_parts(name: &str) -> Option<(&'static str, u32, u64)> {
+    [".filespace-", COCKPIT].into_iter().find_map(|mark| {
         let (_, numbers) = name.rsplit_once(mark)?;
         let (pid, n) = numbers.split_once('-')?;
-        Some((pid.parse().ok()?, n.parse().ok()?))
+        Some((mark, pid.parse().ok()?, n.parse().ok()?))
     })
 }
+const COCKPIT: &str = ".cockpit-";
 
 /// Whether `name` is a temporary one that was never changed back, because Filespace crashed or the
 /// computer did. It can be all there is of a file that was being replaced.
 pub(crate) fn is_leftover(name: &str, meta: &fs::Metadata) -> bool {
-    let Some((pid, n)) = temp_name_owner(name) else {
+    let Some((mark, pid, n)) = temp_name_parts(name) else {
         return false;
     };
+    let program = |process: String| fs::read(format!("/proc/{process}/comm")).ok();
+    if mark == COCKPIT {
+        let its = [&b"cockpit\n"[..], b"cockpit-gpui\n"];
+        return program(pid.to_string()).is_none_or(|name| !its.contains(&&name[..]));
+    }
     if pid == std::process::id() {
         // Each run can have the same number if it has a container of its own, as with Flatpak. (The
         // time alone doesn't tell: on FAT and sshfs, it is the one that a copy has from its original.)
         return n < first_number() && meta.ctime() < STARTED.as_secs() as i64;
     }
-    let program = |process: String| fs::read(format!("/proc/{process}/comm")).ok();
-    let its = match name.contains(".filespace-") {
-        true => program("self".into()),
-        false => Some(b"cockpit\n".to_vec()),
-    };
-    program(pid.to_string()).is_none_or(|name| Some(name) != its)
+    program(pid.to_string()).is_none_or(|name| Some(name) != program("self".into()))
 }
 
 /// When this process started to work with files, since 1970.
@@ -8923,17 +8929,23 @@ pub mod tests {
         let earlier = format!(".a-1.txt.filespace-{pid}-7");
         let old = fs::metadata("/usr").unwrap();
         assert!(is_leftover(&earlier, &old) && !is_leftover(&own, &old));
-        // a program with the old name that still runs
-        std::os::unix::fs::symlink("/bin/sh", t.p("cockpit")).unwrap();
-        let mut cockpit = std::process::Command::new(t.p("cockpit"))
-            .args(["-c", "read line"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        // programs with the old names that still run
+        let [mut cockpit, mut gpui] = ["cockpit", "cockpit-gpui"].map(|name| {
+            std::os::unix::fs::symlink("/bin/sh", t.p(name)).unwrap();
+            std::process::Command::new(t.p(name))
+                .args(["-c", "read line"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        });
         for (name, hidden) in [
             (format!(".a-1.txt.filespace-{}-7", child.id()), false),
             (format!(".a-1.txt.cockpit-{}-7", child.id()), false),
+            (format!(".a-1.txt.cockpit-{pid}-7"), false),
             (format!(".a-1.txt.cockpit-{}-7", cockpit.id()), true),
+            (format!(".a-1.txt.cockpit-{}-7", gpui.id()), true),
+            (format!(".a.filespace-1.cockpit-{}-7", cockpit.id()), true),
+            (format!(".a.filespace-1.cockpit-{pid}-7"), false),
             (format!(".a-1.txt.filespace-{}-7", cockpit.id()), false),
             // (another program has this number now)
             (format!(".a-1.txt.filespace-{}-7", parent_id()), false),
@@ -8948,8 +8960,10 @@ pub mod tests {
             let entry = crate::model::Entry::from_path(&t.p(&name)).unwrap();
             assert_eq!(entry.hidden, hidden, "{name}");
         }
-        drop(cockpit.stdin.take());
-        cockpit.wait().unwrap();
+        for old in [&mut cockpit, &mut gpui] {
+            drop(old.stdin.take());
+            old.wait().unwrap();
+        }
     }
 
     #[test]
