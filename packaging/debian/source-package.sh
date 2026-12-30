@@ -21,6 +21,8 @@ MAINTAINER='Silas Vogt <45214305+SilasVogt@users.noreply.github.com>'
 
 TREE="$WORK/filespace-$DEB_VERSION"; mkdir "$TREE" "$TREE/debian" "$TREE/debian/source"
 tar --zstd -C "$TREE" --strip-components=1 --no-same-owner -xf "$ARCHIVE"
+# (an ARCHIVE can be one of another version)
+"$TREE/packaging/version.sh" "$VERSION"
 echo '3.0 (native)' > "$TREE/debian/source/format"
 # Without this dpkg-source leaves out .gitignore and the like, and cargo then refuses the crate.
 echo 'tar-ignore = "nothing-is-left-out"' > "$TREE/debian/source/options"
