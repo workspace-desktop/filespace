@@ -619,6 +619,14 @@ This does not delete folders or change bookmarks.
 Filespace is released under the [Apache License 2.0](LICENSE). `vendor/xattr` keeps its
 upstream MIT/Apache-2.0 licenses, and `vendor/pulldown-cmark` its MIT license.
 
+## Questions, bugs and ideas
+
+Ask questions, report bugs and suggest ideas in
+[Discussions](https://github.com/workspace-desktop/filespace/discussions). The
+[issues](https://github.com/workspace-desktop/filespace/issues) list known problems and
+planned changes. For a bug, include the version, your distribution and desktop, and the
+steps to reproduce. Report security problems [in private](SECURITY.md).
+
 ## Contributing and security
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks and pull-request
