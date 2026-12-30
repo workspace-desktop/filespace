@@ -221,7 +221,7 @@ def of_crate(crate):
         if len(all_of) == 1 and not is_third_party:
             # (a file without a license text can name authors, so it stays)
             is_alternative = found and found <= offered or (name, file.name) in ALTERNATIVES
-            if is_alternative and (wanted == {"Apache-2.0"} or not found & wanted):
+            if is_alternative and not found & wanted:
                 continue
         texts.append(text)
     if name == NOTICES_IN_SOURCES:
