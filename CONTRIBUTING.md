@@ -2,6 +2,15 @@
 
 Bug reports, fixes and focused improvements are welcome.
 
+## Bugs and feature requests
+
+Write in [Discussions](https://github.com/workspace-desktop/filespace/discussions). Only
+people with access to the repository can open issues. They make one for a confirmed bug or
+a planned change. For bugs, include the version (`filespace --version`, or
+**About Filespace** in the menu), how you installed it, your distribution and desktop, and
+the steps to reproduce. Leave out private paths and file names. Report security problems
+[in private](SECURITY.md).
+
 ## Building and testing
 
 See [Requirements](README.md#requirements) for the toolchain and system packages.

@@ -30,8 +30,8 @@ body:
   - type: input
     id: commit
     attributes:
-      label: Filespace commit
-      description: Output of `git rev-parse --short HEAD` in your checkout.
+      label: Version or commit
+      description: Output of `filespace --version`, or the commit if you built Filespace yourself.
     validations:
       required: true
   - type: input
@@ -45,4 +45,4 @@ body:
     id: logs
     attributes:
       label: Logs or screenshots
-      description: Terminal output when run with `cargo run --release` helps with crashes.
+      description: Terminal output when Filespace is started from a terminal helps with crashes.

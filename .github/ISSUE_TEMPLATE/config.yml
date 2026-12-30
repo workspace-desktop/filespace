@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Question, bug or idea
+    url: https://github.com/workspace-desktop/filespace/discussions
+    about: Only people with access to the repository can open issues. Everybody can write here.
   - name: Report a security vulnerability
     url: https://github.com/workspace-desktop/filespace/blob/main/SECURITY.md
-    about: Please report vulnerabilities privately, not as public issues.
+    about: Please report vulnerabilities privately, not in a public issue or discussion.

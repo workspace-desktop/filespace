@@ -2,18 +2,18 @@
 
 ## Supported versions
 
-Filespace has no releases yet. Security fixes go to the latest `main` branch only.
+Security fixes go to `main` and into the next release. Only the latest release is supported.
 
 ## Reporting a vulnerability
 
 Email [silas@silas.systems](mailto:silas@silas.systems) to report vulnerabilities
-privately. Do not include exploit details in a public issue.
+privately. Do not include exploit details in a public issue or discussion.
 
 You can also use GitHub's
 [Report a vulnerability form](https://github.com/workspace-desktop/filespace/security/advisories/new)
 when it is available for this repository. If GitHub does not show the form, use email.
 
-Include the affected commit, steps to reproduce, and the impact you observed.
+Include the affected version or commit, steps to reproduce, and the impact you observed.
 
 ## Scope
 

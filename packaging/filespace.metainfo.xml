@@ -27,7 +27,7 @@
   <launchable type="desktop-id">filespace.desktop</launchable>
 
   <url type="homepage">https://github.com/workspace-desktop/filespace</url>
-  <url type="bugtracker">https://github.com/workspace-desktop/filespace/issues</url>
+  <url type="bugtracker">https://github.com/workspace-desktop/filespace/discussions</url>
   <url type="vcs-browser">https://github.com/workspace-desktop/filespace</url>
 
   <developer id="org.workspacedesktop">
