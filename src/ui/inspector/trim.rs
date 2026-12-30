@@ -18,6 +18,7 @@ use crate::{
         media::{Player, Status},
         menu::{self, Row},
         theme::Theme,
+        tips::Tip,
     },
 };
 use egui::{
@@ -1604,7 +1605,7 @@ fn draw_zoom_cluster(
                 .frame(false)
                 .min_size(btn_size),
         )
-        .on_hover_text("Show whole file (double-click)");
+        .tip("Show whole file (double-click)");
     fit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, zoomed, "Show whole file"));
 
     let can_zoom_in = edit.zoom.len() > min_len + 1e-9;
@@ -1615,7 +1616,7 @@ fn draw_zoom_cluster(
                 .frame(false)
                 .min_size(btn_size),
         )
-        .on_hover_text("Zoom in (scroll over timeline)");
+        .tip("Zoom in (scroll over timeline)");
     zin.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can_zoom_in, "Zoom in"));
 
     let zout = ui
@@ -1625,7 +1626,7 @@ fn draw_zoom_cluster(
                 .frame(false)
                 .min_size(btn_size),
         )
-        .on_hover_text("Zoom out");
+        .tip("Zoom out");
     zout.widget_info(|| WidgetInfo::labeled(WidgetType::Button, zoomed, "Zoom out"));
 
     let before = edit.zoom;
@@ -2616,7 +2617,7 @@ fn draw_transport_row(
                         .corner_radius(6.0)
                         .min_size(vec2(0.0, 28.0)),
                 )
-                .on_hover_text(tip);
+                .tip(tip);
             if clicked(btn) {
                 let pos = edit.set(handle, status.position);
                 edit.seek_paused(player, pos);
@@ -2801,7 +2802,7 @@ fn draw_options_card(
                     StrokeKind::Inside,
                 );
             }
-            if clicked(bar_resp) {
+            if clicked(bar_resp.clone()) {
                 *options_open = !*options_open;
             }
 
@@ -2870,6 +2871,7 @@ fn draw_options_card(
                 sum_painter.galley(pos2(x, cy - size_g.size().y * 0.5), size_g, theme.text_dim);
             } else {
                 let combined = summary.plain_text();
+                bar_resp.on_hover_text(&combined);
                 let elided = middle_elide(&combined, avail, |s| {
                     sum_painter
                         .layout_no_wrap(s.to_string(), sum_font.clone(), theme.text)

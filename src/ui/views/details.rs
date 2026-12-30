@@ -283,6 +283,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         }
         let label = painter.layout_job(plain_job(c.label(), color, &env.small, room));
         let tr = align.anchor_size(pos, label.size());
+        resp.tip_if_cut(r, &label);
         painter.galley(tr.min, label, color);
         if active || (resp.hovered() && sortable && tr.width() + arrow_w <= room) {
             // sort arrow: the current direction, or a faint hint of what a click would do
@@ -428,7 +429,17 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 let text_w = (rect.left() + nx1 - text_x - 6.0).max(10.0);
                 let cut = env.is_cut(&e.path);
                 let selected_before = tab.selection.contains(&e.path);
-                let name = env.label(e, &resp, &env.font, text_w, 1, None);
+                let name = env.label(
+                    e,
+                    &resp,
+                    rect.with_max_x(rect.left() + nx1),
+                    Space {
+                        font: &env.font,
+                        width: text_w,
+                        rows: 1,
+                    },
+                    None,
+                );
                 let job_color = item_text_color(theme, selected_before, cut);
                 let accent = if selected_before {
                     theme.selection_text
@@ -527,6 +538,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                             let text = e.rel_parent.as_deref().unwrap_or("");
                             let g =
                                 painter.layout_job(plain_job(text, dim, &env.small, cell.width()));
+                            resp.tip_if_cut(cell, &g);
                             painter.galley(
                                 egui::pos2(cell.left(), cell.center().y - g.size().y / 2.0),
                                 g,
@@ -537,6 +549,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                             let text = format_date(e.modified, &date_fmt);
                             let g =
                                 painter.layout_job(plain_job(&text, dim, &env.small, cell.width()));
+                            resp.tip_if_cut(cell, &g);
                             painter.galley(
                                 egui::pos2(cell.left(), cell.center().y - g.size().y / 2.0),
                                 g,
@@ -547,6 +560,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                             let text = icons::type_label(e);
                             let g =
                                 painter.layout_job(plain_job(&text, dim, &env.small, cell.width()));
+                            resp.tip_if_cut(cell, &g);
                             painter.galley(
                                 egui::pos2(cell.left(), cell.center().y - g.size().y / 2.0),
                                 g,
@@ -590,6 +604,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                             }
                             job.halign = Align::RIGHT;
                             let g = painter.layout_job(job);
+                            resp.tip_if_cut(cell, &g);
                             painter.galley(
                                 egui::pos2(cell.right(), cell.center().y - g.size().y / 2.0),
                                 g,

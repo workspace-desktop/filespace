@@ -33,6 +33,7 @@ pub mod sidebar;
 pub mod source_control;
 pub mod sysicons;
 pub mod theme;
+pub mod tips;
 pub mod views;
 pub mod wake;
 pub mod web_media;

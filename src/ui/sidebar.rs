@@ -9,6 +9,7 @@ use crate::model::Mount;
 use crate::ui::{
     FileDrag, Shared, Theme,
     menu::{self, Row},
+    tips::Tip,
 };
 use crate::workspace::{Destination, Workspace};
 use egui::{Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -659,6 +660,7 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         m.label.clone()
     };
     let g = elided(ui, &label, FontId::proportional(fs), fg, right - text_x);
+    let is_cut = g.elided;
     ui.painter()
         .galley(pos2(text_x, first_y - g.size().y / 2.0), g, fg);
 
@@ -698,13 +700,20 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         .galley(pos2(text_x, bar.bottom() + 2.0), g, dim);
 
     let ctrl = ui.input(|i| i.modifiers.command);
-    let resp = resp.on_hover_ui(|ui| {
+    let about = |ui: &mut egui::Ui| {
+        if is_cut {
+            ui.label(&label);
+        }
         ui.label(egui::RichText::new(m.mount_point.display().to_string()).strong());
         ui.label(format!("{}  ·  {}", m.device, m.fs_type));
         if m.total > 0 {
-            ui.label(format!("{:.0}% used", frac * 100.0));
+            ui.label(format!("{usage}  ·  {:.0}% used", frac * 100.0));
         }
-    });
+    };
+    let resp = match resp.is_covered() {
+        true => resp,
+        false => resp.on_hover_ui(about),
+    };
     if resp.clicked() || resp.middle_clicked() {
         let dest = if resp.middle_clicked() || ctrl {
             Destination::NewTab

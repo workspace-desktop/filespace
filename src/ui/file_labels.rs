@@ -189,14 +189,14 @@ pub(super) fn fonts_changed(ctx: &Context) {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Space<'a> {
+pub struct Space<'a> {
     pub font: &'a FontId,
     pub width: f32,
     pub rows: usize,
 }
 
 impl Space<'_> {
-    pub fn fit(
+    pub(super) fn fit(
         self,
         ctx: &Context,
         name: &str,
@@ -279,7 +279,11 @@ pub(super) fn column_heading(ui: &mut egui::Ui, path: &Path, cfg: &Config) {
         name.len(),
     );
     let shortened = text != name;
-    let resp = ui.add(egui::Label::new(egui::RichText::new(text).font(font).strong()).truncate());
+    let resp = ui.add(
+        egui::Label::new(egui::RichText::new(text).font(font).strong())
+            .truncate()
+            .show_tooltip_when_elided(!shortened),
+    );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
     if shortened && cfg.show_tooltips {
         resp.on_hover_text(name.as_ref());
@@ -319,11 +323,13 @@ impl<'a> Label<'a> {
 }
 
 impl Label<'_> {
-    pub(super) fn describe(&self, resp: &egui::Response, tooltips: bool) {
+    /// The tooltip, if the name is cut off, belongs to the part `at` of the item.
+    pub(super) fn describe(&self, resp: &egui::Response, at: egui::Rect, tooltips: bool) {
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, resp.enabled(), self.full)
         });
-        if tooltips && self.cuts.changed() && resp.hovered() {
+        let is_there = || resp.ctx.rect_contains_pointer(resp.layer_id, at);
+        if tooltips && self.cuts.changed() && resp.hovered() && is_there() {
             resp.clone().on_hover_text(self.full);
         }
     }
@@ -489,7 +495,7 @@ mod tests {
                 assert!(text.contains("Ambe") && text.ends_with(".mp3"), "{text}");
                 let (_, resp) =
                     ui.allocate_exact_size(egui::vec2(width, 20.), egui::Sense::click());
-                label.describe(&resp, true);
+                label.describe(&resp, resp.rect, true);
             }
         });
         output.textures_delta.clear();

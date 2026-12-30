@@ -245,9 +245,12 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                                 env.label(
                                                     entry,
                                                     &response,
-                                                    &env.font,
-                                                    text_rect.width(),
-                                                    1,
+                                                    rect,
+                                                    Space {
+                                                        font: &env.font,
+                                                        width: text_rect.width(),
+                                                        rows: 1,
+                                                    },
                                                     Some(&column.path),
                                                 ),
                                                 sh.theme.text,

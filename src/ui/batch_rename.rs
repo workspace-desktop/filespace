@@ -15,7 +15,7 @@
 use crate::commands::Action;
 use crate::ui::menu;
 use crate::ui::palette;
-use crate::ui::{Shared, Theme};
+use crate::ui::{Shared, Theme, tips::Tip};
 use egui::{Id, Key, RichText, vec2};
 use egui_phosphor::regular as ph;
 use std::path::PathBuf;
@@ -780,7 +780,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                         !state.redo.is_empty(),
                         egui::Button::new(ph::ARROW_CLOCKWISE),
                     )
-                    .on_hover_text("Redo (Ctrl+Shift+Z)")
+                    .tip("Redo (Ctrl+Shift+Z)")
                     .clicked()
                 {
                     state.redo();
@@ -790,7 +790,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                         !state.undo.is_empty(),
                         egui::Button::new(ph::ARROW_COUNTER_CLOCKWISE),
                     )
-                    .on_hover_text("Undo (Ctrl+Z)")
+                    .tip("Undo (Ctrl+Z)")
                     .clicked()
                 {
                     state.undo();
@@ -895,12 +895,14 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                             i + 1 < n_steps,
                                             egui::Button::new(ph::CARET_DOWN).small(),
                                         )
+                                        .tip("Move step down")
                                         .clicked()
                                     {
                                         swap = Some((i, i + 1));
                                     }
                                     if ui
                                         .add_enabled(i > 0, egui::Button::new(ph::CARET_UP).small())
+                                        .tip("Move step up")
                                         .clicked()
                                     {
                                         swap = Some((i - 1, i));
@@ -998,7 +1000,9 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                             };
                             ui.add_sized(
                                 [col_name, row_h],
-                                egui::Label::new(RichText::new(&original).color(oc)).truncate(),
+                                egui::Label::new(RichText::new(&original).color(oc))
+                                    .truncate()
+                                    .show_tooltip_when_elided(false),
                             )
                             .on_hover_text(state.items[i].0.display().to_string());
                             ui.label(RichText::new(ph::ARROW_RIGHT).color(theme.text_dim));
@@ -1065,7 +1069,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                 )
                 .fill(theme.accent)
                 .min_size(vec2(110.0, 26.0));
-                if ui.add_enabled(ok, b).on_hover_text("Ctrl+Enter").clicked() {
+                if ui.add_enabled(ok, b).tip("Ctrl+Enter").clicked() {
                     commit = true;
                 }
                 if ui

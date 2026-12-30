@@ -19,7 +19,7 @@ use crate::config::{ClickMode, DropChoice};
 use crate::fs::search::Fuzzy;
 use crate::model::{Entry, ScanState};
 use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
-use crate::ui::{FileDrag, Shared, Theme};
+use crate::ui::{FileDrag, Shared, Theme, tips::Tip};
 use crate::workspace::{Destination, LastClick, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_selection::LabelSelectionState;
@@ -407,24 +407,24 @@ impl ViewEnv {
         !self.cut.is_empty() && self.cut.contains(p)
     }
 
+    /// The name of `e` for the part `at` of its item `resp`.
     pub fn label<'a>(
         &self,
         e: &'a Entry,
         resp: &Response,
-        font: &FontId,
-        width: f32,
-        rows: usize,
+        at: Rect,
+        space: Space,
         column: Option<&Path>,
     ) -> Label<'a> {
         let label = Label::new(
             &resp.ctx,
             e,
-            Space { font, width, rows },
+            space,
             self.groups.prefix(e, column),
             self.long_names,
             self.show_ext,
         );
-        label.describe(resp, self.tooltips);
+        label.describe(resp, at, self.tooltips);
         label
     }
 

@@ -9,7 +9,7 @@
 
 use crate::commands::CommandId;
 use crate::fs::search::Fuzzy;
-use crate::ui::{Shared, Theme};
+use crate::ui::{Shared, Theme, tips::Tip};
 use crate::workspace::Workspace;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{
@@ -488,21 +488,30 @@ pub fn plain_job(text: &str, font: FontId, color: Color32) -> LayoutJob {
     LayoutJob::simple_singleline(text.to_string(), font, color)
 }
 
-/// Paint `job` truncated to `max_width` with its left-top at `pos`. Returns the painted rect.
-pub fn paint_job(ui: &Ui, pos: egui::Pos2, mut job: LayoutJob, max_width: f32) -> Rect {
+/// Paint `job` in the list row `row`, truncated to `max_width` with its left-top at `pos`. Returns the painted rect.
+fn paint_job(ui: &Ui, row: &Response, pos: egui::Pos2, mut job: LayoutJob, max_width: f32) -> Rect {
     job.wrap = TextWrapping::truncate_at_width(max_width.max(8.0));
     let galley = ui.painter().layout_job(job);
     let r = Rect::from_min_size(pos, galley.size());
+    row.tip_if_cut(r, &galley);
     ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
     r
 }
 
-/// Paint `job` vertically centered in `rect` starting at `x`.
-pub fn paint_job_centered(ui: &Ui, rect: Rect, x: f32, mut job: LayoutJob, max_width: f32) -> Rect {
+/// Paint `job` in the list row `row`, vertically centered in `rect` starting at `x`.
+pub fn paint_job_centered(
+    ui: &Ui,
+    row: &Response,
+    rect: Rect,
+    x: f32,
+    mut job: LayoutJob,
+    max_width: f32,
+) -> Rect {
     job.wrap = TextWrapping::truncate_at_width(max_width.max(8.0));
     let galley = ui.painter().layout_job(job);
     let pos = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
     let r = Rect::from_min_size(pos, galley.size());
+    row.tip_if_cut(r.with_min_y(rect.top()).with_max_y(rect.bottom()), &galley);
     ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
     r
 }
@@ -835,6 +844,7 @@ pub fn show(
                 let x0 = rect.left() + 10.0;
                 paint_job_centered(
                     ui,
+                    &resp,
                     rect,
                     x0,
                     plain_job(row.id.category(), small.clone(), dim),
@@ -844,12 +854,14 @@ pub fn show(
                 let w = (right - x1 - 8.0).max(20.0);
                 paint_job(
                     ui,
+                    &resp,
                     egui::pos2(x1, rect.top() + 3.0),
                     highlight_job(row.id.label(), &row.hl, body.clone(), text, hl),
                     w,
                 );
                 paint_job(
                     ui,
+                    &resp,
                     egui::pos2(x1, rect.top() + 19.0),
                     plain_job(reason.unwrap_or(row.id.description()), small.clone(), dim),
                     w,

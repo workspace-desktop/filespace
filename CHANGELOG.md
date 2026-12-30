@@ -80,6 +80,9 @@ First public version (0.1.0), not yet tagged.
 
 ### Fixed
 
+- Everything has one tooltip, and all of it. The title of a job, a path in the Inspector and other
+  texts that are cut off had two of the same. Names in lists, menus and columns had none, and neither
+  did buttons that are switched off. The one of a tab stayed when the pointer moved to its X.
 - Bookmarks, stars, folder views and open tabs are saved, also if one of them, or a folder visited
   lately, has a name that isn't UTF-8 (old ones in Latin-1, for example). Until now, that was an error
   and nothing was saved any more.

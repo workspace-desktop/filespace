@@ -9,6 +9,7 @@ use crate::commands::{Action, CommandId};
 use crate::config::NewFolderView;
 use crate::model::{GroupBy, ScanState, SortKey, ViewMode};
 use crate::ui::chrome::{self, BUTTON};
+use crate::ui::tips::Tip;
 use crate::ui::views::{self, ViewEnv};
 use crate::ui::{
     FileDrag, Shared, TabDrag, Theme, context_menu,
@@ -178,7 +179,8 @@ pub fn show(
                             .size(sh.cfg.ui_font_size * 0.9)
                             .color(theme.text_dim),
                     )
-                    .truncate(),
+                    .truncate()
+                    .show_tooltip_when_elided(false),
                 )
                 .on_hover_text(repo.tooltip());
             },
@@ -279,9 +281,9 @@ fn tip(resp: Response, sh: &Shared, text: &str, cmd: Option<CommandId>) -> Respo
     }
     let sc = cmd.map(|c| sh.shortcut(c)).unwrap_or_default();
     if sc.is_empty() {
-        resp.on_hover_text(text)
+        resp.tip(text)
     } else {
-        resp.on_hover_text(format!("{text}  ({sc})"))
+        resp.tip(format!("{text}  ({sc})"))
     }
 }
 
@@ -505,7 +507,7 @@ fn tab_strip(
             });
         }
         let resp = if sh.cfg.show_tooltips && !resp.dragged() {
-            resp.on_hover_text(t.location.display().to_string())
+            resp.tip(t.location.display().to_string())
         } else {
             resp
         };
@@ -689,7 +691,7 @@ fn tab_strip(
                                 theme.text_dim
                             },
                         );
-                        if cr.clicked() {
+                        if tip(cr, sh, "Close tab", Some(CommandId::CloseTab)).clicked() {
                             actions.push(Action::CloseTabAt {
                                 panel: pid,
                                 index: i,
@@ -712,8 +714,10 @@ fn tab_strip(
                         panel: pid,
                         index: i,
                     });
-                    let resp = if sh.cfg.show_tooltips && !resp.dragged() {
-                        resp.on_hover_text(t.location.display().to_string())
+                    // (it can be dragged at the close button, too, so it stays hovered there)
+                    let at_close = show_close && ui.rect_contains_pointer(close_r);
+                    let resp = if sh.cfg.show_tooltips && !resp.dragged() && !at_close {
+                        resp.tip(t.location.display().to_string())
                     } else {
                         resp
                     };
@@ -1600,6 +1604,9 @@ pub(crate) fn segmented(
                 &FontId::proportional((font.size * if compact { 0.90 } else { 0.93 }).round()),
                 (r.width() - if compact { 6. } else { 8. }).max(1.0),
             ));
+            if enabled {
+                resp.tip_if_cut(r, &g);
+            }
             p.galley(r.center() - g.size() / 2.0, g, fg);
         }
         if enabled && resp.clicked() {

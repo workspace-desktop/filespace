@@ -15,7 +15,7 @@ use crate::model::Entry;
 use crate::ui::goto::{display_path, fmt_size};
 use crate::ui::menu;
 use crate::ui::palette::{self, row_colors};
-use crate::ui::{Popup, Shared, Theme, icons};
+use crate::ui::{Popup, Shared, Theme, icons, tips::Tip};
 use crate::workspace::{Destination, Workspace};
 use egui::{Id, Key, RichText, vec2};
 use egui_phosphor::regular as ph;
@@ -244,7 +244,7 @@ fn confirm(
                 }
                 let mut button = ui.add_enabled(ready, button);
                 if enter {
-                    button = button.on_hover_text("Enter");
+                    button = button.tip("Enter");
                 }
                 if palette::answered(&button) {
                     result = Some(true);
@@ -716,7 +716,7 @@ fn compress(
                     valid.is_ok(),
                     accent_button("Create", theme.accent, theme.on_accent),
                 )
-                .on_hover_text("Enter")
+                .tip("Enter")
                 .clicked()
             {
                 submit = true;
@@ -1345,6 +1345,7 @@ fn open_with(
                 };
                 let lr = palette::paint_job_centered(
                     ui,
+                    &resp,
                     rect,
                     x1,
                     palette::highlight_job(&a.name, hl, body.clone(), text, hlc),
@@ -1352,6 +1353,7 @@ fn open_with(
                 );
                 palette::paint_job_centered(
                     ui,
+                    &resp,
                     rect,
                     lr.right() + 10.0,
                     palette::plain_job(&a.id, small.clone(), dim),
@@ -1563,6 +1565,7 @@ fn search_tabs(
                     let title_c = if r.open.is_some() { text_c } else { dim };
                     let lr = palette::paint_job_centered(
                         ui,
+                        &resp,
                         rect,
                         x1,
                         palette::highlight_job(&r.title, &r.hl, body.clone(), title_c, hlc),
@@ -1570,6 +1573,7 @@ fn search_tabs(
                     );
                     palette::paint_job_centered(
                         ui,
+                        &resp,
                         rect,
                         lr.right() + 10.0,
                         palette::plain_job(&display_path(&r.path), small.clone(), dim),
@@ -1690,6 +1694,7 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
                 };
                 let lr = palette::paint_job_centered(
                     ui,
+                    &resp,
                     rect,
                     x1,
                     palette::highlight_job(name, hl, body.clone(), text_c, hlc),
@@ -1697,6 +1702,7 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
                 );
                 palette::paint_job_centered(
                     ui,
+                    &resp,
                     rect,
                     lr.right() + 10.0,
                     palette::plain_job(detail, small.clone(), dim),
@@ -1880,6 +1886,7 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
                 };
                 palette::paint_job_centered(
                     ui,
+                    &resp,
                     rect,
                     rect.left() + 32.0,
                     palette::highlight_job(label, hl, body.clone(), text_c, hlc),

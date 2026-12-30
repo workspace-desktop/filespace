@@ -1,0 +1,330 @@
+use super::*;
+use crate::ui::batch_rename::{CaseMode, Step};
+use egui::{Event, Id, Pos2, Rect, vec2};
+use std::collections::HashMap;
+use std::{fs, process::Command};
+
+const LONG: &str = "This name is much longer than anything that fits into a card, a list or a column at the edge of \
+                    the window, so it is cut off somewhere";
+
+struct Window {
+    ctx: egui::Context,
+    app: CockpitApp,
+    time: f64,
+    width: f32,
+    /// Each text that is cut off, and where it is.
+    cut: Vec<(String, Rect)>,
+    /// The same of all others.
+    whole: Vec<(String, Rect)>,
+    /// Where each text is that is only an icon.
+    icons: Vec<(String, Pos2)>,
+}
+
+/// The tooltips of each item.
+type Tips = HashMap<Id, Vec<String>>;
+
+fn texts_in(shape: &egui::Shape, to: &mut impl FnMut(&egui::epaint::TextShape)) {
+    match shape {
+        egui::Shape::Text(text) => to(text),
+        egui::Shape::Vec(all) => all.iter().for_each(|shape| texts_in(shape, to)),
+        _ => {}
+    }
+}
+
+/// Whether no window lies in front of all that is in `layer`, as nothing there has a tooltip then.
+fn is_in_front(app: &CockpitApp, ctx: &egui::Context, layer: egui::LayerId) -> bool {
+    let is_behind = app.popup.is_some() && layer.order == egui::Order::Background;
+    !is_behind && ctx.memory(|memory| memory.is_above_modal_layer(layer))
+}
+
+impl Window {
+    fn frame(&mut self, by: f64, event: Option<Event>) -> Tips {
+        self.time += by;
+        let input = egui::RawInput {
+            time: Some(self.time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 800.))),
+            events: event.into_iter().collect(),
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut tips = Tips::new();
+        let (mut cut, mut whole, mut icons) = (vec![], vec![], vec![]);
+        let app = &mut self.app;
+        let mut output = self.ctx.run_ui(input, |ui| {
+            eframe::App::ui(app, ui, &mut frame);
+            let ctx = ui.ctx().clone();
+            let shown: Vec<_> = ctx.viewport(|now| {
+                let all = &now.this_pass.tooltips.widget_tooltips;
+                all.iter().map(|(id, s)| (*id, s.tooltip_count)).collect()
+            });
+            let texts_of = |layer, to: &mut dyn FnMut(&egui::epaint::TextShape, Rect)| {
+                ctx.graphics(|graphics| {
+                    for shape in graphics
+                        .get(layer)
+                        .into_iter()
+                        .flat_map(|l| l.all_entries())
+                    {
+                        texts_in(&shape.shape, &mut |text| to(text, shape.clip_rect));
+                    }
+                });
+            };
+            // (it can take several passes)
+            tips.clear();
+            for (id, count) in shown {
+                let texts = (0..count).map(|n| {
+                    let mut all = String::new();
+                    let layer = egui::LayerId::new(egui::Order::Tooltip, id.with(n));
+                    texts_of(layer, &mut |text, _| all.push_str(text.galley.text()));
+                    all
+                });
+                tips.insert(id, texts.collect());
+            }
+            (cut, whole, icons) = Default::default();
+            let layers: Vec<_> = ctx.memory(|memory| memory.layer_ids().collect());
+            for layer in layers {
+                if !is_in_front(app, &ctx, layer) {
+                    continue;
+                }
+                texts_of(layer, &mut |text, clip| {
+                    let all = text.galley.text();
+                    let at = text.galley.rect.translate(text.pos.to_vec2());
+                    let at = at.intersect(clip);
+                    // (others are that way, such as "Filter…")
+                    let is_short = all.contains('…')
+                        && all
+                            .split('…')
+                            .any(|part| part.len() > 4 && LONG.contains(part));
+                    if at.width() <= 4. || at.height() <= 4. {
+                    } else if text.galley.elided || is_short {
+                        cut.push((all.to_owned(), at));
+                    } else if all.chars().count() == 1 {
+                        icons.push((all.to_owned(), at.center()));
+                    } else {
+                        whole.push((all.to_owned(), at));
+                    }
+                });
+            }
+        });
+        output.textures_delta.clear();
+        (self.cut, self.whole, self.icons) = (cut, whole, icons);
+        tips
+    }
+
+    /// The tooltips after the pointer has come to `at` and rested there.
+    fn rest(&mut self, at: Pos2) -> Vec<String> {
+        self.frame(0.05, Some(Event::PointerMoved(at)));
+        for by in [0.05, 0.05, 0.6] {
+            self.frame(by, None);
+        }
+        self.frame(0.05, None).into_values().flatten().collect()
+    }
+
+    fn leave(&mut self) {
+        self.frame(1., Some(Event::PointerGone));
+        self.frame(1., None);
+    }
+
+    fn check(&mut self, what: &str) {
+        self.leave();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            self.frame(0.05, None);
+        }
+        // each item has one tooltip
+        self.ctx.memory_mut(|m| m.set_everything_is_visible(true));
+        self.frame(0.05, None);
+        let all = self.frame(0.05, None);
+        self.ctx.memory_mut(|m| m.set_everything_is_visible(false));
+        self.leave();
+        for tips in all.values() {
+            assert!(tips.len() == 1, "{what}: more than one tooltip: {tips:?}");
+        }
+
+        // all of what is cut off can be read, but only there
+        let (cut, whole) = (
+            std::mem::take(&mut self.cut),
+            std::mem::take(&mut self.whole),
+        );
+        let start = |text: &str| text.split('…').next().unwrap().to_owned();
+        for (text, at) in &cut {
+            self.leave();
+            let tips = self.rest(at.center());
+            assert!(
+                tips.len() == 1 && tips[0].contains(&start(text)),
+                "{what}: “{text}” is cut off at {at:?}, but the tooltips there are {tips:?}"
+            );
+        }
+        for (text, at) in whole {
+            self.leave();
+            let tips = self.rest(at.center());
+            let is_other = |tip: &String| {
+                // (a card has the one of its name everywhere)
+                *tip == text
+                    || what != "Grid" && cut.iter().any(|(cut, _)| tip.starts_with(&start(cut)))
+            };
+            assert!(
+                !tips.iter().any(is_other),
+                "{what}: all of “{text}” can be read at {at:?}, but the tooltips there are {tips:?}"
+            );
+        }
+
+        // from an item to a button inside of it
+        let mut places: Vec<_> = self.ctx.viewport(|now| {
+            let widgets = &now.prev_pass.widgets;
+            let place = |id: &Id| widgets.get(*id).map(|w| (*id, w.interact_rect, w.layer_id));
+            all.keys().filter_map(place).collect()
+        });
+        places.retain(|(_, _, layer)| is_in_front(&self.app, &self.ctx, *layer));
+        for (outer, around, layer) in &places {
+            let inside = |(id, at, l): &&(Id, Rect, egui::LayerId)| {
+                id != outer && l == layer && around.contains_rect(*at) && at.is_positive()
+            };
+            let inside: Vec<_> = places.iter().filter(inside).collect();
+            let free = |x: f32| {
+                let at = around.lerp_inside(vec2(x, 0.5));
+                let is_free = inside.iter().all(|(_, button, _)| !button.contains(at));
+                is_free.then_some(at)
+            };
+            let Some(free) = [0.02, 0.5, 0.9].into_iter().find_map(free) else {
+                continue;
+            };
+            for (button, at, _) in &inside {
+                self.leave();
+                assert_eq!(self.rest(free), all[outer], "{what}");
+                assert_eq!(
+                    self.rest(at.center()),
+                    all[button],
+                    "{what}: over {:?}",
+                    all[outer]
+                );
+            }
+        }
+        self.leave();
+    }
+}
+
+/// As the user sees them: the pointer rests on things in the window.
+#[test]
+fn everything_has_one_tooltip_that_says_all() {
+    const PROFILE: &str = "COCKPIT_TEST_TOOLTIPS";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::tooltip_tests::everything_has_one_tooltip_that_says_all",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let dir = profile.join("folder");
+    let long = format!("{LONG}.txt");
+    fs::create_dir_all(dir.join("inside").join(LONG)).unwrap();
+    fs::write(dir.join("inside").join(&long), "x").unwrap();
+    fs::write(dir.join(&long), "x").unwrap();
+    fs::write(dir.join("notes.md"), "x").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
+    crate::ui::install_fonts(&ctx);
+    app.apply_config(&ctx);
+    app.cfg.show_inspector = false;
+    let mut window = Window {
+        ctx: ctx.clone(),
+        app,
+        time: 0.,
+        width: 1200.,
+        cut: vec![],
+        whole: vec![],
+        icons: vec![],
+    };
+    for mode in [
+        ViewMode::List,
+        ViewMode::Grid,
+        ViewMode::Tree,
+        ViewMode::Columns,
+        ViewMode::Details,
+    ] {
+        window.app.set_view(|prefs| prefs.mode = mode);
+        window.check(&format!("{mode:?}"));
+    }
+
+    window.app.cfg.show_inspector = true;
+    for name in [&*long, "inside"] {
+        let path = dir.join(name);
+        let tab = window.app.ws.tab_mut();
+        tab.cursor = Some(path.clone());
+        tab.selection = [path].into();
+        window.check(&format!("Inspector: {name}"));
+    }
+    window.app.cfg.show_inspector = false;
+
+    window.app.run(&ctx, CommandId::NewTab);
+    window.check("tabs");
+    let close = |(text, _): &&(String, Pos2)| text == egui_phosphor::regular::X;
+    let (_, close) = window.icons.iter().find(close).unwrap().clone();
+    window.leave();
+    assert_eq!(window.rest(close), ["Close tab  (Ctrl+W)"]);
+
+    window.width = 500.;
+    let deep = dir.join("inside").join(LONG);
+    window.app.navigate(None, deep, Destination::CurrentTab);
+    for command in [CommandId::CommandPalette, CommandId::SearchTabs] {
+        window.app.popup = None;
+        window.app.run(&ctx, command);
+        window.check(&format!("{command:?}"));
+    }
+
+    // these are switched off, and only an icon
+    window.app.popup = None;
+    window.width = 1200.;
+    window.app.run(&ctx, CommandId::PrevTab);
+    window.app.run(&ctx, CommandId::SelectAll);
+    window.app.run(&ctx, CommandId::BatchRename);
+    let Some(Popup::BatchRename(rename)) = &mut window.app.popup else {
+        panic!("no window to rename the files");
+    };
+    rename.steps.push(Step::Case(CaseMode::Upper));
+    window.check("Batch Rename");
+    let icons = std::mem::take(&mut window.icons);
+    use egui_phosphor::regular as ph;
+    for (icon, tip) in [
+        (ph::ARROW_COUNTER_CLOCKWISE, "Undo (Ctrl+Z)"),
+        (ph::ARROW_CLOCKWISE, "Redo (Ctrl+Shift+Z)"),
+        (ph::CARET_UP, "Move step up"),
+        (ph::CARET_DOWN, "Move step down"),
+    ] {
+        let (_, at) = icons.iter().find(|(text, _)| text == icon).expect(tip);
+        window.leave();
+        assert_eq!(window.rest(*at), [tip]);
+    }
+
+    // a job that could not be done keeps its card, and one that has a question is a window
+    window.app.popup = None;
+    for from in ["nowhere", "."] {
+        window.app.ops.submit(OpRequest::Copy {
+            sources: vec![dir.join(from).join(&long)],
+            dest_dir: dir.join("inside"),
+        });
+        let start = Instant::now();
+        while window.app.ops.jobs().iter().any(|job| {
+            !job.state.is_finished() && !matches!(job.state, JobState::AwaitingDecision(_))
+        }) {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            window.frame(0.01, None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.check(&format!("copy from {from}"));
+        assert!(!window.app.ops.jobs().is_empty());
+    }
+}
