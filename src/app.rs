@@ -2628,6 +2628,12 @@ impl CockpitApp {
             || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
     }
 
+    /// Is "Go to" open? There, one press comes after the other as it does in a folder: what is typed changes the list that
+    /// Enter is for. (But not in the menu for a drop, which can be over it: the next one can come right after an answer.)
+    fn in_goto(&self) -> bool {
+        matches!(self.popup, Some(Popup::GoTo(_))) && self.drop_menu.is_none()
+    }
+
     /// Is the keyboard for a text field, or for one that a command has just opened?
     fn typing(&self, ctx: &egui::Context) -> bool {
         let tab = self.ws.tab();
@@ -2694,7 +2700,7 @@ impl CockpitApp {
                         let hit = bindings.iter().find(|(c, _)| {
                             c.ctrl == ctrl
                                 && c.alt == modifiers.alt
-                                && (c.shift == modifiers.shift || shift_insensitive(*key))
+                                && (c.shift == modifiers.shift || c.ignores_shift())
                                 && key_matches(&c.key, *key)
                         });
                         let widget_activation = trim_widget_focused
@@ -2717,17 +2723,22 @@ impl CockpitApp {
                     egui::Event::PointerButton {
                         button,
                         pressed: true,
+                        modifiers,
                         ..
                     } if !restricted => {
+                        let ctrl = modifiers.ctrl || modifiers.command;
                         let name = match button {
                             egui::PointerButton::Extra1 => "Mouse4",
                             egui::PointerButton::Extra2 => "Mouse5",
                             _ => "",
                         };
                         if !name.is_empty()
-                            && let Some((_, id)) = bindings
-                                .iter()
-                                .find(|(c, _)| !c.ctrl && !c.alt && !c.shift && c.key == name)
+                            && let Some((_, id)) = bindings.iter().find(|(c, _)| {
+                                c.ctrl == ctrl
+                                    && c.alt == modifiers.alt
+                                    && c.shift == modifiers.shift
+                                    && c.key == name
+                            })
                         {
                             fired.push(*id);
                         }
@@ -3361,6 +3372,7 @@ impl eframe::App for CockpitApp {
             }
         }
         self.apply_config(&ctx);
+        let was_in_goto = self.in_goto();
         if ui::presses::lost(&ctx) {
             // (what is pressed next is for what this click was meant for, and not for these)
             let tab = self.ws.tab_mut();
@@ -3581,9 +3593,11 @@ impl eframe::App for CockpitApp {
         self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
-        // (what comes after the keys for the list of file types is typed into its search)
+        // (what comes after the keys for the list of file types is typed into its search; "Go to" goes on if it was open)
         let types = ui::panel::type_search_id(self.ws.tab().id);
-        if self.dialog_open(&ctx) && !ctx.memory(|m| m.has_focus(types)) {
+        let goes_on = was_in_goto && self.in_goto() || ctx.memory(|m| m.has_focus(types));
+        // (nothing that comes after the key that has just closed a dialog is for the files)
+        if (was_in_goto || self.dialog_open(&ctx)) && !goes_on {
             ui::presses::forget(&ctx);
         }
 
@@ -3618,7 +3632,7 @@ impl eframe::App for CockpitApp {
         if let Some(a) = self.automation.as_mut() {
             a.inject(raw_input);
         }
-        ui::presses::together(ctx, self.dialog_open(ctx));
+        ui::presses::together(ctx, self.dialog_open(ctx) && !self.in_goto());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3788,11 +3802,6 @@ fn repeatable(id: CommandId) -> bool {
         id,
         CommandId::ZoomIn | CommandId::ZoomOut | CommandId::NextTab | CommandId::PrevTab
     )
-}
-
-/// Keys whose glyph needs Shift on some layouts ("+" is Shift+= on US keyboards).
-fn shift_insensitive(key: egui::Key) -> bool {
-    matches!(key, egui::Key::Plus | egui::Key::Equals | egui::Key::Minus)
 }
 
 fn set_cursor_if_present(t: &mut Tab, path: &Path) {

@@ -1032,6 +1032,23 @@ enum Captured {
 /// While capturing a binding, swallow all key/text events; the first key press (with its
 /// modifiers) or extra mouse button becomes the chord. Escape alone cancels.
 fn capture_chord(ctx: &egui::Context) -> Option<Captured> {
+    let chord = |modifiers: &egui::Modifiers, key: String| {
+        let mut chord = Chord {
+            ctrl: modifiers.ctrl || modifiers.command,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            key,
+        };
+        chord.shift &= !chord.ignores_shift();
+        Some(Captured::Chord(chord.display()))
+    };
+    // (these are pressed before the key that they belong to)
+    let is_modifier = |key: Key| {
+        use Key::*;
+        let left = [ShiftLeft, ControlLeft, AltLeft, SuperLeft];
+        let right = [ShiftRight, ControlRight, AltRight, SuperRight];
+        left.contains(&key) || right.contains(&key)
+    };
     ctx.input_mut(|i| {
         let mut out = None;
         i.events.retain(|e| match e {
@@ -1041,17 +1058,11 @@ fn capture_chord(ctx: &egui::Context) -> Option<Captured> {
                 modifiers,
                 ..
             } => {
-                if *pressed && out.is_none() {
+                if *pressed && out.is_none() && !is_modifier(*key) {
                     if *key == Key::Escape && !modifiers.any() {
                         out = Some(Captured::Cancel);
                     } else {
-                        let c = Chord {
-                            ctrl: modifiers.ctrl || modifiers.command,
-                            shift: modifiers.shift,
-                            alt: modifiers.alt,
-                            key: key_name(*key),
-                        };
-                        out = Some(Captured::Chord(c.display()));
+                        out = chord(modifiers, key_name(*key));
                     }
                 }
                 false
@@ -1070,13 +1081,7 @@ fn capture_chord(ctx: &egui::Context) -> Option<Captured> {
                     egui::PointerButton::Extra2 => "Mouse5",
                     _ => return true,
                 };
-                let c = Chord {
-                    ctrl: modifiers.ctrl || modifiers.command,
-                    shift: modifiers.shift,
-                    alt: modifiers.alt,
-                    key: name.into(),
-                };
-                out = Some(Captured::Chord(c.display()));
+                out = chord(modifiers, name.into());
                 false
             }
             _ => true,
@@ -1651,6 +1656,69 @@ mod tests {
             parse_list(" .git, node_modules ,, target"),
             vec![".git", "node_modules", "target"]
         );
+    }
+
+    /// The window gets each of the keys that are held as well, and those come first.
+    #[test]
+    fn a_key_is_recorded_with_those_that_are_held() {
+        let ctx = egui::Context::default();
+        let record = |event| {
+            let input = egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut recorded = None;
+            let mut output = ctx.run_ui(input, |ui| recorded = capture_chord(ui.ctx()));
+            output.textures_delta.clear();
+            recorded.map(|recorded| match recorded {
+                Captured::Chord(chord) => chord,
+                Captured::Cancel => "canceled".into(),
+            })
+        };
+        let press = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let click = |modifiers| egui::Event::PointerButton {
+            pos: egui::Pos2::ZERO,
+            button: egui::PointerButton::Extra1,
+            pressed: true,
+            modifiers,
+        };
+        use egui::Modifiers;
+        let all = Modifiers::CTRL | Modifiers::SHIFT | Modifiers::ALT;
+        for key in [
+            Key::ControlLeft,
+            Key::ControlRight,
+            Key::ShiftLeft,
+            Key::ShiftRight,
+            Key::AltLeft,
+            Key::AltRight,
+            Key::SuperLeft,
+            Key::SuperRight,
+        ] {
+            for modifiers in [Modifiers::NONE, all] {
+                assert_eq!(record(press(key, modifiers)), None, "{key:?}");
+            }
+        }
+        for (event, want) in [
+            (press(Key::Y, Modifiers::CTRL), "Ctrl+Y"),
+            (press(Key::Y, all), "Ctrl+Alt+Shift+Y"),
+            (press(Key::F7, Modifiers::NONE), "F7"),
+            // (some keyboards need Shift for this one)
+            (
+                press(Key::Plus, Modifiers::CTRL | Modifiers::SHIFT),
+                "Ctrl+Plus",
+            ),
+            (click(Modifiers::CTRL), "Ctrl+Mouse4"),
+            (press(Key::Escape, Modifiers::NONE), "canceled"),
+            (press(Key::Escape, Modifiers::CTRL), "Ctrl+Escape"),
+        ] {
+            assert_eq!(record(event).as_deref(), Some(want));
+        }
     }
 
     #[test]

@@ -482,6 +482,8 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
         });
 
     if let Some(ch) = choice {
+        // (the next question can come at once, and what was pressed for this one isn't an answer to that)
+        crate::ui::presses::forget(ctx);
         ops.resolve(id, ch, apply_all);
         ctx.data_mut(|d| {
             d.remove::<bool>(all_id);
