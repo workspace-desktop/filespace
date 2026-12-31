@@ -2053,3 +2053,118 @@ fn a_double_click_opens_a_file_in_any_column() {
         assert_eq!(opened, std::slice::from_ref(file));
     }
 }
+
+/// Start the test `name` again in a process of its own, with settings of its own in a new folder.
+/// Returns that folder in there.
+fn own_profile(name: &str) -> Option<PathBuf> {
+    const PROFILE: &str = "FILESPACE_TEST_SLOW_SETTINGS";
+    if let Some(profile) = std::env::var_os(PROFILE) {
+        return Some(profile.into());
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("app::refresh_tests::{name}"),
+            "--nocapture",
+        ])
+        .env(PROFILE, tmp.path())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    None
+}
+
+/// Finding the folder of templates means reading a file, which can take long.
+#[test]
+fn the_folder_of_templates_is_not_looked_up_while_drawing() {
+    let Some(profile) = own_profile("the_folder_of_templates_is_not_looked_up_while_drawing")
+    else {
+        return;
+    };
+    let [one, two] = ["one", "two"].map(|name| profile.join(name));
+    let settings = profile.join("config/user-dirs.dirs");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let choose = |name: &str| {
+        fs::create_dir_all(profile.join(name)).unwrap();
+        fs::write(&settings, format!("XDG_TEMPLATES_DIR=\"$HOME/{name}\"\n")).unwrap();
+    };
+    choose("one");
+    let ctx = egui::Context::default();
+    let mut app = FilespaceApp::new_with_context(ctx, Some(profile.clone()), false);
+    let mut found = |dir: &PathBuf| {
+        app.refresh_templates(true);
+        let start = Instant::now();
+        while !app.watched.contains(dir) {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+            app.refresh_templates(false);
+            app.update_watches();
+        }
+        // from now on, it is another one
+        choose("two");
+        app.update_watches();
+        assert!(app.watched.contains(dir));
+    };
+    found(&one);
+    found(&two);
+    assert!(!app.watched.contains(&one));
+}
+
+#[test]
+fn color_schemes_on_a_slow_drive_do_not_hold_up_the_window() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let Some(profile) = own_profile("color_schemes_on_a_slow_drive_do_not_hold_up_the_window")
+    else {
+        return;
+    };
+    let themes = profile.join("config/filespace/themes");
+    fs::create_dir_all(&themes).unwrap();
+    let scheme = |name: &str, bg: &str| format!(r#"{{"name":"{name}","dark":true,"bg":"{bg}"}}"#);
+    let mine = |bg: &str| fs::write(themes.join("mine.json"), scheme("Mine", bg)).unwrap();
+    let [red, green] =
+        [[0x40, 0, 0], [0, 0x40, 0]].map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
+    mine("#400000");
+    let ctx = egui::Context::default();
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(profile.clone()), false);
+    app.cfg.theme = config::ThemeChoice::Dark;
+    app.cfg.dark_scheme = "Mine".into();
+    app.apply_config(&ctx);
+    assert_eq!(app.theme.bg, red);
+    // they are read again after 2 seconds, if a setting changes
+    std::thread::sleep(Duration::from_millis(2100));
+    mine("#004000");
+    let slow = themes.join("slow.json");
+    let path = std::ffi::CString::new(slow.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let answers = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        // the drive answers when the window has been drawn, or after 10 seconds
+        let (drawn, wait) = std::sync::mpsc::channel::<()>();
+        let (answers, slow, scheme) = (&answers, &slow, &scheme);
+        threads.spawn(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            answers.store(true, SeqCst);
+            fs::write(slow, scheme("Slow", "#000040")).unwrap();
+        });
+        app.cfg.scroll_speed += 0.5;
+        app.apply_config(&ctx);
+        assert!(!answers.load(SeqCst));
+        assert_eq!(app.theme.bg, red);
+        drawn.send(()).unwrap();
+        // and then the window follows without another change
+        let start = Instant::now();
+        while app.theme.bg != green {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+            app.apply_config(&ctx);
+        }
+    });
+    assert!(ui::theme::scheme_names().contains(&"Slow".into()));
+}

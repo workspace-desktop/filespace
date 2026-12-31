@@ -817,6 +817,7 @@ fn scheme_combo(ui: &mut Ui, salt: &str, value: &mut String) {
             .selected_text(value.as_str())
             .width(200.0),
         |ui| {
+            crate::ui::theme::refresh_schemes(ui.ctx());
             for n in scheme_names() {
                 menu::select_value(ui, value, n.clone(), n);
             }
