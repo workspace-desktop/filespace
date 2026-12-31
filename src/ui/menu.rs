@@ -91,6 +91,17 @@ pub fn combo(ui: &mut Ui, combo: egui::ComboBox, add: impl FnOnce(&mut Ui)) {
 }
 
 pub fn popup(popup: Popup<'_>, add: impl FnOnce(&mut Ui)) {
+    show(popup, Side::Below, 0.0, add);
+}
+
+/// One with more in it than rows, below the right end of its button.
+pub fn popover(popup: Popup<'_>, add: impl FnOnce(&mut Ui)) {
+    const GAP: f32 = 6.0;
+    let popup = popup.align(egui::RectAlign::BOTTOM_END).gap(GAP);
+    show(popup, Side::BelowEnd, GAP, add);
+}
+
+fn show(popup: Popup<'_>, side: Side, gap: f32, add: impl FnOnce(&mut Ui)) {
     let (ctx, id, anchor) = (popup.ctx().clone(), popup.get_id(), popup.get_anchor());
     let show = || {
         let shown = popup.style(style).show(|ui| contents(ui, add));
@@ -100,8 +111,8 @@ pub fn popup(popup: Popup<'_>, add: impl FnOnce(&mut Ui)) {
     let place = |size| {
         Some(Place {
             beside: anchor.rect(id, &ctx)?,
-            side: Side::Below,
-            gap: 0.0,
+            side,
+            gap,
             size,
         })
     };
@@ -292,14 +303,10 @@ impl<'a> Row<'a> {
         if row.gained_focus() {
             row.scroll_to_me(None);
         }
-        outside::tooltip(&row.response, |row| {
-            let row = row.clone();
-            match open {
-                true => row.tip_beside_menu(about),
-                false => row.tip(about),
-            };
-        });
-        row.response
+        match open {
+            true => row.response.tip_beside_menu(about),
+            false => row.response.tip(about),
+        }
     }
 }
 

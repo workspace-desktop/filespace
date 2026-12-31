@@ -39,10 +39,14 @@ struct Outside {
     /// In the order in which they were opened.
     menus: Vec<Menu>,
     last_key: Key,
+    /// Pixels per point.
+    scale: f32,
     /// How many menus in a row had no answer.
     refused: usize,
     /// What the desktop has said that egui doesn't know yet.
     waiting: VecDeque<Event>,
+    /// What happened in the window after a click. That is for the next frame.
+    later: Vec<egui::Event>,
     /// The menu that the pointer is on, and where.
     pointer: Option<(Key, Pos2)>,
     /// Where the pointer is in the window itself.
@@ -94,12 +98,6 @@ impl Menu {
         matches!(self.state, State::Open(_))
     }
 
-    /// Whether a click there is for this menu. (Tooltips let it through.)
-    fn takes_click(&self, at: Pos2) -> bool {
-        self.layer.order != Order::Tooltip
-            && matches!(self.state, State::Open(room) if room.contains(at))
-    }
-
     fn room(&self) -> Option<Rect> {
         match self.state {
             State::New | State::Asked => Some(Rect::from_min_size(NOWHERE, self.place.size)),
@@ -128,8 +126,10 @@ fn install_with(ctx: &Context, connect: Connect) {
         desktop: None,
         menus: Vec::new(),
         last_key: 0,
+        scale: 0.0,
         refused: 0,
         waiting: VecDeque::new(),
+        later: Vec::new(),
         pointer: None,
         in_window: None,
         is_gone: false,
@@ -141,7 +141,12 @@ fn install_with(ctx: &Context, connect: Connect) {
 
 /// Whether menus may do that.
 pub fn set_on(ctx: &Context, is_on: bool) {
-    ctx.with_plugin(|outside: &mut Outside| outside.is_on = is_on);
+    ctx.with_plugin(|outside: &mut Outside| {
+        (outside.is_on, outside.refused) = (is_on, 0);
+        if !is_on {
+            outside.go_on_in_window();
+        }
+    });
 }
 
 /// Call from `App::on_exit`, before the threads are joined.
@@ -184,13 +189,14 @@ pub fn show(
                 // (egui placed it with the size that it had before)
                 ctx.request_discard("a menu has a new room");
             }
-            if (menu.place.size.y - size.y).abs() > 1.0 {
+            // (while the desktop is asked, that has to wait)
+            if (menu.place.size.y - size.y).abs() > 1.0
+                && let (State::Open(_), Some(desktop)) = (menu.state, &outside.desktop)
+            {
                 // (it stays as wide as it is, as in the window)
                 menu.place.size.y = size.y;
-                if let (State::Open(_), Some(desktop)) = (menu.state, &outside.desktop) {
-                    let place = scaled(menu.place, ctx.zoom_factor());
-                    desktop.outbox().send(Command::Move(menu.key, place));
-                }
+                let place = scaled(menu.place, ctx.zoom_factor());
+                desktop.outbox().send(Command::Move(menu.key, place));
             }
         } else if outside.is_on
             && (is_too_high || parent.is_some())
@@ -245,9 +251,8 @@ pub fn tooltip(item: &Response, show_it: impl FnOnce(&Response)) {
 
 /// Call from `App::raw_input_hook`: what the pointer does on the menus.
 pub fn inject(ctx: &Context, raw: &mut RawInput) {
-    let (zoom, modifiers) = (ctx.zoom_factor(), ctx.input(|i| i.modifiers));
     let is_dismissed = ctx.with_plugin(|outside: &mut Outside| {
-        let is_dismissed = outside.inject(raw, zoom, modifiers);
+        let is_dismissed = outside.inject(ctx, raw);
         if outside.has_more() {
             ctx.request_repaint();
         }
@@ -316,6 +321,17 @@ impl Outside {
         self.painted.lock().unwrap().clear();
     }
 
+    /// The menus that are open now go on in the window. (One alone can't: it would be below the
+    /// others.)
+    fn go_on_in_window(&mut self) {
+        let mut menus = std::mem::take(&mut self.menus);
+        self.close();
+        for menu in &mut menus {
+            menu.state = State::Refused;
+        }
+        self.menus = menus;
+    }
+
     /// The menus that are open now go on in the window, and so do those after them, until the
     /// settings are applied again.
     fn give_up(&mut self, why: &str) {
@@ -333,14 +349,37 @@ impl Outside {
         }
     }
 
+    /// Whether egui has a menu there, too, and nothing above it. On the screen, the menus are always
+    /// on top.
+    fn is_on_top(&self, ctx: &Context, at: Pos2) -> bool {
+        let layer = ctx.layer_id_at(at);
+        self.menus.iter().any(|menu| Some(menu.layer) == layer)
+    }
+
     /// Whether egui is to be told something in the next frame.
     fn has_more(&self) -> bool {
-        !self.waiting.is_empty() || self.desktop.is_none() && !self.down.is_empty()
+        !self.waiting.is_empty()
+            || !self.later.is_empty()
+            || self.desktop.is_none() && !self.down.is_empty()
     }
 
     /// Whether the menus are to be closed.
-    fn inject(&mut self, raw: &mut RawInput, zoom: f32, modifiers: egui::Modifiers) -> bool {
+    fn inject(&mut self, ctx: &Context, raw: &mut RawInput) -> bool {
         use egui::Event as To;
+        let (zoom, scale) = (ctx.zoom_factor(), ctx.pixels_per_point());
+        let modifiers = ctx.input(|i| i.modifiers);
+        let is_scaled = std::mem::replace(&mut self.scale, scale) != scale;
+        raw.events.splice(..0, std::mem::take(&mut self.later));
+        let is_button = |event: &To| matches!(event, To::PointerButton { .. });
+        let moves = |event: &To| matches!(event, To::PointerMoved(_) | To::PointerGone);
+        // For egui, all that is clicked in a frame is clicked where the pointer is at its end. So
+        // when it has moved since, that waits for the next frame.
+        if !self.menus.is_empty()
+            && let Some(click) = raw.events.iter().position(is_button)
+            && let Some(moved) = raw.events[click..].iter().position(moves)
+        {
+            self.later = raw.events.split_off(click + moved);
+        }
         for event in &raw.events {
             match event {
                 To::PointerMoved(at) => (self.in_window, self.is_gone) = (Some(*at), false),
@@ -353,13 +392,17 @@ impl Outside {
             return false;
         };
         self.waiting.extend(desktop.events().take());
-        let mut dismissed = raw.events.contains(&To::WindowFocused(false));
+        // (the menus would stay as large as they are, but not what is in them)
+        let mut dismissed = raw.events.contains(&To::WindowFocused(false)) || is_scaled;
+        // A question that opens by itself is above the menus, but on the screen they would hide it.
+        let is_above = |menu: &Menu| ctx.memory(|m| m.is_above_modal_layer(menu.layer));
+        dismissed |= !self.menus.iter().all(is_above);
         // The window isn't clicked where a menu is. So that menu isn't there on the screen, but only
         // for egui: it is about to open, or the window was moved. Nobody has meant its rows.
         let is_on_menu = |event: &To| match event {
             To::PointerButton {
                 pos, pressed: true, ..
-            } => self.menus.iter().any(|menu| menu.takes_click(*pos)),
+            } => ctx.layer_id_at(*pos).is_some_and(|at| self.is_outside(at)),
             _ => false,
         };
         raw.events.retain(|event| {
@@ -382,8 +425,7 @@ impl Outside {
             self.close();
             return true;
         }
-        // For egui, all that is clicked in a frame is clicked where the pointer is at its end. So
-        // if there was a click in the window, what the menus have to say waits for the next frame.
+        // And if there was a click in the window, so does what the menus have to say.
         let is_click = |event: &To| matches!(event, To::PointerButton { .. } | To::Touch { .. });
         if raw.events.iter().any(is_click) {
             return false;
@@ -404,6 +446,13 @@ impl Outside {
                     if let Some(menu) = self.menus.iter_mut().find(|menu| menu.key == key)
                         && menu.is_outside()
                     {
+                        if let State::Open(old) = menu.state
+                            && let Some((_, at)) =
+                                self.pointer.as_mut().filter(|(on, _)| *on == key)
+                        {
+                            // (the pointer has stayed where it was)
+                            *at += old.min * zoom - room.min;
+                        }
                         menu.state = State::Open(room / zoom);
                         menu.has_moved = true;
                     }
@@ -428,6 +477,10 @@ impl Outside {
                     was_clicked = true;
                     let on = self.pointer;
                     let at = on.and_then(|(key, at)| self.in_window(key, at, zoom));
+                    if pressed && at.is_some_and(|at| !self.is_on_top(ctx, at)) {
+                        self.close();
+                        return true;
+                    }
                     self.press(raw, at, button, pressed, modifiers);
                 }
                 Event::Wheel(unit, delta) => raw.events.push(To::MouseWheel {
@@ -442,6 +495,11 @@ impl Outside {
                 Event::Touch(key, finger, phase, at) => {
                     was_clicked = phase != egui::TouchPhase::Move;
                     let at = self.in_window(key, at, zoom);
+                    let starts = phase == egui::TouchPhase::Start;
+                    if starts && at.is_some_and(|at| !self.is_on_top(ctx, at)) {
+                        self.close();
+                        return true;
+                    }
                     self.touch(raw, finger, phase, at, modifiers);
                 }
                 Event::Dismissed | Event::Failed(_) => {}
@@ -499,6 +557,10 @@ impl Outside {
         modifiers: egui::Modifiers,
     ) {
         let was_down = self.down.contains(&button);
+        // One button at a time: egui would click what the first one was pressed on with the others.
+        if !was_down && (!pressed || !self.down.is_empty()) {
+            return;
+        }
         self.down.retain(|down| *down != button);
         let Some(pos) = pos else {
             if was_down {
@@ -608,7 +670,7 @@ impl Outside {
                     if let Some(desktop) = &self.desktop {
                         desktop.outbox().send(command);
                     }
-                    self.menus[at].state = State::Asked;
+                    (self.menus[at].state, self.menus[at].since) = (State::Asked, now);
                     ctx.request_repaint_after_secs(PATIENCE as f32);
                 }
                 State::Asked if now - menu.since > PATIENCE => {
@@ -616,11 +678,8 @@ impl Outside {
                     if self.refused == MAX_REFUSED {
                         return self.give_up("the desktop doesn't answer");
                     }
-                    if let Some(desktop) = &self.desktop {
-                        desktop.outbox().send(Command::Close(menu.key));
-                    }
-                    self.menus[at].state = State::Refused;
-                    ctx.request_repaint();
+                    self.go_on_in_window();
+                    return ctx.request_repaint();
                 }
                 State::Asked => {
                     let left = PATIENCE - (now - menu.since);
@@ -797,6 +856,7 @@ impl Job {
 mod tests {
     use super::*;
     use crate::ui::menu::{self, Row};
+    use crate::ui::tips::Tip;
     use crossbeam_channel::Receiver;
     use egui::{Event as To, Key as Keyboard, PointerButton, Sense, vec2};
 
@@ -819,6 +879,13 @@ mod tests {
         inner: Option<Rect>,
         /// The texts that went to the window.
         in_window: Vec<String>,
+        /// Something with a button that opens by itself, whether it is a question, and the button.
+        other: Option<bool>,
+        button: Option<Rect>,
+        overwritten: bool,
+        /// A button in the menu that is no row.
+        small: Rect,
+        is_popover: bool,
     }
 
     impl Test {
@@ -843,6 +910,11 @@ mod tests {
                 at: vec![],
                 inner: None,
                 in_window: vec![],
+                other: None,
+                button: None,
+                overwritten: false,
+                small: Rect::NOTHING,
+                is_popover: false,
             }
         }
 
@@ -885,8 +957,21 @@ mod tests {
             let ctx = self.ctx.clone();
             let mut output = ctx.run_ui(input, |ui| {
                 (self.at, self.inner) = Default::default();
+                let show = |ui: &mut egui::Ui| ui.button("Overwrite");
+                let shown = self.other.map(|is_question| match is_question {
+                    true => egui::Modal::new("other".into()).show(ui.ctx(), show).inner,
+                    false => {
+                        let card = egui::Area::new("other".into()).order(Order::Foreground);
+                        card.fixed_pos(pos2(370.0, 150.0))
+                            .show(ui.ctx(), show)
+                            .inner
+                    }
+                });
+                self.button = shown.as_ref().map(|button| button.rect);
+                self.overwritten |= shown.is_some_and(|button| button.clicked());
                 let folder = ui.interact(ui.max_rect(), "folder".into(), Sense::click());
-                menu::context(&folder, |ui| {
+                let is_popover = self.is_popover;
+                let add = |ui: &mut egui::Ui| {
                     for n in 0..self.rows {
                         if n == 0 {
                             self.first = ui.next_auto_id();
@@ -895,14 +980,20 @@ mod tests {
                             });
                             continue;
                         }
-                        let row = ui.add(Row::new("", format!("Row {n}")));
+                        let tip = if n == 5 { "About the row" } else { "" };
+                        let row = ui.add(Row::new("", format!("Row {n}")).tip(tip));
                         self.at.push(row.rect);
                         if row.clicked() {
                             self.clicked.push(n);
                             ui.close();
                         }
                     }
-                });
+                    self.small = ui.button("Small").tip("About the button").rect;
+                };
+                match is_popover {
+                    true => menu::popover(Popup::context_menu(&folder), add),
+                    false => menu::context(&folder, add),
+                }
             });
             output.textures_delta.clear();
             let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -1094,6 +1185,49 @@ mod tests {
     }
 
     #[test]
+    fn a_tooltip_in_a_menu_outside_is_outside_too() {
+        for is_row in [true, false] {
+            let mut test = Test::open();
+            let (key, room) = test.place(pos2(100.0, 0.0));
+            test.frame(vec![]);
+            let item = if is_row { test.at[4] } else { test.small };
+            let at = (item.center() - room.min).to_pos2();
+            test.says([Event::Pointer(key, at)]);
+            for _ in 0..15 {
+                test.frame(vec![]);
+                assert!(test.in_window.is_empty(), "{:?}", test.in_window);
+            }
+            let asked = test.asked();
+            let [
+                Command::Open {
+                    parent,
+                    place,
+                    passive,
+                    ..
+                },
+            ] = asked[..]
+            else {
+                panic!("{} commands for {is_row}", asked.len());
+            };
+            assert_eq!(
+                (parent, place.side, passive),
+                (Some(key), Side::Below, true)
+            );
+            assert!(place.beside.contains_rect(item.shrink(1.0)), "{place:?}");
+        }
+    }
+
+    #[test]
+    fn a_popover_stays_at_the_right_end_of_its_button() {
+        let mut test = Test::new();
+        test.is_popover = true;
+        test.open_menu();
+        let (_, _, place) = test.opened();
+        assert_eq!((place.side, place.gap), (Side::BelowEnd, 6.0));
+        assert_eq!(place.beside, Rect::from_pos(POINTER));
+    }
+
+    #[test]
     fn without_a_surface_the_menu_is_in_the_window() {
         // no answer
         let mut test = Test::open();
@@ -1102,10 +1236,18 @@ mod tests {
         }
         assert!(test.is_open() && test.in_window.contains(&"Row 3".into()));
         let asked = test.asked();
-        assert!(matches!(
-            asked[..],
-            [Command::Open { .. }, Command::Close(_)]
-        ));
+        assert!(matches!(asked[..], [Command::Open { .. }, Command::End]));
+        // not even for the menu in it: below the first one, nobody would see it, but could click it
+        let mut test = Test::open();
+        let (key, _) = test.place(pos2(100.0, 0.0));
+        test.frame(vec![]);
+        test.says([Event::Pointer(key, pos2(50.0, 20.0))]);
+        for _ in 0..10 {
+            test.frame(vec![]);
+        }
+        assert!(test.is_open() && test.in_window.contains(&"Row 3".into()));
+        let asked = test.asked();
+        assert!(matches!(asked[..], [Command::Open { .. }, Command::End]));
         // an error, also later
         let mut test = Test::open();
         test.place(pos2(100.0, 0.0));
@@ -1187,6 +1329,15 @@ mod tests {
             test.frame(vec![]);
             assert!(!test.is_open() && test.clicked.is_empty());
         }
+        // the pointer has gone on to where a row is for egui
+        let mut test = Test::open();
+        test.place(pos2(100.0, 0.0));
+        test.frame(vec![]);
+        let mut events = click(beside);
+        events.push(To::PointerMoved(test.at[4].center()));
+        test.frame(events);
+        test.frame(vec![]);
+        assert!(!test.is_open() && test.clicked.is_empty());
         // where only egui has the menu, as the window was moved
         let mut test = Test::open();
         test.place(pos2(100.0, 0.0));
@@ -1195,6 +1346,30 @@ mod tests {
         test.frame(click(row));
         test.frame(vec![]);
         assert!(!test.is_open() && test.clicked.is_empty());
+    }
+
+    #[test]
+    fn what_a_menu_hides_is_never_clicked() {
+        for is_question in [true, false] {
+            let mut test = Test::open();
+            let (key, room) = test.place(pos2(360.0, 0.0));
+            test.frame(vec![]);
+            test.other = Some(is_question);
+            test.frame(vec![]);
+            test.frame(vec![]);
+            let button = test.button.unwrap().center();
+            assert!(room.contains(button), "{button:?} {room:?}");
+            // a question can be seen then, but anything else is behind the menu
+            assert_eq!(test.is_open(), !is_question);
+            if is_question {
+                continue;
+            }
+            let left = |pressed| Event::Button(PointerButton::Primary, pressed);
+            let at = (button - room.min).to_pos2();
+            test.says([Event::Pointer(key, at), left(true), left(false)]);
+            test.frame(vec![]);
+            assert!(!test.is_open() && !test.overwritten && test.clicked.is_empty());
+        }
     }
 
     #[test]
@@ -1220,6 +1395,89 @@ mod tests {
         test.frame(vec![]);
         test.frame(vec![]);
         assert_eq!(test.clicked, [5]);
+        // and the pointer has stayed where it was, so it is on another row now
+        let mut test = Test::open();
+        let (key, room) = test.place(pos2(100.0, 0.0));
+        test.frame(vec![]);
+        let on_row = Event::Pointer(key, (test.at[4].center() - room.min).to_pos2());
+        test.says([on_row]);
+        let moved = room.translate(vec2(0.0, -96.0));
+        test.says([Event::Placed(key, moved), left(true), left(false)]);
+        test.frame(vec![]);
+        test.frame(vec![]);
+        assert_eq!(test.clicked, [8]);
+    }
+
+    #[test]
+    fn a_click_right_after_a_menu_got_too_high_is_never_for_a_row() {
+        let mut test = Test::new();
+        test.rows = 5;
+        test.open_menu();
+        test.frame(vec![]);
+        let row = test.at[1].center();
+        test.rows = ROWS;
+        test.frame(vec![To::PointerMoved(row)]);
+        for pressed in [true, false] {
+            test.frame(vec![button(row, PointerButton::Primary, pressed)]);
+        }
+        test.frame(vec![]);
+        assert!(!test.is_open() && test.clicked.is_empty());
+    }
+
+    #[test]
+    fn a_button_never_clicks_what_another_was_pressed_on() {
+        let mut test = Test::open();
+        let (key, room) = test.place(pos2(100.0, 0.0));
+        test.frame(vec![]);
+        let on = |row: Rect| Event::Pointer(key, (row.center() - room.min).to_pos2());
+        let (first, second) = (on(test.at[4]), on(test.at[9]));
+        let (middle, left) = (PointerButton::Middle, PointerButton::Primary);
+        test.says([first, Event::Button(middle, true)]);
+        test.says([second, Event::Button(left, true)]);
+        test.says([Event::Button(left, false)]);
+        test.says([Event::Button(middle, false)]);
+        assert!(test.is_open() && test.clicked.is_empty());
+        test.says([Event::Button(left, true), Event::Button(left, false)]);
+        assert_eq!(test.clicked, [10]);
+    }
+
+    #[test]
+    fn a_menu_gets_the_room_that_it_needs_later() {
+        // (such as for the programs of "Open With", also if the desktop hasn't answered yet)
+        for is_open in [true, false] {
+            let mut test = Test::open();
+            let (key, _, place) = test.opened();
+            let room = Rect::from_min_size(pos2(100.0, 0.0), place.size);
+            let placed = Event::Placed(key, room);
+            if is_open {
+                test.says([placed.clone()]);
+            }
+            test.rows += 3;
+            test.frame(vec![]);
+            test.frame(vec![]);
+            if !is_open {
+                test.says([placed]);
+                test.frame(vec![]);
+            }
+            let asked = test.asked();
+            let [Command::Move(moved, larger)] = &asked[..] else {
+                panic!("{} commands", asked.len());
+            };
+            assert_eq!((*moved, larger.size.x), (key, place.size.x));
+            assert!(larger.size.y > place.size.y + 90.0);
+        }
+    }
+
+    #[test]
+    fn a_menu_closes_when_all_gets_larger() {
+        let mut test = Test::open();
+        test.place(pos2(100.0, 0.0));
+        test.frame(vec![]);
+        test.ctx.set_zoom_factor(1.25);
+        test.frame(vec![]);
+        test.frame(vec![]);
+        assert!(!test.is_open());
+        assert!(matches!(test.asked()[..], [Command::End]));
     }
 
     #[test]
@@ -1274,7 +1532,11 @@ mod tests {
     #[test]
     fn a_desktop_that_never_answers_is_not_asked_for_ever() {
         let mut test = Test::new();
-        for menu in 1..=5 {
+        // (again once the settings are applied)
+        for menu in (0..2).flat_map(|_| 1..=5) {
+            if menu == 1 {
+                set_on(&test.ctx, true);
+            }
             test.open_menu();
             for _ in 0..8 {
                 test.frame(vec![]);

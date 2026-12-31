@@ -1040,11 +1040,9 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         );
     }
     let vb = tip(vb, sh, "View and sort options", None);
-    menu::popup(
+    menu::popover(
         egui::Popup::from_toggle_button_response(&vb)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .align(egui::RectAlign::BOTTOM_END)
-            .gap(6.0)
             .width(304.0),
         |ui| view_popover(ui, tab, sh),
     );
@@ -1842,13 +1840,13 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     let reset = Rect::from_min_size(pos2(row.right() - 32.0, row.top()), vec2(32.0, 32.0));
     let plus = reset.translate(vec2(-36.0, 0.0));
     if small_button(ui, theme, minus, Id::new(("vp_zoom_out", tid)), ph::MINUS)
-        .on_hover_text("Smaller icons")
+        .tip("Smaller icons")
         .clicked()
     {
         sh.run(CommandId::ZoomOut);
     }
     if small_button(ui, theme, plus, Id::new(("vp_zoom_in", tid)), ph::PLUS)
-        .on_hover_text("Larger icons")
+        .tip("Larger icons")
         .clicked()
     {
         sh.run(CommandId::ZoomIn);
@@ -1861,7 +1859,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
         ph::ARROW_COUNTER_CLOCKWISE,
     );
     if rr
-        .on_hover_text(format!(
+        .tip(format!(
             "Reset icon size ({} px)",
             sh.cfg.default_view.zoom.round()
         ))
@@ -1888,7 +1886,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
             },
         )
         .inner;
-    let r = r.on_hover_text(format!("Icon size {} px", tab.prefs.zoom.round()));
+    let r = r.tip(format!("Icon size {} px", tab.prefs.zoom.round()));
     if r.changed() {
         tab.prefs.zoom = z.round();
         tab.prefs_dirty = true;

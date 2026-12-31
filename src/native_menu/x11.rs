@@ -39,10 +39,11 @@ pub fn run(
             for command in commands {
                 state.obey(command)?;
             }
+            // (first, as it can read events)
+            state.conn.flush()?;
             while let Some(event) = state.conn.poll_for_event()? {
                 state.see(event)?;
             }
-            state.conn.flush()?;
             inbox.wait(state.conn.stream().as_fd(), false)?;
         }
         // (the menus go with the connection)
@@ -422,11 +423,11 @@ fn fit(place: Place, screens: &[Rect]) -> Rect {
         let turned = [usual, other].into_iter().find(fits);
         turned.unwrap_or(usual.min(to - size).max(from))
     };
+    let (left, right) = (beside.left(), beside.right() - size.x);
+    let below = (beside.bottom() + gap, beside.top() - gap - size.y);
     let ((x, other_x), (y, other_y)) = match side {
-        Side::Below => (
-            (beside.left(), beside.right() - size.x),
-            (beside.bottom() + gap, beside.top() - gap - size.y),
-        ),
+        Side::Below => ((left, right), below),
+        Side::BelowEnd => ((right, left), below),
         Side::Right => (
             (beside.right() + gap, beside.left() - gap - size.x),
             (beside.top(), beside.top()),
@@ -500,6 +501,10 @@ mod tests {
         let high = [300.0, 5000.0];
         assert_eq!(at(100.0, 100.0, high), [100.0, 0.0, 400.0, 800.0]);
         assert_eq!(at(1500.0, 700.0, high), [1500.0, 200.0, 1800.0, 1200.0]);
+        // at the right end of a button, if there is room
+        let at = |left, right| placed(Side::BelowEnd, [left, 10.0, right, 40.0], size);
+        assert_eq!(at(500.0, 530.0), [230.0, 40.0, 530.0, 640.0]);
+        assert_eq!(at(100.0, 130.0), [100.0, 40.0, 400.0, 640.0]);
     }
 
     #[test]

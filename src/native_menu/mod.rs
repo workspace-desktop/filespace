@@ -32,6 +32,8 @@ pub struct Place {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side {
     Below,
+    /// With the same right edge, not the left one.
+    BelowEnd,
     Right,
 }
 
@@ -82,6 +84,7 @@ pub enum Event {
 pub struct Desktop {
     outbox: Outbox,
     events: Events,
+    /// If it uses the connection of the window.
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -91,9 +94,10 @@ impl Desktop {
         let (commands, receiver) = crossbeam_channel::unbounded();
         let (pipe, wake) = std::io::pipe().map_err(|e| e.to_string())?;
         let inbox = Inbox(receiver, pipe);
-        let run = match wayland::Parent::of(window) {
-            Some(parent) => wayland::run(parent, inbox, events.clone()),
-            None => x11::run(window, inbox, events.clone())?,
+        let (run, is_joined) = match wayland::Parent::of(window) {
+            Some(parent) => (wayland::run(parent, inbox, events.clone()), true),
+            // (that one has a connection of its own, so it can end with the program)
+            None => (x11::run(window, inbox, events.clone())?, false),
         };
         let failed = events.clone();
         let thread = std::thread::Builder::new()
@@ -107,7 +111,7 @@ impl Desktop {
         Ok(Self {
             outbox: Outbox(commands, Arc::new(wake)),
             events,
-            thread: Some(thread),
+            thread: is_joined.then_some(thread),
         })
     }
 

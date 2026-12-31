@@ -12,7 +12,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wayland_client::backend::{Backend, ObjectId, WaylandError};
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use wayland_client::globals::{BindError, GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
     wl_compositor::WlCompositor,
@@ -85,27 +85,53 @@ impl Parent {
 
 /// What stays from one time to the next. The desktop may always send something to an object that
 /// can't be destroyed, such as the registry, and if its queue is gone, that ends the program.
-static KEPT: Mutex<Option<(EventQueue<State>, State)>> = Mutex::new(None);
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+struct Kept {
+    globals: GlobalList,
+    queue: EventQueue<State>,
+    /// None if the desktop doesn't have all that it takes.
+    state: Option<State>,
+}
 
 pub fn run(parent: Parent, mut inbox: Inbox, events: Events) -> Run {
     Box::new(move || {
         // (this waits for the menus before these to be gone)
         let mut kept = KEPT.lock().map_err(|e| e.to_string())?;
-        if kept.is_none() {
-            std::mem::forget(parent.conn.clone());
-            let (globals, queue) =
-                registry_queue_init::<State>(&parent.conn).map_err(|e| e.to_string())?;
-            let state = State::new(&globals, queue.handle(), &parent, events.clone());
-            *kept = Some((queue, state.map_err(|e| e.to_string())?));
-        }
-        let Some((queue, state)) = &mut *kept else {
-            return Ok(());
+        let kept = match &mut *kept {
+            Some(kept) => kept,
+            none => {
+                std::mem::forget(parent.conn.clone());
+                let (globals, queue) =
+                    registry_queue_init::<State>(&parent.conn).map_err(|e| e.to_string())?;
+                none.insert(Kept {
+                    globals,
+                    queue,
+                    state: None,
+                })
+            }
+        };
+        let (globals, queue) = (&kept.globals, &mut kept.queue);
+        let state = match &mut kept.state {
+            Some(state) => {
+                state.shell = bind_shell(globals, &state.queue).map_err(|e| e.to_string())?;
+                state
+            }
+            none => {
+                let state = State::new(globals, queue.handle(), &parent, events.clone());
+                none.insert(state.map_err(|e| e.to_string())?)
+            }
         };
         (state.parent, state.content, state.events) = (parent.surface, parent.content, events);
         let outcome = state.serve(queue, &mut inbox);
         state.end();
         outcome.map_err(|e| e.to_string())
     })
+}
+
+/// This one only stays while there are menus: the desktop may ask it for an answer at any time.
+fn bind_shell(globals: &GlobalList, queue: &QueueHandle<State>) -> Result<XdgWmBase, BindError> {
+    globals.bind(queue, 3..=6, ())
 }
 
 struct State {
@@ -157,17 +183,21 @@ impl State {
         queue: QueueHandle<State>,
         parent: &Parent,
         events: Events,
-    ) -> Result<Self, wayland_client::globals::BindError> {
+    ) -> Result<Self, BindError> {
         let shm: WlShm = globals.bind(&queue, 1..=1, ())?;
         Ok(Self {
             compositor: globals.bind(&queue, 4..=4, ())?,
-            shell: globals.bind(&queue, 3..=6, ())?,
             viewporter: globals.bind(&queue, 1..=1, ())?,
             // (from version 5 on, it says which events belong together)
             seat: globals.bind(&queue, 5..=7, ())?,
+            // (last, as it has to be served from then on)
+            shell: bind_shell(globals, &queue)?,
             cursor: Cursor {
                 shapes: globals.bind(&queue, 1..=1, ()).ok(),
                 image: None,
+                size: (std::env::var("XCURSOR_SIZE").ok())
+                    .and_then(|size| size.parse().ok())
+                    .unwrap_or(24),
             },
             conn: parent.conn.clone(),
             parent: parent.surface.clone(),
@@ -214,6 +244,17 @@ impl State {
     }
 
     fn listen(&mut self) {
+        // (without its mouse, the seat never uses this pointer again, even if there is a new mouse)
+        let has = self.inputs;
+        if let Some(pointer) = self.pointer.take_if(|_| !has.contains(Capability::Pointer)) {
+            pointer.release();
+            // (nobody says any more that a button was let go)
+            self.events.push(Event::Dismissed);
+        }
+        if let Some(touch) = self.touch.take_if(|_| !has.contains(Capability::Touch)) {
+            touch.release();
+            self.events.push(Event::Dismissed);
+        }
         if self.inputs.contains(Capability::Pointer) && self.pointer.is_none() {
             self.pointer = Some(self.seat.get_pointer(&self.queue, ()));
         }
@@ -233,6 +274,7 @@ impl State {
         if let Some(touch) = self.touch.take() {
             touch.release();
         }
+        self.shell.destroy();
         self.under_pointer = None;
         self.fingers.clear();
         self.turned = Default::default();
@@ -314,20 +356,28 @@ impl State {
         let (from, to) = (beside.min.round(), beside.max.round());
         let size = (to - from).max(Vec2::splat(1.0));
         positioner.set_anchor_rect(from.x as i32, from.y as i32, size.x as i32, size.y as i32);
-        positioner.set_gravity(Gravity::BottomRight);
         let gap = place.gap.round() as i32;
         match place.side {
             Side::Below => {
                 positioner.set_anchor(Anchor::BottomLeft);
+                positioner.set_gravity(Gravity::BottomRight);
+                positioner.set_offset(0, gap);
+            }
+            Side::BelowEnd => {
+                positioner.set_anchor(Anchor::BottomRight);
+                positioner.set_gravity(Gravity::BottomLeft);
                 positioner.set_offset(0, gap);
             }
             Side::Right => {
                 positioner.set_anchor(Anchor::TopRight);
+                positioner.set_gravity(Gravity::BottomRight);
                 positioner.set_offset(gap, 0);
             }
         }
         let turn = match place.side {
-            Side::Below => ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY,
+            Side::Below | Side::BelowEnd => {
+                ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY
+            }
             Side::Right => ConstraintAdjustment::FlipX,
         };
         let shift = ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY;
@@ -444,13 +494,12 @@ impl Buffer {
 /// The arrow over the menus. Desktops without `cursor-shape` get a picture of it.
 struct Cursor {
     shapes: Option<WpCursorShapeManagerV1>,
-    image: Option<(WlSurface, CursorTheme)>,
+    image: Option<(WlSurface, WpViewport, CursorTheme)>,
+    /// How large it is on the screen, in points.
+    size: u32,
 }
 
 impl Cursor {
-    /// Larger than on the screen, for sharp edges on those with a high resolution.
-    const SCALE: i32 = 2;
-
     fn show(&mut self, pointer: &WlPointer, serial: u32, state: &mut Parts<'_>) {
         if let Some(shapes) = &self.shapes {
             let device: WpCursorShapeDeviceV1 = shapes.get_pointer(pointer, state.queue, ());
@@ -459,14 +508,16 @@ impl Cursor {
             return;
         }
         if self.image.is_none() {
-            let size = std::env::var("XCURSOR_SIZE").ok();
-            let size = size.and_then(|size| size.parse().ok()).unwrap_or(24);
-            let scaled = size * Self::SCALE as u32;
-            let theme = CursorTheme::load(state.conn, state.shm.clone(), scaled);
-            let surface = state.compositor.create_surface(state.queue, 0);
-            self.image = theme.ok().map(|theme| (surface, theme));
+            let theme = std::env::var("XCURSOR_THEME").unwrap_or("default".into());
+            // (twice as large, for sharp edges on screens with a high resolution)
+            let (shm, size) = (state.shm.clone(), self.size * 2);
+            if let Ok(theme) = CursorTheme::load_from_name(state.conn, shm, &theme, size) {
+                let surface = state.compositor.create_surface(state.queue, 0);
+                let viewport = state.viewporter.get_viewport(&surface, state.queue, ());
+                self.image = Some((surface, viewport, theme));
+            }
         }
-        let Some((surface, theme)) = &mut self.image else {
+        let Some((surface, viewport, theme)) = &mut self.image else {
             return;
         };
         let name = ["default", "left_ptr"]
@@ -474,10 +525,12 @@ impl Cursor {
             .find(|name| theme.get_cursor(name).is_some());
         if let Some(arrow) = name.and_then(|name| theme.get_cursor(name)) {
             let image = &arrow[0];
-            let (x, y) = image.hotspot();
-            let [x, y] = [x, y].map(|at| at as i32 / Self::SCALE);
+            let ((x, y), (width, height)) = (image.hotspot(), image.dimensions());
+            // (some themes only have small ones)
+            let by = if width * 2 > self.size * 3 { 2 } else { 1 };
+            let [x, y] = [x, y].map(|at| (at / by) as i32);
             pointer.set_cursor(serial, Some(surface), x, y);
-            surface.set_buffer_scale(Self::SCALE);
+            viewport.set_destination(width.div_ceil(by) as i32, height.div_ceil(by) as i32);
             surface.attach(Some(image), 0, 0);
             surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
             surface.commit();
@@ -490,6 +543,7 @@ struct Parts<'a> {
     conn: &'a Connection,
     queue: &'a QueueHandle<State>,
     compositor: &'a WlCompositor,
+    viewporter: &'a WpViewporter,
     shm: &'a WlShm,
 }
 
@@ -597,6 +651,7 @@ impl Dispatch<WlPointer, ()> for State {
                         conn,
                         queue,
                         compositor: &state.compositor,
+                        viewporter: &state.viewporter,
                         shm: &state.shm,
                     };
                     state.cursor.show(pointer, serial, &mut parts);
