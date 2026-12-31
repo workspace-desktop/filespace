@@ -2248,8 +2248,8 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
     x
 }
 
-/// The least width of the filter field: its icon, and a letter or two.
-const MIN_FILTER: f32 = 40.0;
+/// The least width of the filter field with all of it: its icon, a letter or two, and the button that clears it.
+const MIN_FILTER: f32 = 64.0;
 
 /// The buttons that jump to the top and the bottom of the files, while there is anything to scroll. Returns where the room
 /// for the rest of the bar ends.
@@ -2312,7 +2312,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     let end = jump_buttons(ui, tab, sh, rect);
     let box_w = (rect.width() * 0.36).clamp(120.0, 340.0);
     // (the narrowest panel has less room beside the buttons)
-    let box_w = box_w.min(end - rect.left() - 14.0).max(MIN_FILTER);
+    let box_w = box_w.min(end - rect.left() - 14.0).max(0.0);
     let fbox = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 14.0), vec2(box_w, 28.0));
     let fid = Id::new(("filter", tid));
     let has_focus = ui.ctx().memory(|m| m.has_focus(fid));
@@ -2348,7 +2348,9 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         ui.ctx().memory_mut(|m| m.surrender_focus(fid));
         to_list = true;
     }
-    let clear_w = if active_filter { 20.0 } else { 0.0 };
+    // (a narrower field has only room for its text, and Esc clears it as well)
+    let clears = active_filter && box_w >= MIN_FILTER;
+    let clear_w = if clears { 20.0 } else { 0.0 };
     let edit_r = Rect::from_min_max(
         pos2(fbox.left() + 28.0, fbox.top()),
         pos2(fbox.right() - 4.0 - clear_w, fbox.bottom()),
@@ -2397,7 +2399,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     if to_list {
         put_cursor_on_first(tab);
     }
-    if active_filter {
+    if clears {
         let cr = Rect::from_center_size(pos2(fbox.right() - 14.0, cy), vec2(22.0, 22.0));
         let c = icon_btn(
             ui,

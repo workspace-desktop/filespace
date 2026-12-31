@@ -3820,6 +3820,7 @@ fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
     t.pending_select.clear();
     t.pending_rename = false;
     t.reveal = false;
+    t.jump = None;
     t.last_click = None;
     t.tree_expanded.clear();
     t.tree_children.clear();

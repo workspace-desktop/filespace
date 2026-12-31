@@ -1049,7 +1049,8 @@ fn update_neighbors_layout(
 
 /// Ctrl+wheel over the view changes the zoom (icon size).
 pub fn ctrl_wheel_zoom(ui: &Ui, tab: &mut Tab, rect: Rect) {
-    if !ui.rect_contains_pointer(rect) {
+    // (a jump ends that, and needs the sizes that this frame has)
+    if tab.jump.is_some() || !ui.rect_contains_pointer(rect) {
         return;
     }
     let z = ui.input(|i| i.zoom_delta());

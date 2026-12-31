@@ -2404,10 +2404,21 @@ fn every_view_jumps_to_the_top_and_the_bottom() {
             screen.frame(vec![]);
         }
         // (a turn of the wheel right before doesn't stop the keys, and doesn't go on after them)
-        for (with_keys, wheel) in [(false, 0.0), (true, 0.0), (true, 5.0), (true, -5.0)] {
+        // (nor does one that zooms)
+        let zooms = Modifiers::CTRL | Modifiers::COMMAND;
+        for (with_keys, wheel, modifiers) in [
+            (false, 0.0, Modifiers::NONE),
+            (true, 0.0, Modifiers::NONE),
+            (true, 5.0, Modifiers::NONE),
+            (true, -5.0, Modifiers::NONE),
+            (true, 1.0, zooms),
+            (true, -1.0, zooms),
+        ] {
+            screen.step = if modifiers == zooms { 1. / 60. } else { 0.3 };
             // (from the middle, too)
             for (n, (command, name, edge)) in JUMPS.into_iter().cycle().take(4).enumerate() {
-                let place = format!("{mode:?} {free} {edge:?} {with_keys} {wheel} {n}");
+                let place =
+                    format!("{mode:?} {free} {edge:?} {with_keys} {wheel} {modifiers:?} {n}");
                 screen.app.cfg.show_jump_buttons = !with_keys;
                 // (egui still knows what was there a frame ago)
                 screen.frame(vec![]);
@@ -2419,7 +2430,7 @@ fn every_view_jumps_to_the_top_and_the_bottom() {
                         unit: egui::MouseWheelUnit::Line,
                         delta: egui::Vec2::splat(wheel),
                         phase: egui::TouchPhase::Move,
-                        modifiers: Modifiers::NONE,
+                        modifiers,
                     };
                     let files = (SIZE / 2.0).to_pos2();
                     screen.frame(vec![Event::PointerMoved(files), turn]);
@@ -2447,18 +2458,24 @@ fn every_view_jumps_to_the_top_and_the_bottom() {
                     Edge::Bottom => &files[files.len() - 1],
                 };
                 let row = screen.ctx.read_response(egui::Id::new(("row", tab, last)));
-                let row = row.unwrap_or_else(|| panic!("{place}"));
-                assert_eq!(row.rect.intersect(row.interact_rect), row.rect, "{place}");
                 assert_eq!(it.selection, [files[300].clone()].into(), "{place}");
                 assert_eq!(it.cursor.as_ref(), Some(&files[300]), "{place}");
+                // (files that keep their places can be beside the view after a zoom)
+                if free && modifiers == zooms {
+                    continue;
+                }
+                let row = row.unwrap_or_else(|| panic!("{place}"));
+                assert_eq!(row.rect.intersect(row.interact_rect), row.rect, "{place}");
             }
         }
         screen.app.cfg.show_jump_buttons = true;
     }
-    // Nothing to scroll
+    // Nothing to scroll, and what was asked for in the other folder is forgotten
+    screen.app.ws.tab_mut().jump_to(Edge::Bottom);
     screen
         .app
         .navigate(None, short.clone(), Destination::CurrentTab);
+    assert_eq!(screen.app.ws.tab().jump, None);
     screen.shows(&[&short.join("1.txt")]);
     screen.frame(vec![]);
     screen.frame(vec![]);
@@ -2531,7 +2548,14 @@ fn a_jump_in_a_small_panel_still_shows_the_last_file() {
             (vec2(160., 600.), 256.),
             (vec2(300., 260.), 256.),
         ];
-        let low = (180..240).step_by(6).map(|h| (vec2(600., h as f32), 96.));
+        // The lowest is what a divider allows. (There, these two have only room for their heading.)
+        let least = if matches!(mode, Details | Columns) {
+            180
+        } else {
+            160
+        };
+        let low = (least..240).step_by(5);
+        let low = low.map(|h| (vec2(600., h as f32), 96.));
         for (size, zoom) in narrow.into_iter().chain(low) {
             let place = format!("{mode:?} {free} {size:?} {zoom}");
             screen.size = size;
@@ -2559,7 +2583,7 @@ fn a_jump_in_a_small_panel_still_shows_the_last_file() {
             );
             assert!(seen.top() == row.top(), "{place}: {row:?} {seen:?}");
             assert!(
-                seen.width() > 50. && seen.height() > 10.,
+                seen.width() > 50. && seen.height() >= 10.,
                 "{place}: {row:?} {seen:?}"
             );
             // The room behind the last file can be scrolled into view, and a jump leads back.
@@ -2745,20 +2769,23 @@ fn a_narrow_window_keeps_the_buttons_to_jump() {
     }
     assert!(!counted[0] && counted[counted.len() - 1]);
     // Such a panel comes from several splits. The filter stays there.
-    for width in [60, 100, 121, 122] {
-        screen.size.x = width as f32;
-        screen.frame(vec![]);
-        screen.frame(vec![]);
-        let shown = JUMPS.map(|(command, ..)| screen.jump_button(tab, command).is_some());
-        assert_eq!(shown, [width >= 122; 2], "{width}");
-        let field = screen
-            .ctx
-            .read_response(egui::Id::new(("filter", tab)))
-            .unwrap();
-        assert!(
-            field.rect.width() > 5. && field.rect.right() <= width as f32,
-            "{width}: {field:?}"
-        );
+    for width in [60, 100, 145, 146] {
+        // (every file has that letter)
+        for text in ["", "t"] {
+            screen.size.x = width as f32;
+            screen.app.ws.tab_mut().query.text = text.to_owned();
+            screen.app.ws.tab_mut().visible_dirty = true;
+            screen.frame(vec![]);
+            screen.frame(vec![]);
+            let shown = JUMPS.map(|(command, ..)| screen.jump_button(tab, command).is_some());
+            assert_eq!(shown, [width >= 146; 2], "{width}");
+            let field = screen.ctx.read_response(egui::Id::new(("filter", tab)));
+            let field = field.unwrap().rect;
+            assert!(
+                field.width() > 5. && field.right() <= width as f32,
+                "{width} {text}: {field:?}"
+            );
+        }
     }
 }
 
