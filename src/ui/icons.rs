@@ -68,7 +68,7 @@ fn special_folder_badge(entry: &Entry, sh: &Shared) -> Option<&'static str> {
 /// instead, the folders with a badge for XDG and network folders.
 pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut Shared, size: f32) {
     let (drawn, front) = paint_entry_shape(painter, rect, entry, sh, size);
-    paint_entry_marks(painter, (drawn, front), entry, None, sh, size);
+    paint_entry_marks(painter, (drawn, front), entry, None, drawn, sh, size);
 }
 
 fn is_remote(entry: &Entry, sh: &Shared) -> bool {
@@ -120,12 +120,14 @@ pub fn paint_entry_shape(
 }
 
 /// The badge on Filespace's own folder icon and those for a link and a `star`, over what
-/// [`paint_entry_shape`] has drawn. (In a row, the star is after the name instead.)
+/// [`paint_entry_shape`] has drawn. Those two stay `within` a part of it. (In a row, the star is
+/// after the name instead, if there is room.)
 pub fn paint_entry_marks(
     painter: &Painter,
     (drawn, front): (Rect, Front),
     entry: &Entry,
     star: Option<StarShape>,
+    within: Rect,
     sh: &Shared,
     size: f32,
 ) {
@@ -154,6 +156,7 @@ pub fn paint_entry_marks(
         } else {
             drawn
         };
+        let shape = shape.intersect(within);
         let star = star.map(|star| (star, size));
         paint_badges(painter, shape, link.then_some(size), star, sh.theme);
     }

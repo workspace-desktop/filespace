@@ -124,9 +124,14 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     vec2(icon, icon),
                 );
                 let text_x = icon_rect.right() + 10.0;
-                let star = star_of(sh, e, &resp);
+                let room = rect.right() - text_x - 8.0;
+                // (deep in a narrow panel, the name needs all of it)
+                let (star, on_icon) = match star_of(sh, e, &resp) {
+                    star if room < 5.0 * env.font.size => (None, star),
+                    star => (star, None),
+                };
                 let star_w = star_room(star, &env.font);
-                let text_w = (rect.right() - text_x - 8.0 - star_w).max(8.0);
+                let text_w = (room - star_w).max(8.0);
                 let name = env.label(
                     e,
                     &resp,
@@ -214,7 +219,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 if cut {
                     ip.multiply_opacity(0.45);
                 }
-                icons::paint_entry_icon(&ip, icon_rect, e, sh, icon);
+                let shape = icons::paint_entry_shape(&ip, icon_rect, e, sh, icon);
+                icons::paint_entry_marks(&ip, shape, e, on_icon, shape.0, sh, icon);
                 if tab.rename.as_ref().is_some_and(|r| r.path == e.path) {
                     let er = Rect::from_x_y_ranges(
                         text_x - 4.0..=rect.right() - 4.0,

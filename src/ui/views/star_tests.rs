@@ -73,6 +73,50 @@ fn a_long_name_leaves_room_for_the_star() {
 }
 
 #[test]
+fn the_star_stays_on_the_tile_of_a_large_icon_in_a_narrow_panel() {
+    let mut view = DropView::new(ViewMode::Grid, SortKey::Name, false);
+    view.tab.prefs.zoom = 256.;
+    for path in [view.folder.clone(), view.file.clone()] {
+        view.user.starred.add(path.clone());
+        for width in [160., 200., 272., 300., 600.] {
+            view.width = width;
+            view.frame(vec![]);
+            let star = drawn(&view.frame(vec![]), ph::STAR)[0];
+            let tile = view.row(&path);
+            assert!(tile.contains_rect(star), "{width}: {star:?} in {tile:?}");
+        }
+        view.user.starred.remove(&path);
+    }
+}
+
+#[test]
+fn deep_in_a_narrow_tree_the_star_leaves_the_room_to_the_name() {
+    let mut view = DropView::new(ViewMode::Tree, SortKey::Name, false);
+    let file = view.file.clone();
+    let entry = Entry::from_path(&file).unwrap();
+    for (width, depth, is_on_icon) in [(196., 4, true), (196., 0, false), (900., 4, false)] {
+        view.width = width;
+        view.tab.tree_rows = Arc::new(vec![(depth, entry.clone())]);
+        view.frame(vec![]);
+        let name = drawn(&view.frame(vec![]), "b")[0];
+        view.user.starred.add(file.clone());
+        let output = view.frame(vec![]);
+        let star = drawn(&output, ph::STAR)[0];
+        assert_eq!(drawn(&output, "b"), [name], "{width} {depth}");
+        assert_eq!(
+            star.max.x < name.min.x,
+            is_on_icon,
+            "{width} {depth}: {star:?}"
+        );
+        assert!(
+            view.row(&file).contains_rect(star),
+            "{width} {depth}: {star:?}"
+        );
+        view.user.starred.remove(&file);
+    }
+}
+
+#[test]
 fn a_click_on_the_star_only_selects_the_file() {
     for mode in VIEWS {
         let mut view = DropView::new(mode, SortKey::Name, false);
@@ -91,7 +135,10 @@ fn a_click_on_the_star_only_selects_the_file() {
 fn a_file_can_be_dragged_by_its_star() {
     for mode in VIEWS {
         let mut view = DropView::new(mode, SortKey::Name, false);
-        let file = view.file.clone();
+        let folder = view.folder.clone();
+        let file = folder.join("a longer name.txt");
+        std::fs::write(&file, "").unwrap();
+        view.show(&folder, &[&file]);
         view.user.starred.add(file.clone());
         let at = drawn(&view.frame(vec![]), ph::STAR)[0].center();
         let to = at + vec2(3., 30.);

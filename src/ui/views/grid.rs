@@ -308,6 +308,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     ip.multiply_opacity(0.45);
                 }
                 let star = star_of(sh, e, &resp);
+                // (in a narrow panel, a large icon is wider than its tile, which takes the clicks)
+                let within = rect.shrink(4.0);
                 let mut drew = false;
                 if thumbs
                     && !e.is_dir()
@@ -328,7 +330,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     let link = e.is_symlink.then_some(zoom.min(32.0));
                     // (a tiny picture isn't enlarged that much)
                     let star = star.map(|star| (star, zoom.min(r.size().max_elem())));
-                    icons::paint_badges(&ip, r, link, star, theme);
+                    icons::paint_badges(&ip, r.intersect(within), link, star, theme);
                     drew = true;
                 }
                 if !drew {
@@ -343,7 +345,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         let preview = sh.assets.folder_preview(&e.path, e.modified, px);
                         paint_folder_preview(&ip, drawn, &preview, front, theme);
                     }
-                    icons::paint_entry_marks(&ip, (drawn, front), e, star, sh, zoom);
+                    icons::paint_entry_marks(&ip, (drawn, front), e, star, within, sh, zoom);
                 }
 
                 let name_rect = Rect::from_min_size(
