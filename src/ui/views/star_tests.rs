@@ -101,6 +101,29 @@ fn the_star_stays_on_the_tile_of_a_large_icon_in_a_narrow_panel() {
 }
 
 #[test]
+fn a_narrow_panel_shows_the_star_in_its_rows() {
+    for mode in [ViewMode::Details, ViewMode::Tree] {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let folder = view.folder.clone();
+        let file = folder.join("a longer name.txt");
+        std::fs::write(&file, "").unwrap();
+        view.show(&folder, &[&file]);
+        view.user.starred.add(file.clone());
+        for width in (70..400).step_by(10) {
+            view.width = width as f32;
+            view.frame(vec![]);
+            let star = drawn(&view.frame(vec![]), ph::STAR)[0];
+            let row = view.row(&file);
+            assert!(row.width() <= view.width, "{mode:?} {width}: {row:?}");
+            assert!(
+                row.contains_rect(star),
+                "{mode:?} {width}: {star:?} {row:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn deep_in_a_narrow_tree_the_star_leaves_the_room_to_the_name() {
     let mut view = DropView::new(ViewMode::Tree, SortKey::Name, false);
     let file = view.file.clone();

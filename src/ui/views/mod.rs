@@ -626,6 +626,20 @@ fn star_of(sh: &Shared, e: &Entry, resp: &Response) -> Option<StarShape> {
     Some(star)
 }
 
+/// Where the star goes in a row with this `room` for a name and its star: the first is after the name, and the second on
+/// the icon. That is for a narrow panel, where the name needs all of it.
+fn place_star(
+    star: Option<StarShape>,
+    room: f32,
+    font: &FontId,
+) -> (Option<StarShape>, Option<StarShape>) {
+    if room < 5.0 * font.size {
+        (None, star)
+    } else {
+        (star, None)
+    }
+}
+
 /// The room that the star takes after a name in a row.
 fn star_room(star: Option<StarShape>, font: &FontId) -> f32 {
     star.map_or(0.0, |_| font.size + STAR_GAP)

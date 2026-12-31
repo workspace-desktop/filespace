@@ -420,15 +420,18 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     vec2(icon, icon),
                 );
                 let text_x = rect.left() + nx0 + name_text_dx;
-                let star = star_of(sh, e, &resp);
+                // (a narrow panel has less room than the column)
+                let name_end = (rect.left() + nx1).min(rect.right());
+                let room = name_end - text_x - 6.0;
+                let (star, on_icon) = place_star(star_of(sh, e, &resp), room, &env.font);
                 let star_w = star_room(star, &env.font);
-                let text_w = (rect.left() + nx1 - text_x - 6.0 - star_w).max(10.0);
+                let text_w = (room - star_w).max(10.0);
                 let cut = env.is_cut(&e.path);
                 let selected_before = tab.selection.contains(&e.path);
                 let name = env.label(
                     e,
                     &resp,
-                    rect.with_max_x(rect.left() + nx1),
+                    rect.with_max_x(name_end),
                     Space {
                         font: &env.font,
                         width: text_w,
@@ -483,7 +486,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 if cut {
                     icon_painter.multiply_opacity(0.45);
                 }
-                icons::paint_entry_icon(&icon_painter, icon_rect, e, sh, icon);
+                let shape = icons::paint_entry_shape(&icon_painter, icon_rect, e, sh, icon);
+                let marks = (on_icon, Rect::EVERYTHING);
+                icons::paint_entry_marks(&icon_painter, shape, e, marks, sh, icon);
 
                 let renaming = tab.rename.as_ref().is_some_and(|r| r.path == e.path);
                 if renaming {

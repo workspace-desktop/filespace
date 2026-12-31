@@ -125,11 +125,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 );
                 let text_x = icon_rect.right() + 10.0;
                 let room = rect.right() - text_x - 8.0;
-                // (deep in a narrow panel, the name needs all of it)
-                let (star, on_icon) = match star_of(sh, e, &resp) {
-                    star if room < 5.0 * env.font.size => (None, star),
-                    star => (star, None),
-                };
+                let (star, on_icon) = place_star(star_of(sh, e, &resp), room, &env.font);
                 let star_w = star_room(star, &env.font);
                 let text_w = (room - star_w).max(8.0);
                 let name = env.label(
