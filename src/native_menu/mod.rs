@@ -206,7 +206,16 @@ impl Inbox {
 
     /// The commands so far. None once there are to be no more menus.
     fn take(&self) -> Option<Vec<Command>> {
-        let commands: Vec<_> = self.0.try_iter().collect();
+        let mut commands: Vec<Command> = Vec::new();
+        for command in self.0.try_iter() {
+            if let Command::Paint(key, _) = command {
+                // (if the desktop is slow, nobody sees the pictures before the last one)
+                let is_old =
+                    |command: &Command| matches!(command, Command::Paint(old, _) if *old == key);
+                commands.retain(|command| !is_old(command));
+            }
+            commands.push(command);
+        }
         let ends = commands
             .iter()
             .any(|command| matches!(command, Command::End));

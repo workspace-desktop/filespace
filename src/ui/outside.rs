@@ -14,15 +14,18 @@ use canvas::Canvas;
 use eframe::egui_glow;
 use egui::epaint::{ClippedShape, Primitive, RectShape};
 use egui::{
-    AreaState, Context, LayerId, Order, Popup, Pos2, RawInput, Rect, Response, Tooltip, Vec2, pos2,
+    AreaState, Context, LayerId, Order, PointerButton, Popup, Pos2, RawInput, Rect, Response,
+    Tooltip, Vec2, pos2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// Where a menu is until the desktop has said where it goes. Nobody can see or click it there.
 const NOWHERE: Pos2 = pos2(-20_000.0, -20_000.0);
 /// How long the desktop has for that, in seconds. Then the menu opens in the window.
 const PATIENCE: f64 = 0.3;
+/// After so many menus in a row without an answer, the others don't ask any more.
+const MAX_REFUSED: usize = 3;
 /// The most space around a menu for its shadow.
 const MAX_MARGIN: f32 = 64.0;
 
@@ -36,10 +39,18 @@ struct Outside {
     /// In the order in which they were opened.
     menus: Vec<Menu>,
     last_key: Key,
+    /// How many menus in a row had no answer.
+    refused: usize,
+    /// What the desktop has said that egui doesn't know yet.
+    waiting: VecDeque<Event>,
     /// The menu that the pointer is on, and where.
     pointer: Option<(Key, Pos2)>,
-    /// The pointer is in the window itself.
-    in_window: bool,
+    /// Where the pointer is in the window itself.
+    in_window: Option<Pos2>,
+    /// The window has said that the pointer has left it, maybe for a menu.
+    is_gone: bool,
+    /// The buttons that are pressed on a menu.
+    down: Vec<PointerButton>,
     /// The finger that also counts as the pointer.
     finger: Option<u64>,
     painted: Painted,
@@ -79,6 +90,16 @@ impl Menu {
         self.state != State::Refused
     }
 
+    fn is_open(&self) -> bool {
+        matches!(self.state, State::Open(_))
+    }
+
+    /// Whether a click there is for this menu. (Tooltips let it through.)
+    fn takes_click(&self, at: Pos2) -> bool {
+        self.layer.order != Order::Tooltip
+            && matches!(self.state, State::Open(room) if room.contains(at))
+    }
+
     fn room(&self) -> Option<Rect> {
         match self.state {
             State::New | State::Asked => Some(Rect::from_min_size(NOWHERE, self.place.size)),
@@ -107,8 +128,12 @@ fn install_with(ctx: &Context, connect: Connect) {
         desktop: None,
         menus: Vec::new(),
         last_key: 0,
+        refused: 0,
+        waiting: VecDeque::new(),
         pointer: None,
-        in_window: false,
+        in_window: None,
+        is_gone: false,
+        down: Vec::new(),
         finger: None,
         painted: Default::default(),
     });
@@ -149,6 +174,12 @@ pub fn show(
         let parent = parent.filter(|parent| outside.is_outside(*parent));
         if let Some(menu) = outside.menus.iter_mut().find(|menu| menu.layer == layer) {
             menu.is_shown = true;
+            if menu.state == State::New
+                && let Some(place) = place(size)
+            {
+                // (the menu that it belongs to may have its room only now)
+                menu.place = place;
+            }
             if std::mem::take(&mut menu.has_moved) {
                 // (egui placed it with the size that it had before)
                 ctx.request_discard("a menu has a new room");
@@ -215,8 +246,13 @@ pub fn tooltip(item: &Response, show_it: impl FnOnce(&Response)) {
 /// Call from `App::raw_input_hook`: what the pointer does on the menus.
 pub fn inject(ctx: &Context, raw: &mut RawInput) {
     let (zoom, modifiers) = (ctx.zoom_factor(), ctx.input(|i| i.modifiers));
-    let is_dismissed =
-        ctx.with_plugin(|outside: &mut Outside| outside.inject(raw, zoom, modifiers));
+    let is_dismissed = ctx.with_plugin(|outside: &mut Outside| {
+        let is_dismissed = outside.inject(raw, zoom, modifiers);
+        if outside.has_more() {
+            ctx.request_repaint();
+        }
+        is_dismissed
+    });
     if is_dismissed == Some(true) {
         Popup::close_all(ctx);
     }
@@ -275,11 +311,13 @@ impl Outside {
     fn close(&mut self) {
         self.menus.clear();
         self.desktop = None;
+        self.waiting.clear();
         (self.pointer, self.finger) = (None, None);
         self.painted.lock().unwrap().clear();
     }
 
-    /// The menus that are open now go on in the window, and so do those after them.
+    /// The menus that are open now go on in the window, and so do those after them, until the
+    /// settings are applied again.
     fn give_up(&mut self, why: &str) {
         eprintln!("filespace: menus stay in the window: {why}");
         self.is_on = false;
@@ -295,36 +333,86 @@ impl Outside {
         }
     }
 
+    /// Whether egui is to be told something in the next frame.
+    fn has_more(&self) -> bool {
+        !self.waiting.is_empty() || self.desktop.is_none() && !self.down.is_empty()
+    }
+
     /// Whether the menus are to be closed.
     fn inject(&mut self, raw: &mut RawInput, zoom: f32, modifiers: egui::Modifiers) -> bool {
         use egui::Event as To;
-        let moves = |event: &To| match event {
-            To::PointerMoved(_) => Some(true),
-            To::PointerGone => Some(false),
-            _ => None,
-        };
-        let last_move = raw.events.iter().rev().find_map(moves);
-        self.in_window = last_move.unwrap_or(self.in_window);
+        for event in &raw.events {
+            match event {
+                To::PointerMoved(at) => (self.in_window, self.is_gone) = (Some(*at), false),
+                To::PointerGone => (self.in_window, self.is_gone) = (None, true),
+                _ => {}
+            }
+        }
         let Some(desktop) = &self.desktop else {
+            self.let_go(raw);
             return false;
         };
-        let events = desktop.events().take();
+        self.waiting.extend(desktop.events().take());
         let mut dismissed = raw.events.contains(&To::WindowFocused(false));
-        // (the window may only now say that the pointer has left it for the menu)
-        let mut is_gone = last_move == Some(false);
-        for event in events {
+        // The window isn't clicked where a menu is. So that menu isn't there on the screen, but only
+        // for egui: it is about to open, or the window was moved. Nobody has meant its rows.
+        let is_on_menu = |event: &To| match event {
+            To::PointerButton {
+                pos, pressed: true, ..
+            } => self.menus.iter().any(|menu| menu.takes_click(*pos)),
+            _ => false,
+        };
+        raw.events.retain(|event| {
+            let is_on_menu = is_on_menu(event);
+            dismissed |= is_on_menu;
+            !is_on_menu
+        });
+        for event in &self.waiting {
+            match event {
+                Event::Dismissed => dismissed = true,
+                Event::Failed(why) => {
+                    let why = why.clone();
+                    self.give_up(&why);
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if dismissed {
+            self.close();
+            return true;
+        }
+        // For egui, all that is clicked in a frame is clicked where the pointer is at its end. So
+        // if there was a click in the window, what the menus have to say waits for the next frame.
+        let is_click = |event: &To| matches!(event, To::PointerButton { .. } | To::Touch { .. });
+        if raw.events.iter().any(is_click) {
+            return false;
+        }
+        let mut was_clicked = false;
+        while let Some(event) = self.waiting.pop_front() {
+            let moves = matches!(
+                event,
+                Event::Pointer(..) | Event::PointerLeft(_) | Event::Touch(..)
+            );
+            if moves && was_clicked {
+                self.waiting.push_front(event);
+                break;
+            }
             match event {
                 Event::Placed(key, room) => {
+                    self.refused = 0;
                     if let Some(menu) = self.menus.iter_mut().find(|menu| menu.key == key)
                         && menu.is_outside()
                     {
                         menu.state = State::Open(room / zoom);
                         menu.has_moved = true;
                     }
+                    // (egui still has the rows where they were)
+                    break;
                 }
                 Event::Pointer(key, at) => {
                     self.pointer = Some((key, at));
-                    is_gone = false;
+                    self.is_gone = false;
                     let at = self.in_window(key, at, zoom);
                     raw.events.extend(at.map(To::PointerMoved));
                 }
@@ -332,20 +420,15 @@ impl Outside {
                     if self.pointer.is_some_and(|(on, _)| on == key) {
                         self.pointer = None;
                     }
-                    if self.pointer.is_none() && !self.in_window {
-                        raw.events.push(To::PointerGone);
+                    if self.pointer.is_none() {
+                        raw.events.push(self.back_in_window());
                     }
                 }
                 Event::Button(button, pressed) => {
-                    let at = self
-                        .pointer
-                        .and_then(|(key, at)| self.in_window(key, at, zoom));
-                    raw.events.extend(at.map(|pos| To::PointerButton {
-                        pos,
-                        button,
-                        pressed,
-                        modifiers,
-                    }));
+                    was_clicked = true;
+                    let on = self.pointer;
+                    let at = on.and_then(|(key, at)| self.in_window(key, at, zoom));
+                    self.press(raw, at, button, pressed, modifiers);
                 }
                 Event::Wheel(unit, delta) => raw.events.push(To::MouseWheel {
                     unit,
@@ -357,27 +440,81 @@ impl Outside {
                     modifiers,
                 }),
                 Event::Touch(key, finger, phase, at) => {
-                    if let Some(at) = self.in_window(key, at, zoom) {
-                        self.touch(raw, finger, phase, at, modifiers);
-                    }
+                    was_clicked = phase != egui::TouchPhase::Move;
+                    let at = self.in_window(key, at, zoom);
+                    self.touch(raw, finger, phase, at, modifiers);
                 }
-                Event::Dismissed => dismissed = true,
-                Event::Failed(why) => {
-                    self.give_up(&why);
-                    return false;
-                }
+                Event::Dismissed | Event::Failed(_) => {}
             }
         }
         if let Some((key, at)) = self.pointer
-            && is_gone
+            && std::mem::take(&mut self.is_gone)
         {
+            // (the window has only now said that the pointer has left it for the menu)
             let at = self.in_window(key, at, zoom);
             raw.events.extend(at.map(To::PointerMoved));
         }
-        if dismissed {
-            self.close();
+        false
+    }
+
+    /// What egui is told when the pointer has left the menus.
+    fn back_in_window(&self) -> egui::Event {
+        match self.in_window {
+            Some(at) => egui::Event::PointerMoved(at),
+            None => egui::Event::PointerGone,
         }
-        dismissed
+    }
+
+    /// What egui is told to let go of a button without a click.
+    fn let_go_of(&self, button: PointerButton) -> [egui::Event; 3] {
+        let pos = NOWHERE;
+        [
+            // (or it would click what was pressed, wherever the pointer is now)
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+            self.back_in_window(),
+        ]
+    }
+
+    /// Let go of the buttons that were pressed on menus that are closed now.
+    fn let_go(&mut self, raw: &mut RawInput) {
+        let down = std::mem::take(&mut self.down).into_iter();
+        let events: Vec<_> = down.flat_map(|button| self.let_go_of(button)).collect();
+        // (what comes from the window may already be the next click)
+        raw.events.splice(..0, events);
+    }
+
+    /// `pos` is None if the menu is gone. Then a button can only be let go.
+    fn press(
+        &mut self,
+        raw: &mut RawInput,
+        pos: Option<Pos2>,
+        button: PointerButton,
+        pressed: bool,
+        modifiers: egui::Modifiers,
+    ) {
+        let was_down = self.down.contains(&button);
+        self.down.retain(|down| *down != button);
+        let Some(pos) = pos else {
+            if was_down {
+                raw.events.extend(self.let_go_of(button));
+            }
+            return;
+        };
+        if pressed {
+            self.down.push(button);
+        }
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers,
+        });
     }
 
     /// As egui-winit does it: the first finger is the pointer as well.
@@ -386,35 +523,36 @@ impl Outside {
         raw: &mut RawInput,
         finger: u64,
         phase: egui::TouchPhase,
-        pos: Pos2,
+        at: Option<Pos2>,
         modifiers: egui::Modifiers,
     ) {
         use egui::TouchPhase::{Cancel, End, Move, Start};
+        const FIRST: PointerButton = PointerButton::Primary;
+        if at.is_none() && self.finger != Some(finger) {
+            return;
+        }
         raw.events.push(egui::Event::Touch {
             device_id: egui::TouchDeviceId(0),
             id: finger.into(),
             phase,
-            pos,
+            pos: at.unwrap_or(NOWHERE),
             force: None,
         });
         if *self.finger.get_or_insert(finger) != finger {
             return;
         }
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers,
-        };
+        if matches!(phase, Start | Move) {
+            raw.events.extend(at.map(egui::Event::PointerMoved));
+        }
         match phase {
-            Start => raw
-                .events
-                .extend([egui::Event::PointerMoved(pos), button(true)]),
-            Move => raw.events.push(egui::Event::PointerMoved(pos)),
-            End => raw.events.extend([button(false), egui::Event::PointerGone]),
-            Cancel => raw.events.push(egui::Event::PointerGone),
+            Start => self.press(raw, at, FIRST, true, modifiers),
+            End => self.press(raw, at, FIRST, false, modifiers),
+            // (that is no click)
+            Cancel => self.press(raw, None, FIRST, false, modifiers),
+            Move => {}
         }
         if matches!(phase, End | Cancel) {
+            raw.events.push(egui::Event::PointerGone);
             self.finger = None;
         }
     }
@@ -439,6 +577,9 @@ impl Outside {
             if self.desktop.is_some() {
                 self.close();
             }
+            if self.has_more() {
+                ctx.request_repaint();
+            }
             return;
         }
         for at in 0..self.menus.len() {
@@ -449,6 +590,8 @@ impl Outside {
             });
             let parent = parent.filter(|menu| menu.is_outside());
             match menu.state {
+                // (then it isn't known yet where this one goes)
+                State::New if parent.is_some_and(|menu| !menu.is_open()) => {}
                 State::New => {
                     if self.desktop.is_none() {
                         match (self.connect)(ctx) {
@@ -469,6 +612,10 @@ impl Outside {
                     ctx.request_repaint_after_secs(PATIENCE as f32);
                 }
                 State::Asked if now - menu.since > PATIENCE => {
+                    self.refused += 1;
+                    if self.refused == MAX_REFUSED {
+                        return self.give_up("the desktop doesn't answer");
+                    }
                     if let Some(desktop) = &self.desktop {
                         desktop.outbox().send(Command::Close(menu.key));
                     }
@@ -494,7 +641,7 @@ impl Outside {
                 continue;
             };
             let shapes = ctx.graphics_mut(|layers| std::mem::take(layers.entry(menu.layer)));
-            if !matches!(menu.state, State::Open(_)) {
+            if !menu.is_open() {
                 continue;
             }
             let mut shapes: Vec<ClippedShape> = shapes.all_entries().cloned().collect();
@@ -666,6 +813,7 @@ mod tests {
         clicked: Vec<usize>,
         /// How many rows there are, of which the first one has a menu, too.
         rows: usize,
+        first: egui::Id,
         /// Where they are, and that of the inner menu.
         at: Vec<Rect>,
         inner: Option<Rect>,
@@ -691,6 +839,7 @@ mod tests {
                 asked,
                 clicked: vec![],
                 rows: ROWS,
+                first: egui::Id::NULL,
                 at: vec![],
                 inner: None,
                 in_window: vec![],
@@ -711,6 +860,17 @@ mod tests {
             }
         }
 
+        /// Everything in one frame.
+        fn both(&mut self, window: Vec<To>, menus: impl IntoIterator<Item = Event>) {
+            self.ctx.with_plugin(|outside: &mut Outside| {
+                let desktop = outside.desktop.as_ref().expect("a menu outside");
+                menus
+                    .into_iter()
+                    .for_each(|event| desktop.events().push(event));
+            });
+            self.frame(window);
+        }
+
         fn frame(&mut self, events: Vec<To>) {
             self.time += 0.05;
             let mut input = RawInput {
@@ -720,6 +880,8 @@ mod tests {
                 ..Default::default()
             };
             inject(&self.ctx, &mut input);
+            // (as the app does it)
+            crate::ui::presses::together(&self.ctx, self.is_open());
             let ctx = self.ctx.clone();
             let mut output = ctx.run_ui(input, |ui| {
                 (self.at, self.inner) = Default::default();
@@ -727,6 +889,7 @@ mod tests {
                 menu::context(&folder, |ui| {
                     for n in 0..self.rows {
                         if n == 0 {
+                            self.first = ui.next_auto_id();
                             Row::new("", "More").submenu(ui, |ui| {
                                 self.inner = Some(ui.add(Row::new("", "Inner")).rect);
                             });
@@ -776,13 +939,7 @@ mod tests {
         }
 
         fn says(&mut self, events: impl IntoIterator<Item = Event>) {
-            self.ctx.with_plugin(|outside: &mut Outside| {
-                let desktop = outside.desktop.as_ref().expect("a menu outside");
-                events
-                    .into_iter()
-                    .for_each(|event| desktop.events().push(event));
-            });
-            self.frame(vec![]);
+            self.both(vec![], events);
         }
 
         /// Give the menu that was asked for a room with this corner.
@@ -899,14 +1056,23 @@ mod tests {
         let (inner, parent, place) = test.opened();
         assert_eq!((parent, place.side), (Some(key), Side::Right));
         assert!(room.contains_rect(place.beside), "{place:?}");
-        // it closes before the other one
-        let corner = pos2(room.right() + 5.0, 0.0);
+        let corner = pos2(place.beside.right() + place.gap, place.beside.top());
         test.says([Event::Placed(
             inner,
             Rect::from_min_size(corner, place.size),
         )]);
         test.frame(vec![]);
         assert!(test.inner.unwrap().left() > room.right());
+        // on the way there, the pointer is never on what is behind the two
+        let menus = test.ctx.with_plugin(|outside: &mut Outside| {
+            let ids = outside.menus.iter().map(|menu| menu.layer.id);
+            ids.collect::<Vec<_>>()
+        });
+        let drawn = |id| AreaState::load(&test.ctx, id).unwrap().rect();
+        let drawn: Vec<_> = menus.unwrap().into_iter().map(drawn).collect();
+        let between = drawn[1].left() - drawn[0].right();
+        assert!((-2.0..=0.0).contains(&between), "{drawn:?}");
+        // it closes before the other one
         test.says([Event::Pointer(inner, pos2(50.0, 20.0))]);
         test.frame(vec![]);
         assert!(test.inner.is_some() && test.is_open());
@@ -1000,6 +1166,125 @@ mod tests {
         test.frame(vec![To::PointerGone]);
         test.says([Event::PointerLeft(key)]);
         assert_eq!(pointer(&test), None);
+    }
+
+    #[test]
+    fn a_click_beside_the_menu_is_never_for_a_row() {
+        let beside = pos2(20.0, 20.0);
+        let click = |at| {
+            let mut events = vec![To::PointerMoved(at)];
+            events.extend([true, false].map(|pressed| button(at, PointerButton::Primary, pressed)));
+            events
+        };
+        // in the frame in which the pointer has left the menu, which may only be told later
+        for is_told in [true, false] {
+            let mut test = Test::open();
+            let (key, room) = test.place(pos2(100.0, 0.0));
+            test.frame(vec![]);
+            let on_row = Event::Pointer(key, (test.at[4].center() - room.min).to_pos2());
+            let left = is_told.then_some(Event::PointerLeft(key));
+            test.both(click(beside), [on_row].into_iter().chain(left));
+            test.frame(vec![]);
+            assert!(!test.is_open() && test.clicked.is_empty());
+        }
+        // where only egui has the menu, as the window was moved
+        let mut test = Test::open();
+        test.place(pos2(100.0, 0.0));
+        test.frame(vec![]);
+        let row = test.at[4].center();
+        test.frame(click(row));
+        test.frame(vec![]);
+        assert!(!test.is_open() && test.clicked.is_empty());
+    }
+
+    #[test]
+    fn a_click_is_for_what_the_pointer_was_on() {
+        let left = |pressed| Event::Button(PointerButton::Primary, pressed);
+        // the pointer has gone on to another row in the same frame
+        let mut test = Test::open();
+        let (key, room) = test.place(pos2(100.0, 0.0));
+        test.frame(vec![]);
+        let on = |row: Rect| Event::Pointer(key, (row.center() - room.min).to_pos2());
+        let (first, second) = (on(test.at[4]), on(test.at[9]));
+        test.says([first, left(true), left(false), second]);
+        test.frame(vec![]);
+        assert_eq!(test.clicked, [5]);
+        // the menu was moved right before
+        let mut test = Test::open();
+        let (key, room) = test.place(pos2(100.0, 0.0));
+        test.frame(vec![]);
+        let on_row = Event::Pointer(key, (test.at[4].center() - room.min).to_pos2());
+        let moved = room.translate(vec2(0.0, -96.0));
+        test.says([on_row.clone()]);
+        test.says([Event::Placed(key, moved), on_row, left(true), left(false)]);
+        test.frame(vec![]);
+        test.frame(vec![]);
+        assert_eq!(test.clicked, [5]);
+    }
+
+    #[test]
+    fn no_button_stays_down_when_a_menu_closes() {
+        use egui::TouchPhase::{Cancel, Start};
+        let is_down = |test: &Test| test.ctx.input(|i| i.pointer.any_down());
+        for closed in [true, false] {
+            let mut test = Test::open();
+            let (key, room) = test.place(pos2(100.0, 0.0));
+            test.frame(vec![]);
+            let at = (test.at[4].center() - room.min).to_pos2();
+            if closed {
+                let press = Event::Button(PointerButton::Primary, true);
+                test.says([Event::Pointer(key, at), press]);
+                assert!(is_down(&test));
+                test.says([Event::Dismissed]);
+                test.frame(vec![]);
+            } else {
+                test.says([Event::Touch(key, 1, Start, at)]);
+                assert!(is_down(&test));
+                test.says([Event::Touch(key, 1, Cancel, at)]);
+            }
+            assert!(!is_down(&test) && test.clicked.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_menu_in_a_menu_waits_until_that_has_its_place() {
+        let mut test = Test::open();
+        let (key, _, place) = test.opened();
+        // the keyboard opens it at once
+        test.ctx
+            .memory_mut(|memory| memory.request_focus(test.first));
+        test.frame(vec![]);
+        test.frame(vec![To::Key {
+            key: Keyboard::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        test.frame(vec![]);
+        assert!(test.inner.is_some() && test.asked().is_empty());
+        let room = Rect::from_min_size(pos2(100.0, -50.0), place.size);
+        test.says([Event::Placed(key, room)]);
+        test.frame(vec![]);
+        let (_, parent, inner) = test.opened();
+        assert_eq!(parent, Some(key));
+        assert!(room.contains_rect(inner.beside), "{inner:?}");
+    }
+
+    #[test]
+    fn a_desktop_that_never_answers_is_not_asked_for_ever() {
+        let mut test = Test::new();
+        for menu in 1..=5 {
+            test.open_menu();
+            for _ in 0..8 {
+                test.frame(vec![]);
+            }
+            assert!(test.is_open() && test.in_window.contains(&"Row 3".into()));
+            let asks = |command: &Command| matches!(command, Command::Open { .. });
+            assert_eq!(test.asked().iter().any(asks), menu <= MAX_REFUSED);
+            Popup::close_all(&test.ctx);
+            test.frame(vec![]);
+        }
     }
 
     #[test]

@@ -181,7 +181,9 @@ impl<'a> Row<'a> {
             Some(Place {
                 beside: response.interact_rect.expand2(vec2(0.0, around.y / 2.0)),
                 side: Side::Right,
-                gap: around.x / 2.0 + 2.0,
+                // They touch: on a window between them, the pointer could give that the keyboard.
+                // (The room is up to two points wider than what is in it.)
+                gap: around.x / 2.0 - 2.0,
                 size,
             })
         };

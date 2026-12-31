@@ -57,6 +57,8 @@ struct State {
     parent: Window,
     /// Pixels per point.
     scale: f32,
+    /// Where the window was when the menus were opened.
+    corner: Vec2,
     look: Look,
     /// In pixels.
     screens: Vec<Rect>,
@@ -112,6 +114,10 @@ impl State {
             mask: vec![xinput::XIEventMask::RAW_BUTTON_PRESS],
         };
         conn.xinput_xi_select_events(root.root, &[presses])?;
+        // To see when the window is moved.
+        let moves = ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY);
+        conn.change_window_attributes(parent, &moves)?;
+        let corner = corner(&conn, parent, root.root)?;
         Ok(Self {
             look: Look {
                 depth,
@@ -124,6 +130,7 @@ impl State {
             conn,
             parent,
             scale,
+            corner,
             menus: Vec::new(),
             events,
         })
@@ -168,17 +175,8 @@ impl State {
         Ok(())
     }
 
-    /// The corner of the window on the screen, in pixels.
-    fn corner(&self) -> Outcome<Vec2> {
-        let corner = self
-            .conn
-            .translate_coordinates(self.parent, self.root, 0, 0)?
-            .reply()?;
-        Ok(vec2(corner.dst_x.into(), corner.dst_y.into()))
-    }
-
     fn place(&self, key: Key, place: Place) -> Outcome<Rect> {
-        let corner = self.corner()?;
+        let corner = self.corner;
         let on_screen = Place {
             beside: (place.beside * self.scale).translate(corner),
             gap: place.gap * self.scale,
@@ -234,8 +232,7 @@ impl State {
             .x(corner.x as i32)
             .y(corner.y as i32)
             .width(u32::from(width))
-            .height(u32::from(height))
-            .stack_mode(StackMode::ABOVE);
+            .height(u32::from(height));
         // As the background, it stays when another window was on it.
         let (pixmap, gc) = (conn.generate_id()?, conn.generate_id()?);
         conn.create_pixmap(look.depth, pixmap, window, width, height)?;
@@ -278,6 +275,9 @@ impl State {
         shape(SK::INPUT, &clickable)?;
         conn.clear_area(false, window, 0, 0, 0, 0)?;
         if is_new {
+            // (later, the menus that belong to it may be on it)
+            let on_top = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+            conn.configure_window(window, &on_top)?;
             conn.map_window(window)?;
         }
         self.menus[at].window = Some((window, margin));
@@ -367,6 +367,13 @@ impl State {
                     self.events.push(Event::Dismissed);
                 }
             }
+            From::ConfigureNotify(event)
+                if event.window == self.parent
+                    && corner(&self.conn, self.parent, self.root)? != self.corner =>
+            {
+                // (the menus would stay behind)
+                self.events.push(Event::Dismissed);
+            }
             From::Error(error) => return Err(format!("{error:?}").into()),
             _ => {}
         }
@@ -378,6 +385,12 @@ impl State {
             self.events.push(Event::Pointer(key, at));
         }
     }
+}
+
+/// The corner of a window on the screen, in pixels.
+fn corner(conn: &RustConnection, window: Window, root: Window) -> Outcome<Vec2> {
+    let corner = conn.translate_coordinates(window, root, 0, 0)?.reply()?;
+    Ok(vec2(corner.dst_x.into(), corner.dst_y.into()))
 }
 
 fn button(number: u8) -> Option<PointerButton> {
