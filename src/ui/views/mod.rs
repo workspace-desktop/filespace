@@ -21,7 +21,7 @@ use crate::model::{Entry, ScanState};
 use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
 use crate::ui::icons::{self, StarShape};
 use crate::ui::{FileDrag, Shared, Theme, tips::Tip};
-use crate::workspace::{Destination, LastClick, PanelId, Tab};
+use crate::workspace::{Destination, Edge, LastClick, PanelId, Scrolled, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_selection::LabelSelectionState;
 use egui::{
@@ -1656,6 +1656,56 @@ pub fn scroll_to_cursor(
             }
         }
     }
+}
+
+/// Scroll to the top or the bottom if [`Tab::jump`] asks for it. `all` is the place of everything in the view, and `axis`
+/// the one it scrolls along: 0 is sideways, 1 up and down.
+pub fn jump(ui: &Ui, tab: &mut Tab, all: Rect, axis: usize) {
+    let Some(edge) = tab.jump.take() else { return };
+    // egui leaves as much room as between two items. What is in view already doesn't move along the other axis.
+    let gap = ui.spacing().item_spacing;
+    let mut to = ui.clip_rect().shrink2(gap);
+    let align = match edge {
+        Edge::Top => {
+            to.min[axis] = all.min[axis] + gap[axis];
+            Align::Min
+        }
+        Edge::Bottom => {
+            to.max[axis] = all.max[axis] - gap[axis];
+            Align::Max
+        }
+    };
+    ui.scroll_to_rect_animation(to, Some(align), egui::style::ScrollAnimation::none());
+    // A turn of the wheel that isn't over yet would stop that, and its rest would go on from there.
+    ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+    ui.data_mut(|d| d.insert_temp(jumped(), ()));
+}
+
+fn jumped() -> Id {
+    Id::new("jumped")
+}
+
+/// Call from `App::raw_input_hook`: ends the turn of the wheel that was going on at a [`jump`].
+pub fn end_wheel_turn(ctx: &egui::Context, input: &mut egui::RawInput) {
+    if ctx.data_mut(|d| d.remove_temp::<()>(jumped())).is_some() {
+        let end = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::ZERO,
+            phase: egui::TouchPhase::Cancel,
+            modifiers: Modifiers::NONE,
+        };
+        input.events.insert(0, end);
+    }
+}
+
+/// Remember for the bar below the files how far the view is scrolled along `axis`.
+pub fn note_scroll<R>(tab: &mut Tab, area: &egui::scroll_area::ScrollAreaOutput<R>, axis: usize) {
+    let (all, view) = (area.content_size[axis], area.inner_rect.size()[axis]);
+    // (egui shows a scroll bar for the same)
+    tab.scrolled = (view.ceil() < all).then(|| Scrolled {
+        offset: area.state.offset[axis],
+        max: all - view,
+    });
 }
 
 // ============================================================================ inline rename

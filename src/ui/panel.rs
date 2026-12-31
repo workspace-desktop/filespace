@@ -17,7 +17,7 @@ use crate::ui::{
     glass, icons,
     menu::{self, Row},
 };
-use crate::workspace::{Destination, Field, Panel, Tab};
+use crate::workspace::{Destination, Edge, Field, Panel, Tab};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
     Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Modifiers, Pos2, Rect, Response,
@@ -138,6 +138,7 @@ pub fn show(
         );
         cui.set_clip_rect(content.intersect(ui.clip_rect()));
         let env = ViewEnv::new(&cui, sh, tab, focused, pid);
+        tab.scrolled = None;
         if tab.free_active()
             || tab.columns_active()
             || !empty_state(&mut cui, tab, sh, &env, content)
@@ -155,6 +156,9 @@ pub fn show(
             }
         }
     }
+
+    // (there may be no files to scroll)
+    tab.jump = None;
 
     let controls = Rect::from_min_max(
         pos2(
@@ -2244,6 +2248,55 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
     x
 }
 
+/// The buttons that jump to the top and the bottom of the files, while there is anything to scroll. Returns where the room
+/// for the rest of the bar ends.
+fn jump_buttons(ui: &Ui, tab: &mut Tab, sh: &Shared, rect: Rect) -> f32 {
+    let Some(scrolled) = tab.scrolled.filter(|_| sh.cfg.show_jump_buttons) else {
+        return rect.right();
+    };
+    let sideways = tab.prefs.mode == ViewMode::List && !tab.query.flatten;
+    let columns = tab.columns_active();
+    let mut right = rect.right() - 8.0;
+    for (edge, cmd) in [
+        (Edge::Bottom, CommandId::JumpToBottom),
+        (Edge::Top, CommandId::JumpToTop),
+    ] {
+        let glyph = match (edge, sideways) {
+            (Edge::Top, false) => ph::ARROW_LINE_UP,
+            (Edge::Bottom, false) => ph::ARROW_LINE_DOWN,
+            (Edge::Top, true) => ph::ARROW_LINE_LEFT,
+            (Edge::Bottom, true) => ph::ARROW_LINE_RIGHT,
+        };
+        let (end, key, item) = match edge {
+            Edge::Top => (if sideways { "start" } else { "top" }, "Home", "first"),
+            Edge::Bottom => (if sideways { "end" } else { "bottom" }, "End", "last"),
+        };
+        // (the others can be scrolled as well)
+        let of = if columns {
+            " of the current folder"
+        } else {
+            ""
+        };
+        let keys = match sh.shortcut(cmd) {
+            keys if keys.is_empty() => keys,
+            keys => format!("  ({keys})"),
+        };
+        let text = format!("Jump to the {end}{of}{keys}\n{key} also selects the {item} item");
+        let r = Rect::from_min_max(
+            pos2(right - 28.0, rect.center().y - 13.5),
+            pos2(right, rect.center().y + 14.5),
+        );
+        let id = Id::new(("f_jump", tab.id, cmd));
+        let button = icon_btn(ui, r, id, glyph, !scrolled.is_at(edge), false, sh.theme);
+        if tip(button, sh, &text, None).clicked() {
+            tab.jump_to(edge);
+            ui.ctx().request_repaint();
+        }
+        right = r.left() - 2.0;
+    }
+    right
+}
+
 fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: bool) {
     let theme = sh.theme;
     let tid = tab.id;
@@ -2251,7 +2304,10 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     let font = FontId::proportional((body_font(ui).size * 0.93).round());
 
     // ---------------------------------------------------------------- filter box
+    let end = jump_buttons(ui, tab, sh, rect);
     let box_w = (rect.width() * 0.36).clamp(120.0, 340.0);
+    // (the narrowest panel has less room beside the buttons)
+    let box_w = box_w.min(end - rect.left() - 14.0);
     let fbox = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 14.0), vec2(box_w, 28.0));
     let fid = Id::new(("filter", tid));
     let has_focus = ui.ctx().memory(|m| m.has_focus(fid));
@@ -2353,10 +2409,10 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         }
     }
 
-    let left_end = filter_buttons(ui, tab, sh, pos2(fbox.right() + 6.0, cy), rect.right()) + 6.0;
+    let left_end = filter_buttons(ui, tab, sh, pos2(fbox.right() + 6.0, cy), end) + 6.0;
 
     // ---------------------------------------------------------------- right side (right to left)
-    let mut rx = rect.right() - 10.0;
+    let mut rx = end - 10.0;
     // counts
     let (tot_dirs, tot_files) = tab
         .listing

@@ -2346,3 +2346,187 @@ fn a_new_star_shows_in_each_panel_at_once() {
         assert_eq!(stars(&mut screen), expected);
     }
 }
+
+const JUMPS: [(CommandId, Key, Edge); 2] = [
+    (CommandId::JumpToBottom, Key::ArrowDown, Edge::Bottom),
+    (CommandId::JumpToTop, Key::ArrowUp, Edge::Top),
+];
+
+/// A folder with so many files that every view has to scroll.
+fn long_folder(profile: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let dir = profile.join("long");
+    fs::create_dir(&dir).unwrap();
+    let files: Vec<PathBuf> = (1000..1600).map(|n| dir.join(format!("{n}.txt"))).collect();
+    files.iter().for_each(|file| fs::write(file, "").unwrap());
+    (dir, files)
+}
+
+impl Screen {
+    fn jump_button(&self, tab: crate::workspace::TabId, command: CommandId) -> Option<egui::Rect> {
+        let id = egui::Id::new(("f_jump", tab, command));
+        Some(self.ctx.read_response(id)?.rect)
+    }
+}
+
+/// With the buttons and with the keys, at once, and what is selected stays.
+#[test]
+fn every_view_jumps_to_the_top_and_the_bottom() {
+    let Some(profile) = own_profile("every_view_jumps_to_the_top_and_the_bottom") else {
+        return;
+    };
+    let (dir, files) = long_folder(&profile);
+    let short = profile.join("short");
+    fs::create_dir(&short).unwrap();
+    fs::write(short.join("1.txt"), "").unwrap();
+    let mut screen = Screen::new(dir.clone());
+    let all: Vec<_> = files.iter().collect();
+    screen.shows(&all);
+    // (an animation would take 0.2 seconds)
+    screen.step = 0.005;
+    let tab = screen.app.ws.tab().id;
+    use crate::model::ViewMode::{Columns, Details, Grid, List, Tree};
+    for (mode, free) in [
+        (Details, false),
+        (List, false),
+        (Grid, false),
+        (Grid, true),
+        (Tree, false),
+        (Columns, false),
+    ] {
+        let it = screen.app.ws.tab_mut();
+        it.prefs.mode = mode;
+        it.prefs.free_placement = free;
+        it.visible_dirty = true;
+        it.selection = [files[300].clone()].into();
+        it.cursor = Some(files[300].clone());
+        it.anchor = it.cursor.clone();
+        for _ in 0..5 {
+            screen.frame(vec![]);
+        }
+        // (a turn of the wheel right before doesn't stop the keys, and doesn't go on after them)
+        for (with_keys, wheel) in [(false, 0.0), (true, 0.0), (true, 5.0), (true, -5.0)] {
+            // (from the middle, too)
+            for (n, (command, name, edge)) in JUMPS.into_iter().cycle().take(4).enumerate() {
+                let place = format!("{mode:?} {free} {edge:?} {with_keys} {wheel} {n}");
+                screen.app.cfg.show_jump_buttons = !with_keys;
+                // (egui still knows what was there a frame ago)
+                screen.frame(vec![]);
+                screen.frame(vec![]);
+                let button = screen.jump_button(tab, command);
+                assert_eq!(button.is_none(), with_keys, "{place}");
+                if wheel != 0.0 {
+                    let turn = Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::Vec2::splat(wheel),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: Modifiers::NONE,
+                    };
+                    let files = (SIZE / 2.0).to_pos2();
+                    screen.frame(vec![Event::PointerMoved(files), turn]);
+                }
+                match button {
+                    Some(at) => screen.take(&click(at.center()), 0b111),
+                    None => screen.take(&[key(name, Modifiers::ALT | Modifiers::SHIFT)], 0),
+                };
+                // (egui needs two frames to get there, and draws the files there in the third)
+                for _ in 0..3 {
+                    screen.frame(vec![]);
+                }
+                let it = screen.app.ws.tab();
+                let scrolled = it.scrolled.unwrap();
+                assert!(scrolled.is_at(edge), "{place}: {scrolled:?}");
+                let last = match edge {
+                    Edge::Top => &files[0],
+                    Edge::Bottom => &files[files.len() - 1],
+                };
+                let row = screen.ctx.read_response(egui::Id::new(("row", tab, last)));
+                let row = row.unwrap_or_else(|| panic!("{place}"));
+                assert_eq!(row.rect.intersect(row.interact_rect), row.rect, "{place}");
+                assert_eq!(it.selection, [files[300].clone()].into(), "{place}");
+                assert_eq!(it.cursor.as_ref(), Some(&files[300]), "{place}");
+            }
+        }
+        screen.app.cfg.show_jump_buttons = true;
+    }
+    // Nothing to scroll
+    screen
+        .app
+        .navigate(None, short.clone(), Destination::CurrentTab);
+    screen.shows(&[&short.join("1.txt")]);
+    screen.frame(vec![]);
+    screen.frame(vec![]);
+    for (command, name, _) in JUMPS {
+        assert_eq!(screen.jump_button(tab, command), None);
+        screen.frame(key(name, Modifiers::ALT | Modifiers::SHIFT));
+    }
+    screen.frame(vec![]);
+    assert_eq!(screen.app.ws.tab().jump, None);
+}
+
+#[test]
+fn the_buttons_scroll_only_the_panel_they_are_in() {
+    let Some(profile) = own_profile("the_buttons_scroll_only_the_panel_they_are_in") else {
+        return;
+    };
+    let (dir, files) = long_folder(&profile);
+    let mut screen = Screen::new(dir);
+    let all: Vec<_> = files.iter().collect();
+    screen.shows(&all);
+    screen.app.run(&screen.ctx.clone(), CommandId::SplitRight);
+    screen.shows(&all);
+    for _ in 0..3 {
+        screen.frame(vec![]);
+    }
+    let tabs: Vec<_> = screen.app.ws.panels.iter().map(|p| p.tab().id).collect();
+    let mut at = [Edge::Top; 2];
+    for (panel, command, edge) in [
+        (0, CommandId::JumpToBottom, Edge::Bottom),
+        (1, CommandId::JumpToBottom, Edge::Bottom),
+        (0, CommandId::JumpToTop, Edge::Top),
+    ] {
+        let button = screen.jump_button(tabs[panel], command).unwrap();
+        screen.take(&click(button.center()), 0b111);
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        at[panel] = edge;
+        for (shown, edge) in screen.app.ws.panels.iter().zip(at) {
+            let scrolled = shown.tab().scrolled.unwrap();
+            assert!(scrolled.is_at(edge), "{panel} {edge:?} {scrolled:?}");
+        }
+    }
+}
+
+/// The number of files makes room for them, and so do the buttons of the filter.
+#[test]
+fn a_narrow_window_keeps_the_buttons_to_jump() {
+    let Some(profile) = own_profile("a_narrow_window_keeps_the_buttons_to_jump") else {
+        return;
+    };
+    let (dir, files) = long_folder(&profile);
+    let mut screen = Screen::new(dir);
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    screen.app.cfg.show_sidebar = false;
+    screen.app.cfg.show_inspector = false;
+    let tab = screen.app.ws.tab().id;
+    let count = format!("{}  600", egui_phosphor::regular::FILE);
+    let mut counted = Vec::new();
+    for width in (crate::ui::workspace_view::MIN_PANEL as usize..700).step_by(20) {
+        screen.size.x = width as f32;
+        screen.frame(vec![]);
+        let texts = screen.frame(vec![]);
+        let buttons = JUMPS.map(|(command, ..)| screen.jump_button(tab, command).unwrap());
+        let [bottom, top] = buttons;
+        assert!(top.right() <= bottom.left() && bottom.right() <= width as f32);
+        let before = ["filter", "f_expand", "f_types", "f_folders", "f_files"];
+        for name in before {
+            let other = screen.ctx.read_response(egui::Id::new((name, tab)));
+            let end = other.map_or(0., |other| other.rect.right());
+            assert!(end <= top.left(), "{name} at {width}: {end} {top:?}");
+        }
+        let shown = texts.iter().find(|(text, _)| *text == count);
+        assert!(shown.is_none_or(|(_, at)| at.x < top.left()), "{width}");
+        counted.push(shown.is_some());
+    }
+    assert!(!counted[0] && counted[counted.len() - 1]);
+}

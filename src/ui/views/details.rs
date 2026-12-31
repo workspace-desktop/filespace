@@ -361,7 +361,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let alternating = sh.cfg.alternating_rows;
 
     // ------------------------------------------------------------- body
-    egui::ScrollArea::vertical()
+    let area = egui::ScrollArea::vertical()
         .id_salt(("details", tab.id))
         .auto_shrink([false, false])
         // (or egui would still scroll to where it was after its place has changed)
@@ -386,6 +386,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 }
             };
             scroll_to_cursor(ui, tab, &items, origin, &|k| rect_of_row(item_row_of(k)));
+            jump(ui, tab, ui.min_rect(), 1);
 
             let first = ((vp.min.y / row_h).floor().max(0.0) as usize).min(n_rows);
             let last = ((vp.max.y / row_h).ceil().max(0.0) as usize).min(n_rows);
@@ -654,6 +655,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             band_update(ui, tab, &items, origin, clip, theme, &hit);
             drag_autoscroll(ui, env, clip);
         });
+    note_scroll(tab, &area, 1);
 }
 
 /// Single-line elided job.

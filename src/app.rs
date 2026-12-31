@@ -15,7 +15,7 @@ use crate::model::{GroupBy, Mount, ScanState, SortKey, ViewMode};
 use crate::ui::dialogs::{Dialog, PromptKind};
 use crate::ui::inspector::InspectorState;
 use crate::ui::{self, Popup, Shared, Theme};
-use crate::workspace::{Axis, Destination, Field, PanelId, Tab, TabId, Workspace};
+use crate::workspace::{Axis, Destination, Edge, Field, PanelId, Tab, TabId, Workspace};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -919,6 +919,8 @@ impl FilespaceApp {
                     self.ws.tab_mut().type_in(Field::Path);
                 } else { self.popup = Some(Popup::GoTo(ui::goto::GoToState::new(self.current_dir()))); }
             },
+            JumpToTop => self.ws.tab_mut().jump_to(Edge::Top),
+            JumpToBottom => self.ws.tab_mut().jump_to(Edge::Bottom),
             OpenItem => {
                 let targets = self.targets();
                 let alone = targets.len() == 1;
@@ -3700,6 +3702,7 @@ impl eframe::App for FilespaceApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         ui::chrome::release_after_grab(ctx, raw_input);
         crate::window::return_keys(raw_input);
+        ui::views::end_wheel_turn(ctx, raw_input);
         if let Some(dnd) = &self.native_dnd {
             dnd.inject(ctx, raw_input);
         }

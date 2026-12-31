@@ -29,6 +29,8 @@ commands! {
     GoUp => ("Navigation", "Up", "Go to the parent folder", ["Alt+Up"]),
     GoHome => ("Navigation", "Home Folder", "Go to your home folder", ["Alt+Home"]),
     GoTo => ("Navigation", "GoTo", "Edit the location, or open GoTo if enabled in settings", ["Ctrl+L", "Alt+D", "Ctrl+P"]),
+    JumpToTop => ("Navigation", "Jump To Top", "Go to the top of the folder (Home also selects the first item)", ["Alt+Shift+Up"]),
+    JumpToBottom => ("Navigation", "Jump To Bottom", "Go to the bottom of the folder (End also selects the last item)", ["Alt+Shift+Down"]),
     OpenItem => ("Navigation", "Open", "Open the selected items (enter folders, launch files)", ["Enter"]),
     OpenInNewTab => ("Navigation", "Open In New Tab", "Open the selected folder in a new tab", ["Ctrl+Enter"]),
     OpenInSplitRight => ("Navigation", "Open In Right Split", "Open the selected folder in a new panel to the right", []),

@@ -635,6 +635,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Layout,
+            "Jump buttons",
+            "Show two buttons below the files that jump to the top and the bottom of a long folder",
+            Kind::Bool(|c| c.show_jump_buttons, |c, v| c.show_jump_buttons = v),
+        ),
+        s(
+            Layout,
             "Sidebar width",
             "Default width of the Quick Access sidebar",
             Kind::Slider {

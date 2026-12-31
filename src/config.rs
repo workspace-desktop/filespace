@@ -261,6 +261,8 @@ pub struct Config {
     /// "Display newly opened folders as": keep the current view or always use one mode.
     pub new_folder_view: NewFolderView,
     // layout
+    /// Buttons below the files that jump to the top and the bottom.
+    pub show_jump_buttons: bool,
     pub show_sidebar: bool,
     /// Places hidden by the user; paths also identify virtual Recent/Starred entries.
     #[serde(with = "path_text::list")]
@@ -354,6 +356,7 @@ impl Default for Config {
             preload_folder_previews: true,
             default_view: ViewPrefs::default(),
             new_folder_view: NewFolderView::KeepCurrent,
+            show_jump_buttons: true,
             show_sidebar: true,
             hidden_places: Vec::new(),
             sidebar_width: 200.0,
