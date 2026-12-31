@@ -1536,8 +1536,7 @@ pub(crate) fn segmented(
             vec2(w, h - 6.0),
         );
         let reason = disabled.get(i).and_then(Option::as_ref);
-        // (a group that is switched off as a whole keeps its look)
-        let enabled = reason.is_none() || !ui.is_enabled();
+        let enabled = reason.is_none();
         let resp = ui.interact(
             r,
             id.with(i),
@@ -1549,7 +1548,6 @@ pub(crate) fn segmented(
         );
         let sel = selected == Some(i);
         resp.widget_info(|| {
-            let enabled = reason.is_none();
             egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, sel, *label)
         });
         let mut about = reason.cloned().unwrap_or_default();
@@ -1696,20 +1694,18 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     if tab.prefs.mode == ViewMode::Grid {
         section_label(ui, theme, "Icon layout");
         let reason = crate::fs::arrangements::unavailable(tab).map(str::to_owned);
-        let r = ui.add_enabled_ui(reason.is_none(), |ui| {
-            segmented(
-                ui,
-                theme,
-                Id::new(("icon_layout", tid)),
-                &[("", "Flowing"), ("", "Free placement")],
-                Some(usize::from(tab.prefs.free_placement)),
-                false,
-                &[reason.clone(), reason],
-            )
-        });
-        if r.inner
-            .is_some_and(|i| (i == 1) != tab.prefs.free_placement)
-        {
+        // (where icons can't be placed, they flow, also if the folder has the other layout)
+        let (free, available) = (tab.free_active(), reason.is_none());
+        let picked = segmented(
+            ui,
+            theme,
+            Id::new(("icon_layout", tid)),
+            &[("", "Flowing"), ("", "Free placement")],
+            Some(usize::from(free)),
+            false,
+            &[None, reason],
+        );
+        if available && picked.is_some_and(|i| (i == 1) != free) {
             sh.run(CommandId::FreePlacement);
         }
         if tab.free_active() {

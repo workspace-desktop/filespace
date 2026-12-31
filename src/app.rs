@@ -84,6 +84,8 @@ pub struct FilespaceApp {
     drop_menu: Option<DropMenu>,
     /// Further drop menus waiting (drops from other apps can arrive while one is open).
     queued_menus: std::collections::VecDeque<DropMenu>,
+    /// When the last one was answered (in egui's time).
+    drop_answered: f64,
     /// Target of a native drop released while its uri list is still being read.
     pending_drops: Vec<PendingDrop>,
     landing_jobs: std::collections::HashMap<JobId, DropPlacement>,
@@ -255,6 +257,7 @@ impl FilespaceApp {
             prompts: Default::default(),
             drop_menu: None,
             queued_menus: Default::default(),
+            drop_answered: f64::NEG_INFINITY,
             pending_drops: Vec::new(),
             landing_jobs: Default::default(),
             actions: Vec::new(),
@@ -1983,12 +1986,18 @@ impl FilespaceApp {
                 let pos = pos
                     .or_else(|| ctx.pointer_latest_pos())
                     .unwrap_or_else(|| ctx.content_rect().center());
+                let since = ctx.input(|i| i.time) - self.drop_answered;
                 let menu = DropMenu {
+                    id: crate::workspace::next_id(),
                     placement,
                     sources: SelectedSources::capture(sources),
                     dest_dir,
                     pos,
                     offer,
+                    follows: since < DropMenu::unread_for(ctx),
+                    shown: (None, None),
+                    ready: None,
+                    pressed: vec![],
                 };
                 if self.drop_menu.is_some() {
                     self.queued_menus.push_back(menu);
@@ -3200,7 +3209,62 @@ impl FilespaceApp {
     fn draw_drop_menu(&mut self, ctx: &egui::Context) {
         use ui::menu::{self, Row};
         use ui::views::DropOp;
-        let Some(m) = &self.drop_menu else { return };
+        let Some(m) = &mut self.drop_menu else { return };
+        let (id, now) = (egui::Id::new("drop-menu"), ctx.input(|i| i.time));
+        // (the very first one is drawn for a frame only to measure it, and nobody sees that)
+        if egui::AreaState::load(ctx, id).is_some() && now > *m.shown.0.get_or_insert(now) {
+            m.shown.1.get_or_insert(now);
+        }
+        // If files are dropped twice, the second menu comes right after an answer to the first. What is left of
+        // that (half of a double click, a button or a key that is still down) is not for this one.
+        let wait = if m.follows {
+            DropMenu::unread_for(ctx)
+        } else {
+            0.0
+        };
+        let left = m.shown.1.map_or(0.0, |shown| shown + wait - now);
+        let is_ready = m.shown.1.is_some() && left <= 0.0;
+        if is_ready {
+            m.ready.get_or_insert(now);
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64(left.max(0.0)));
+        }
+        // (what comes with the first frame of that has happened before it)
+        let read = m.ready.is_some_and(|ready| now > ready);
+        let clicked = ctx.input_mut(|i| {
+            use egui::{Event, Key};
+            i.events.retain(|e| {
+                let Event::Key { key, repeat, .. } = e else {
+                    return true;
+                };
+                !(*repeat && [Key::Escape, Key::Enter, Key::Space].contains(key))
+            });
+            let mut clicked = vec![];
+            for event in &i.events {
+                let Event::PointerButton {
+                    button, pressed, ..
+                } = event
+                else {
+                    continue;
+                };
+                let before = m.pressed.len();
+                m.pressed.retain(|b| b != button);
+                if *pressed && read {
+                    m.pressed.push(*button);
+                } else if !pressed && m.pressed.len() < before {
+                    clicked.push(*button);
+                }
+            }
+            clicked
+        });
+        let answers = |row: egui::Response| {
+            let by = egui::PointerButton::Primary;
+            let counts = match row.clicked_by(by) {
+                true => clicked.contains(&by),
+                false => read,
+            };
+            row.clicked() && counts
+        };
         let t = &self.theme;
         let mut pick: Option<Option<DropOp>> = None;
         let sources = m.sources.paths();
@@ -3218,79 +3282,87 @@ impl FilespaceApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| m.dest_dir.display().to_string());
-        let menu = egui::Area::new(egui::Id::new("drop-menu"))
+        let menu = egui::Area::new(id)
             .order(egui::Order::Foreground)
             // the pointer rests on the menu's title, so whatever was under it loses hover
             // (no tooltip on top of the menu) and the first item is right below it
             .fixed_pos(m.pos - egui::vec2(16.0, 12.0))
             .constrain(true);
+        // (a click beside it puts the window behind it in front, which would then take the next one)
+        ctx.move_to_top(menu.layer());
         ctx.memory_mut(|m| m.set_modal_layer(menu.layer()));
         let area = menu.show(ctx, |ui| {
             menu::style(ui.style_mut());
             egui::Frame::menu(ui.style()).show(ui, |ui| {
-                ui.set_width(220.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("{what} → {into}"))
-                            .small()
-                            .color(t.text_dim),
-                    )
-                    .truncate(),
-                );
-                // where the files come from (drops from other apps name arbitrary paths)
-                let from = match sources.first().and_then(|p| p.parent()) {
-                    Some(dir) if sources.iter().all(|p| p.parent() == Some(dir)) => tilde(dir),
-                    _ => "several folders".into(),
-                };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("from {from}"))
-                            .small()
-                            .color(t.text_dim),
-                    )
-                    .truncate()
-                    // (the list has the whole paths)
-                    .show_tooltip_when_elided(false),
-                )
-                .on_hover_ui(|ui| {
-                    const SHOWN: usize = 12;
-                    for p in sources.iter().take(SHOWN) {
-                        ui.label(p.display().to_string());
-                    }
-                    if sources.len() > SHOWN {
-                        ui.label(
-                            egui::RichText::new(format!("and {} more", sources.len() - SHOWN))
+                // (a press or the focus on a row of the one before isn't for this one)
+                ui.push_id(m.id, |ui| {
+                    ui.set_width(220.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{what} → {into}"))
+                                .small()
                                 .color(t.text_dim),
-                        );
+                        )
+                        .truncate(),
+                    );
+                    // where the files come from (drops from other apps name arbitrary paths)
+                    let from = match sources.first().and_then(|p| p.parent()) {
+                        Some(dir) if sources.iter().all(|p| p.parent() == Some(dir)) => tilde(dir),
+                        _ => "several folders".into(),
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("from {from}"))
+                                .small()
+                                .color(t.text_dim),
+                        )
+                        .truncate()
+                        // (the list has the whole paths)
+                        .show_tooltip_when_elided(false),
+                    )
+                    .on_hover_ui(|ui| {
+                        const SHOWN: usize = 12;
+                        for p in sources.iter().take(SHOWN) {
+                            ui.label(p.display().to_string());
+                        }
+                        if sources.len() > SHOWN {
+                            ui.label(
+                                egui::RichText::new(format!("and {} more", sources.len() - SHOWN))
+                                    .color(t.text_dim),
+                            );
+                        }
+                    });
+                    ui.add_space(2.0);
+                    if m.follows && !is_ready {
+                        ui.disable();
+                    }
+                    for (op, icon, text) in [
+                        (
+                            DropOp::Move,
+                            egui_phosphor::regular::ARROW_SQUARE_IN,
+                            "Move Here",
+                        ),
+                        (DropOp::Copy, egui_phosphor::regular::COPY, "Copy Here"),
+                        (DropOp::Link, egui_phosphor::regular::LINK, "Link Here"),
+                    ] {
+                        if answers(ui.add(Row::new(icon, text))) {
+                            pick = Some(Some(op));
+                        }
+                    }
+                    menu::separator(ui);
+                    let cancel = Row::new(egui_phosphor::regular::X, "Cancel");
+                    if answers(ui.add(cancel)) {
+                        pick = Some(None);
                     }
                 });
-                ui.add_space(2.0);
-                for (op, icon, text) in [
-                    (
-                        DropOp::Move,
-                        egui_phosphor::regular::ARROW_SQUARE_IN,
-                        "Move Here",
-                    ),
-                    (DropOp::Copy, egui_phosphor::regular::COPY, "Copy Here"),
-                    (DropOp::Link, egui_phosphor::regular::LINK, "Link Here"),
-                ] {
-                    if ui.add(Row::new(icon, text)).clicked() {
-                        pick = Some(Some(op));
-                    }
-                }
-                menu::separator(ui);
-                if ui
-                    .add(Row::new(egui_phosphor::regular::X, "Cancel"))
-                    .clicked()
-                {
-                    pick = Some(None);
-                }
             });
         });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || area.response.clicked_elsewhere() {
+        let escape = read && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escape || !clicked.is_empty() && area.response.clicked_elsewhere() {
             pick.get_or_insert(None);
         }
         if let Some(op) = pick {
+            self.drop_answered = now;
             self.close_drop_menu(op);
         }
     }
@@ -3309,6 +3381,9 @@ impl FilespaceApp {
             return;
         };
         self.drop_menu = self.queued_menus.pop_front();
+        if let Some(next) = &mut self.drop_menu {
+            next.follows = true;
+        }
         if let Some(op) = op {
             let dest_dir = m.dest_dir;
             let job = self.ops.submit_selected(m.sources, |sources| match op {
@@ -3684,12 +3759,30 @@ struct PendingDrop {
 
 /// Pending drop waiting for the user to pick Move / Copy / Link.
 struct DropMenu {
+    id: u64,
     placement: Option<DropPlacement>,
     sources: SelectedSources,
     dest_dir: PathBuf,
     pos: egui::Pos2,
     /// Negotiated Copy offer awaiting the user's choice.
     offer: Option<crate::native_dnd::DropOffer>,
+    /// When the first frame with it began, and the one after that. By then, it is on the screen.
+    shown: (Option<f64>, Option<f64>),
+    /// It came up right after an answer to another one.
+    follows: bool,
+    /// The first frame in which it could be answered.
+    ready: Option<f64>,
+    /// The buttons that went down since then, and are still down.
+    pressed: Vec<egui::PointerButton>,
+}
+
+impl DropMenu {
+    /// How long nobody has read one that came up under their hand: at least until the second half of a double
+    /// click is over.
+    fn unread_for(ctx: &egui::Context) -> f64 {
+        ctx.options(|o| o.input_options.max_double_click_delay)
+            .max(0.5)
+    }
 }
 
 /// Logs slow frames (> 8 ms) when FILESPACE_TIMING is set.

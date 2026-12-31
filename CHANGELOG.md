@@ -3,6 +3,21 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Changed
+
+- "Free placement" is gray where it can't be used, such as in a folder with more than 20,000
+  files, and its tooltip says why.
+- Menu items that are on only have a check mark, and no colored background it was hard to see on.
+
+### Fixed
+
+- If files were dropped twice, a double click or a held key could answer the menu for the
+  second drop before it was read.
+- The sidebar has plain icons again with icon themes that only change the color of the folders,
+  such as the one of Linux Mint.
+
 ## 1 Alpha (1-alpha) - 2026-12-30
 
 The first version for everybody.

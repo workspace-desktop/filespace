@@ -21,6 +21,7 @@ struct Window {
     whole: Vec<(String, Rect)>,
     /// Where each text is that is only an icon.
     icons: Vec<(String, Pos2)>,
+    colors: HashMap<String, egui::Color32>,
 }
 
 /// The tooltips of each item.
@@ -53,6 +54,7 @@ impl Window {
         let mut frame = eframe::Frame::_new_kittest();
         let mut tips = Tips::new();
         let (mut cut, mut whole, mut icons) = (vec![], vec![], vec![]);
+        let mut colors = HashMap::new();
         let app = &mut self.app;
         let mut output = self.ctx.run_ui(input, |ui| {
             eframe::App::ui(app, ui, &mut frame);
@@ -83,7 +85,7 @@ impl Window {
                 });
                 tips.insert(id, texts.collect());
             }
-            (cut, whole, icons) = Default::default();
+            (cut, whole, icons, colors) = Default::default();
             let layers: Vec<_> = ctx.memory(|memory| memory.layer_ids().collect());
             for layer in layers {
                 if !is_in_front(app, &ctx, layer) {
@@ -91,6 +93,9 @@ impl Window {
                 }
                 texts_of(layer, &mut |text, clip| {
                     let all = text.galley.text();
+                    if let Some(part) = text.galley.job.sections.first() {
+                        colors.insert(all.to_owned(), part.format.color);
+                    }
                     let at = text.galley.rect.translate(text.pos.to_vec2());
                     let at = at.intersect(clip);
                     // (others are that way, such as "Filter…")
@@ -111,6 +116,7 @@ impl Window {
         });
         output.textures_delta.clear();
         (self.cut, self.whole, self.icons) = (cut, whole, icons);
+        self.colors = colors;
         tips
     }
 
@@ -343,6 +349,7 @@ fn everything_has_one_tooltip_that_says_all() {
         cut: vec![],
         whole: vec![],
         icons: vec![],
+        colors: HashMap::new(),
     };
     for mode in [
         ViewMode::List,
@@ -381,13 +388,16 @@ fn everything_has_one_tooltip_that_says_all() {
     window.app.apply_config(&ctx);
     window.press("View and sort options");
     window.check_with("view", "Same");
+    assert_eq!(window.colors["Free placement"], window.colors["Date"]);
     window.app.ws.tab_mut().query.show_folders = false;
     window.check_with("view without folders", "Same");
+    // (what can't be chosen looks like that)
+    assert_ne!(window.colors["Free placement"], window.colors["Date"]);
     let why = crate::fs::arrangements::unavailable(window.app.ws.tab()).unwrap();
     let all = window.all();
-    // (both buttons of "Icon layout", and "Manual")
+    // ("Free placement" and "Manual")
     let are_off = all.values().filter(|tips| tips[0].contains(why));
-    assert_eq!(are_off.count(), 3, "{all:?}");
+    assert_eq!(are_off.count(), 2, "{all:?}");
     let manual = window.whole.iter().find(|(text, _)| text == "Manual");
     let at = manual.unwrap().1.center();
     assert_eq!(window.rest(at), [why]);

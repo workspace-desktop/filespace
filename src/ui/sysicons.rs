@@ -210,6 +210,17 @@ impl ThemeIndex {
             .find_map(|n| self.pixmaps.get(n.as_ref()).cloned())
     }
 
+    /// First of the symbolic `names` found in any theme, or else the colored icon of the same name.
+    /// (Some themes only have folders in another color, and inherit the symbolic ones.)
+    fn lookup_symbolic(&self, names: &[&str], size: u32, scale: u32) -> Option<Arc<Path>> {
+        let colored: Vec<_> = names
+            .iter()
+            .filter_map(|n| n.strip_suffix("-symbolic"))
+            .collect();
+        self.lookup_first(names, size, scale)
+            .or_else(|| self.lookup_first(&colored, size, scale))
+    }
+
     /// Names of the themes searched, in order.
     #[allow(dead_code)]
     pub fn chain(&self) -> Vec<&str> {
@@ -1040,7 +1051,9 @@ impl SystemIcons {
             None
         };
         let key = entry_key(entry, &self.mime, special, remote);
-        self.resolve_and_load(&key, px, |db| names_for_key(&key, db))
+        self.resolve_and_load(&key, px, |index, db, size, scale| {
+            index.lookup_first(&names_for_key(&key, db), size, scale)
+        })
     }
 
     /// One of Filespace's own icons. Drawn at once: each is one small SVG. Only when many large
@@ -1080,16 +1093,8 @@ impl SystemIcons {
     pub fn named_icon(&mut self, names: &[&str], px: f32) -> Option<SysIcon> {
         self.index.as_ref()?;
         let key = format!("@{}", names.join("|"));
-        self.resolve_and_load(&key, px, |_| {
-            let mut v: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-            for n in names {
-                if let Some(r) = n.strip_suffix("-symbolic")
-                    && !v.iter().any(|x| x == r)
-                {
-                    v.push(r.to_string());
-                }
-            }
-            v
+        self.resolve_and_load(&key, px, |index, _, size, scale| {
+            index.lookup_symbolic(names, size, scale)
         })
     }
 
@@ -1097,7 +1102,7 @@ impl SystemIcons {
         &mut self,
         key: &str,
         px: f32,
-        names: impl FnOnce(&MimeDb) -> Vec<String>,
+        lookup: impl FnOnce(&ThemeIndex, &MimeDb, u32, u32) -> Option<Arc<Path>>,
     ) -> Option<SysIcon> {
         let index = self.index.clone()?;
         let size = px.round().max(1.0) as u32;
@@ -1109,7 +1114,7 @@ impl SystemIcons {
                 if map.len() > 8192 {
                     map.clear();
                 }
-                let p = index.lookup_first(&names(&self.mime), size, scale);
+                let p = lookup(&index, &self.mime, size, scale);
                 map.insert(key.to_string(), p.clone());
                 p
             }
@@ -1418,6 +1423,29 @@ mod tests {
             file(&idx.lookup_first(&["text-x-rust", "nothing"], 32, 1)),
             "Legacy/32x32/mimetypes/text-x-rust.png"
         );
+        // a theme that only has folders in another color
+        let sand = sys.join("Sand");
+        std::fs::write(
+            sand.join("index.theme").tap_dir(),
+            "[Icon Theme]\nName=Sand\nInherits=Adw,hicolor\nDirectories=places/16\n[places/16]\nSize=16\nType=Fixed\n",
+        )
+        .unwrap();
+        touch(&sand.join("places/16/folder.png"));
+        touch(&sand.join("places/16/user-home.png"));
+        let sand = ThemeIndex::build_in("Sand", std::slice::from_ref(&sys), None);
+        for (names, found) in [
+            (
+                &["folder-symbolic"][..],
+                "Adw/symbolic/places/folder-symbolic.svg",
+            ),
+            (
+                &["folder-music-symbolic", "folder-symbolic"],
+                "Adw/symbolic/places/folder-symbolic.svg",
+            ),
+            (&["user-home-symbolic"], "Sand/places/16/user-home.png"),
+        ] {
+            assert_eq!(file(&sand.lookup_symbolic(names, 16, 1)), found);
+        }
         // missing theme falls back to an installed default (none here) -> hicolor
         let idx = ThemeIndex::build_in("NotInstalled", std::slice::from_ref(&sys), None);
         assert_eq!(idx.name, "hicolor");
