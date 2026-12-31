@@ -12,7 +12,10 @@ use crate::ui::{
     tips::{Tip, with_cut},
 };
 use crate::workspace::{Destination, Workspace};
-use egui::{Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{
+    Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, StrokeKind, WidgetInfo, WidgetType, pos2,
+    vec2,
+};
 use egui_phosphor::regular as ph;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,9 +26,6 @@ use std::time::{Duration, Instant};
 const MAX_RECENTS: usize = 8;
 
 pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
-    for msg in take_eject_messages() {
-        sh.act(Action::Toast(msg));
-    }
     let current = ws.tab().location.clone();
     let ctx = ui.ctx().clone();
     sh.assets.icons.set_palette(sh.theme.text, sh.theme.accent);
@@ -251,6 +251,9 @@ fn section(
     if resp.clicked() {
         ui.ctx().data_mut(|d| d.insert_persisted(id, !collapsed));
     }
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, title));
+    // (as text: AccessKit doesn't tell screen readers on Linux what is expanded)
+    describe(&resp, if collapsed { "Collapsed" } else { "Expanded" });
     resp.on_hover_cursor(CursorIcon::PointingHand);
     if !collapsed {
         body(ui, sh);
@@ -273,11 +276,26 @@ struct RowSpec {
     tip: String,
 }
 
+/// What a screen reader says after the name.
+fn describe(item: &egui::Response, text: &str) {
+    let say = |node: &mut egui::accesskit::Node| node.set_description(text);
+    item.ctx.accesskit_node_builder(item.id, say);
+}
+
+/// What a screen reader says for a row.
+fn name_row(row: &egui::Response, name: &str, active: bool) {
+    row.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, active, name));
+}
+
 fn row(ui: &mut egui::Ui, sh: &mut Shared, spec: &RowSpec, id: Id) -> egui::Response {
     let t = sh.theme;
     let h = sidebar_row_h(t);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let resp = ui.interact(rect, id, Sense::click());
+    name_row(&resp, &spec.label, spec.active);
+    if spec.dim {
+        describe(&resp, "Offline or missing");
+    }
     let drag_over = resp.dnd_hover_payload::<FileDrag>().is_some();
     paint_row_bg(ui, t, rect, resp.hovered(), spec.active, drag_over);
     let fg = if spec.active {
@@ -634,6 +652,12 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         }
     }
     let text_x = icon_x + fs * 1.1 + 12.0;
+    let label = if m.label.is_empty() {
+        display_name(&m.mount_point)
+    } else {
+        m.label.clone()
+    };
+    name_row(&resp, &label, active);
 
     // eject button on the right for removable media
     let mut right = rect.right() - 10.0;
@@ -657,17 +681,15 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
                 color,
             );
         }
-        let br = br.on_hover_text(if ejecting { "Ejecting…" } else { "Eject" });
+        let name = if ejecting { "Ejecting…" } else { "Eject" };
+        br.widget_info(|| WidgetInfo::labeled(WidgetType::Button, !ejecting, name));
+        describe(&br, &label);
+        let br = br.on_hover_text(name);
         if br.clicked() && !ejecting {
             start_eject(ui.ctx().clone(), m.clone());
         }
         right = b.left() - 4.0;
     }
-    let label = if m.label.is_empty() {
-        display_name(&m.mount_point)
-    } else {
-        m.label.clone()
-    };
     let g = elided(ui, &label, FontId::proportional(fs), fg, right - text_x);
     let is_cut = g.elided;
     ui.painter()
@@ -1004,7 +1026,8 @@ fn is_ejecting(mp: &Path) -> bool {
     with_eject(|s| s.busy.contains(mp))
 }
 
-fn take_eject_messages() -> Vec<String> {
+/// What to tell about the drives that were ejected since the last time.
+pub fn take_eject_messages() -> Vec<String> {
     with_eject(|s| std::mem::take(&mut s.messages))
 }
 
@@ -1063,9 +1086,11 @@ mod tests {
         assert_eq!(display_name(Path::new("/")), "/");
     }
 
-    /// Draw the row of the drive `m` at `time`. Returns the letters and lines that are not
-    /// text, and after how long the next frame is due.
-    fn draw_drive(ctx: &egui::Context, m: &Mount, time: f64) -> (String, Vec<Lines>, Duration) {
+    fn draw(
+        ctx: &egui::Context,
+        time: f64,
+        mut add: impl FnMut(&mut egui::Ui, &mut Shared),
+    ) -> egui::FullOutput {
         let cfg = crate::config::Config::default();
         let theme = crate::ui::theme::apply(ctx, &cfg, &Default::default());
         let input = egui::RawInput {
@@ -1089,9 +1114,16 @@ mod tests {
                 open_popup: &mut None,
                 focused_panel: crate::workspace::PanelId(1),
             };
-            drive_row(ui, &mut sh, m, false);
+            add(ui, &mut sh);
         });
         out.textures_delta.clear();
+        out
+    }
+
+    /// Draw the row of the drive `m` at `time`. Returns the letters and lines that are not
+    /// text, and after how long the next frame is due.
+    fn draw_drive(ctx: &egui::Context, m: &Mount, time: f64) -> (String, Vec<Lines>, Duration) {
+        let out = draw(ctx, time, |ui, sh| drive_row(ui, sh, m, false));
         let (mut text, mut lines) = (String::new(), vec![]);
         for shape in out.shapes {
             match shape.shape {
@@ -1106,21 +1138,87 @@ mod tests {
 
     type Lines = Vec<egui::Pos2>;
 
-    #[test]
-    fn the_ring_turns_while_a_drive_is_ejected() {
-        let ctx = egui::Context::default();
-        crate::ui::install_fonts(&ctx);
-        // (or a thread would read them, and then ask for a frame)
-        crate::ui::theme::all_schemes();
-        let m = Mount {
-            mount_point: "/filespace-test/turning-ring".into(),
+    fn stick(mount_point: &str) -> Mount {
+        Mount {
+            mount_point: mount_point.into(),
             device: "/dev/none".into(),
             fs_type: "ext4".into(),
             label: "Stick".into(),
             total: 100,
             free: 50,
             removable: true,
+        }
+    }
+
+    #[test]
+    fn a_screen_reader_knows_what_is_there() {
+        use egui::accesskit::{Role, Toggled};
+
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let m = stick("/filespace-test/screen-reader");
+        let place = |label: &str, active, dim| RowSpec {
+            icon: ph::FOLDER,
+            sys: &[],
+            icon_color: Color32::WHITE,
+            label: label.into(),
+            active,
+            dim,
+            warn: false,
+            link: false,
+            tip: String::new(),
         };
+        let places = [place("Home", true, false), place("Old", false, true)];
+        // the name, what is said after it, and whether it is selected
+        let said = || {
+            let out = draw(&ctx, 1., |ui, sh| {
+                section(ui, sh, "screen-reader-test", "Drives", |ui, sh| {
+                    for place in &places {
+                        row(ui, sh, place, Id::new(&place.label));
+                    }
+                    drive_row(ui, sh, &m, false);
+                });
+            });
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let buttons = tree.nodes.iter().filter(|(_, n)| n.role() == Role::Button);
+            let said = buttons.map(|(_, node)| {
+                let texts = [node.label(), node.description()].map(|text| text.unwrap_or("none"));
+                (texts.join(", "), node.toggled())
+            });
+            let mut said: Vec<_> = said.collect();
+            said.sort_by(|a, b| a.0.cmp(&b.0));
+            said
+        };
+        let (on, off) = (Some(Toggled::True), Some(Toggled::False));
+        let with = |heading: &str, eject: &str| {
+            let rows = [
+                (heading, None),
+                (eject, None),
+                ("Home, none", on),
+                ("Old, Offline or missing", off),
+                ("Stick, none", off),
+            ];
+            rows.map(|(texts, selected)| (texts.to_owned(), selected))
+        };
+        assert_eq!(said(), with("Drives, Expanded", "Eject, Stick"));
+        with_eject(|s| s.busy.insert(m.mount_point.clone()));
+        let busy = said();
+        with_eject(|s| s.busy.remove(&m.mount_point));
+        assert_eq!(busy, with("Drives, Expanded", "Ejecting…, Stick"));
+
+        let id = Id::new(("qa-section", "screen-reader-test"));
+        ctx.data_mut(|d| d.insert_persisted(id, true));
+        assert_eq!(said(), [("Drives, Collapsed".to_owned(), None)]);
+    }
+
+    #[test]
+    fn the_ring_turns_while_a_drive_is_ejected() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        // (or a thread would read them, and then ask for a frame)
+        crate::ui::theme::all_schemes();
+        let m = stick("/filespace-test/turning-ring");
         // (the first frames ask for another one in any case)
         for _ in 0..5 {
             draw_drive(&ctx, &m, 1.);

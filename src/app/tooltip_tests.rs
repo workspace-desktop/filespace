@@ -43,6 +43,19 @@ fn is_in_front(app: &FilespaceApp, ctx: &egui::Context, layer: egui::LayerId) ->
 }
 
 impl Window {
+    fn new(ctx: &egui::Context, app: FilespaceApp) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            app,
+            time: 0.,
+            width: 1200.,
+            cut: vec![],
+            whole: vec![],
+            icons: vec![],
+            colors: HashMap::new(),
+        }
+    }
+
     fn frame(&mut self, by: f64, event: Option<Event>) -> Tips {
         self.time += by;
         let input = egui::RawInput {
@@ -341,16 +354,7 @@ fn everything_has_one_tooltip_that_says_all() {
         path: dir.join("mark"),
         label: Some(format!("Mark: {OTHER}")),
     }];
-    let mut window = Window {
-        ctx: ctx.clone(),
-        app,
-        time: 0.,
-        width: 1200.,
-        cut: vec![],
-        whole: vec![],
-        icons: vec![],
-        colors: HashMap::new(),
-    };
+    let mut window = Window::new(&ctx, app);
     for mode in [
         ViewMode::List,
         ViewMode::Grid,
@@ -545,4 +549,58 @@ fn everything_has_one_tooltip_that_says_all() {
         window.check(&format!("copy from {from}"));
         assert!(!window.app.ops.jobs().is_empty());
     }
+}
+
+/// The message after a drive was ejected doesn't wait for the sidebar.
+#[test]
+fn a_hidden_sidebar_says_what_became_of_a_drive() {
+    const PROFILE: &str = "FILESPACE_TEST_EJECT_HIDDEN";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::tooltip_tests::a_hidden_sidebar_says_what_became_of_a_drive",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
+            // (so there is no program that could eject anything)
+            .env("PATH", tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let ctx = egui::Context::default();
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(profile.clone()), false);
+    crate::ui::install_fonts(&ctx);
+    app.apply_config(&ctx);
+    app.mounts_refreshed = Some(Instant::now() + Duration::from_secs(3600));
+    app.mounts_cache = vec![Mount {
+        mount_point: profile.join("stick"),
+        device: "none".into(),
+        fs_type: "ext4".into(),
+        label: "Stick".into(),
+        total: 100,
+        free: 50,
+        removable: true,
+    }];
+    let mut window = Window::new(&ctx, app);
+    window.frame(0.05, None);
+    window.press("Eject");
+    window.app.cfg.show_sidebar = false;
+    let start = Instant::now();
+    while window.app.toasts.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(60), "no message");
+        std::thread::sleep(Duration::from_millis(5));
+        window.frame(0.05, None);
+    }
+    let said = &window.app.toasts[0].text;
+    assert!(said.starts_with("Could not eject Stick: "), "{said}");
 }
