@@ -173,6 +173,8 @@ struct Menu {
     configured: Rect,
     /// Until then, it must not show anything.
     is_ready: bool,
+    /// Where it is to go once it shows something. (It can't be moved before that.)
+    moves_to: Option<Place>,
     margin: f32,
     buffers: Vec<Buffer>,
 }
@@ -290,11 +292,10 @@ impl State {
                 passive,
             } => self.open(key, parent, place, passive),
             Command::Move(key, place) => {
-                if let Some(menu) = self.menus.iter().find(|menu| menu.key == key) {
-                    let positioner = self.positioner(place, menu.origin);
-                    menu.popup.reposition(&positioner, 0);
-                    positioner.destroy();
+                if let Some(menu) = self.menus.iter_mut().find(|menu| menu.key == key) {
+                    menu.moves_to = Some(place);
                 }
+                self.reposition(key);
             }
             Command::Paint(key, picture) => {
                 if let Some(menu) = self.menus.iter_mut().find(|menu| menu.key == key)
@@ -302,6 +303,7 @@ impl State {
                 {
                     menu.paint(&picture, &self.compositor, &self.shm, &self.queue)?;
                 }
+                self.reposition(key);
             }
             Command::Close(key) => {
                 if let Some(at) = self.menus.iter().position(|menu| menu.key == key) {
@@ -343,9 +345,22 @@ impl State {
             passive,
             configured: Rect::ZERO,
             is_ready: false,
+            moves_to: None,
             margin: 0.0,
             buffers: Vec::new(),
         });
+    }
+
+    fn reposition(&mut self, key: Key) {
+        let is_shown = |menu: &&mut Menu| menu.key == key && !menu.buffers.is_empty();
+        if let Some(menu) = self.menus.iter_mut().find(is_shown)
+            && let Some(place) = menu.moves_to.take()
+        {
+            let (popup, origin) = (menu.popup.clone(), menu.origin);
+            let positioner = self.positioner(place, origin);
+            popup.reposition(&positioner, 0);
+            positioner.destroy();
+        }
     }
 
     fn positioner(&self, place: Place, origin: Vec2) -> XdgPositioner {
