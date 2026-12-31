@@ -28,7 +28,8 @@ use crate::ui::{
 };
 use crate::workspace::{Destination, Workspace};
 use egui::{
-    Color32, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
+    Color32, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2,
+    scroll_area::ScrollBarVisibility, vec2,
 };
 use egui_phosphor::regular as ph;
 use std::collections::HashMap;
@@ -2649,6 +2650,18 @@ fn message(ui: &mut egui::Ui, t: &Theme, rect: Rect, icon: &str, text: &str) {
         .galley(pos2(c.x - g.size().x / 2.0, c.y + 8.0), g, t.text_dim);
 }
 
+/// The bars of an area that scrolls both ways and has `all` in it. Each takes room from the other direction, which can make
+/// that one necessary too. (egui doesn't see that, and the last line would be out of view without a bar.)
+fn both_ways(ui: &egui::Ui, all: Vec2) -> ScrollBarVisibility {
+    let (room, bar) = (ui.available_size(), ui.spacing().scroll.allocated_width());
+    let over = |axis: usize, taken: f32| (room[axis] - taken).ceil() < all[axis];
+    if (over(0, 0.0) && over(1, bar)) || (over(1, 0.0) && over(0, bar)) {
+        ScrollBarVisibility::AlwaysVisible
+    } else {
+        ScrollBarVisibility::VisibleWhenNeeded
+    }
+}
+
 fn note(ui: &mut egui::Ui, t: &Theme, parts: &[String]) {
     let parts: Vec<&String> = parts.iter().filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
@@ -2726,8 +2739,10 @@ fn text_view(ui: &mut egui::Ui, sh: &Shared, doc: &TextDoc) {
     let line_no = t.text_dim.gamma_multiply(0.75);
 
     ui.spacing_mut().item_spacing.y = 0.0; // before the rows are counted
+    let bars = both_ways(ui, vec2(content_w, doc.lines.len() as f32 * row_h));
     let out = egui::ScrollArea::both()
         .id_salt("inspector-text")
+        .scroll_bar_visibility(bars)
         .auto_shrink([false, false])
         .show_rows(ui, row_h, doc.lines.len(), |ui, range| {
             let w = content_w.max(ui.available_width());
@@ -2801,8 +2816,10 @@ fn hex_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, lines: &[String], t
     let (row_h, char_w) = mono_metrics(ui, &font);
     let w = 80.0 * char_w + 16.0;
     ui.spacing_mut().item_spacing.y = 0.0; // before the rows are counted
+    let bars = both_ways(ui, vec2(w, lines.len() as f32 * row_h));
     egui::ScrollArea::both()
         .id_salt("inspector-hex")
+        .scroll_bar_visibility(bars)
         .auto_shrink([false, false])
         .show_rows(ui, row_h, lines.len(), |ui, range| {
             for i in range {
@@ -4520,6 +4537,42 @@ mod tests {
             assert!(lowest > 860.0, "the {what} ends at {lowest} of 900");
             let n = rows.len();
             assert!(n as f32 * row_h.get() > 840.0, "{what}: only {n} rows");
+        }
+    }
+
+    #[test]
+    fn the_bar_below_long_lines_hides_none_of_them() {
+        let line = |i| format!("{i:08x}  {}", "61 ".repeat(60));
+        let lines: Vec<String> = (0..20).map(line).collect();
+        let doc = decode_text(lines.join("\n").into_bytes(), false);
+        for what in ["inspector-text", "inspector-hex"] {
+            let mut shown = [false; 2];
+            for height in (320..400).step_by(4) {
+                let height = height as f32;
+                let bars = std::cell::Cell::new([false; 2]);
+                let texts = written(|ui, sh| {
+                    let area = Rect::from_min_size(Pos2::ZERO, vec2(300.0, height));
+                    let area = egui::UiBuilder::new().max_rect(area);
+                    ui.scope_builder(area, |ui| {
+                        let id = ui.make_persistent_id(egui::IdSalt::new(what));
+                        if what == "inspector-text" {
+                            text_view(ui, sh, &doc);
+                        } else {
+                            hex_view(ui, sh, Path::new("/demo"), &lines, 8000);
+                        }
+                        let bar = |axis: usize| ui.ctx().read_response(id.with(axis)).is_some();
+                        bars.set([0, 1].map(bar));
+                    });
+                });
+                let [below, beside] = bars.get();
+                assert!(below, "{what} {height}");
+                let rows = texts.iter().filter(|(text, _)| text.contains("61 61"));
+                let ends: Vec<f32> = rows.map(|(_, at)| at.bottom()).collect();
+                let all = ends.len() == 20 && ends[19] <= height - 12.0;
+                assert!(all || beside, "{what} {height}: {ends:?}");
+                shown[beside as usize] = true;
+            }
+            assert_eq!(shown, [true; 2], "{what}");
         }
     }
 

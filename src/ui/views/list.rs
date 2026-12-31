@@ -39,7 +39,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let last_col = n_cols.saturating_sub(1) as f32 * col_w;
     ui.scope(|ui| {
         ui.style_mut().always_scroll_the_only_direction = true;
-        let (files, area) = FileArea::new(ui, egui::ScrollArea::horizontal(), last_col, 0);
+        let area = egui::ScrollArea::horizontal();
+        let (files, area) = FileArea::new(ui, area, f32::INFINITY, last_col, 0);
         let area = area
             .id_salt(("list", tab.id))
             .auto_shrink([false, false])

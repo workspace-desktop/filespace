@@ -85,7 +85,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let alternating = sh.cfg.alternating_rows;
 
     let last_row = n.saturating_sub(1) as f32 * row_h;
-    let (files, area) = FileArea::new(ui, egui::ScrollArea::vertical(), last_row, 1);
+    let (files, area) = FileArea::new(ui, egui::ScrollArea::vertical(), f32::INFINITY, last_row, 1);
     let area = area
         .id_salt(("tree", tab.id))
         .auto_shrink([false, false])

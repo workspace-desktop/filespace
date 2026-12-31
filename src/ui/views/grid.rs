@@ -194,7 +194,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         .as_ref()
         .map_or(n_rows as f32, |idx| idx.extent.1 as f32 / UNIT as f32);
     let last_row = (rows - 1.0).max(0.0) * tile_h;
-    let (files, scroll) = FileArea::new(ui, scroll, last_row, 1);
+    let (files, scroll) = FileArea::new(ui, scroll, f32::INFINITY, last_row, 1);
     let area = scroll
         .auto_shrink([false, false])
         .animated(!tab.reveal)

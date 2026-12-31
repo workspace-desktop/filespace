@@ -2426,7 +2426,14 @@ fn every_view_jumps_to_the_top_and_the_bottom() {
                 }
                 match button {
                     Some(at) => screen.take(&click(at.center()), 0b111),
-                    None => screen.take(&[key(name, Modifiers::ALT | Modifiers::SHIFT)], 0),
+                    None => {
+                        let mut events = key(name, Modifiers::ALT | Modifiers::SHIFT);
+                        // (what comes after the keys gets a pass of its own, for which no time goes by)
+                        if n % 2 == 1 {
+                            events.push(Event::PointerMoved((SIZE / 2.2).to_pos2()));
+                        }
+                        screen.take(&[events], 0)
+                    }
                 };
                 // (egui needs two frames to get there, and draws the files there in the third)
                 for _ in 0..3 {
@@ -2575,6 +2582,48 @@ fn a_jump_in_a_small_panel_still_shows_the_last_file() {
     }
 }
 
+/// egui panics at a press beside a handle that is longer than its bar.
+#[test]
+fn a_press_at_the_bar_of_a_low_panel_is_fine() {
+    let Some(profile) = own_profile("a_press_at_the_bar_of_a_low_panel_is_fine") else {
+        return;
+    };
+    let (dir, files) = long_folder(&profile);
+    let mut screen = Screen::new(dir);
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    screen.app.cfg.show_sidebar = false;
+    screen.app.cfg.show_inspector = false;
+    screen.app.cfg.ui_font_follow_system = false;
+    let first = egui::Id::new(("row", screen.app.ws.tab().id, &files[0]));
+    use crate::model::ViewMode::{Columns, Details, Grid, Tree};
+    for (font, density) in [(9., 0), (9., 1), (13., 1)] {
+        screen.app.cfg.ui_font_size = font;
+        screen.app.cfg.density = density;
+        screen.app.apply_config(&screen.ctx.clone());
+        for mode in [Details, Grid, Tree, Columns] {
+            screen.app.ws.tab_mut().prefs.mode = mode;
+            screen.app.ws.tab_mut().visible_dirty = true;
+            let mut pressed = 0;
+            for height in 150..260 {
+                screen.size = vec2(600., height as f32);
+                screen.app.ws.tab_mut().jump_to(Edge::Top);
+                screen.frame(vec![]);
+                screen.frame(vec![]);
+                let Some(row) = screen.ctx.read_response(first) else {
+                    continue;
+                };
+                let end = match mode {
+                    Columns => row.rect.left() + 260.,
+                    _ => screen.size.x,
+                };
+                screen.take(&click(pos2(end - 5., row.rect.top() - 2.)), 0b111);
+                pressed += 1;
+            }
+            assert!(pressed > 50, "{mode:?} {font} {density}: {pressed}");
+        }
+    }
+}
+
 /// A turn of the wheel only ends if it is over the files that jump.
 #[test]
 fn a_jump_leaves_the_wheel_to_other_files() {
@@ -2695,6 +2744,22 @@ fn a_narrow_window_keeps_the_buttons_to_jump() {
         counted.push(shown.is_some());
     }
     assert!(!counted[0] && counted[counted.len() - 1]);
+    // Such a panel comes from several splits. The filter stays there.
+    for width in [60, 100, 121, 122] {
+        screen.size.x = width as f32;
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        let shown = JUMPS.map(|(command, ..)| screen.jump_button(tab, command).is_some());
+        assert_eq!(shown, [width >= 122; 2], "{width}");
+        let field = screen
+            .ctx
+            .read_response(egui::Id::new(("filter", tab)))
+            .unwrap();
+        assert!(
+            field.rect.width() > 5. && field.rect.right() <= width as f32,
+            "{width}: {field:?}"
+        );
+    }
 }
 
 /// It is wider than the bar, but beside the files, so a press is either for the one or for the other.

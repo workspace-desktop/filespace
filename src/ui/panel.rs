@@ -2248,10 +2248,15 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
     x
 }
 
+/// The least width of the filter field: its icon, and a letter or two.
+const MIN_FILTER: f32 = 40.0;
+
 /// The buttons that jump to the top and the bottom of the files, while there is anything to scroll. Returns where the room
 /// for the rest of the bar ends.
 fn jump_buttons(ui: &Ui, tab: &mut Tab, sh: &Shared, rect: Rect) -> f32 {
-    let Some(scrolled) = tab.scrolled.filter(|_| sh.cfg.show_jump_buttons) else {
+    // (after several splits, a panel has only room for the filter; the buttons and the gaps are 82 wide)
+    let shown = sh.cfg.show_jump_buttons && rect.width() >= 82.0 + MIN_FILTER;
+    let Some(scrolled) = tab.scrolled.filter(|_| shown) else {
         return rect.right();
     };
     let sideways = tab.prefs.mode == ViewMode::List && !tab.query.flatten;
@@ -2307,7 +2312,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     let end = jump_buttons(ui, tab, sh, rect);
     let box_w = (rect.width() * 0.36).clamp(120.0, 340.0);
     // (the narrowest panel has less room beside the buttons)
-    let box_w = box_w.min(end - rect.left() - 14.0);
+    let box_w = box_w.min(end - rect.left() - 14.0).max(MIN_FILTER);
     let fbox = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 14.0), vec2(box_w, 28.0));
     let fid = Id::new(("filter", tid));
     let has_focus = ui.ctx().memory(|m| m.has_focus(fid));

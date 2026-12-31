@@ -162,11 +162,10 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                 scroll = scroll.vertical_scroll_offset((top - view.y / 2.).max(0.));
                             }
                             let last_row = items.len().saturating_sub(1) as f32 * step;
-                            let (files, scroll) = FileArea::new(ui, scroll, last_row, 1);
+                            let (files, scroll) = FileArea::new(ui, scroll, view.y, last_row, 1);
                             let area = scroll
                                 .id_salt(("finder-column", tab.id, &column.path))
                                 .auto_shrink([false, false])
-                                .max_height(height - 35.)
                                 .show_rows(ui, row_h, items.len(), |ui, range| {
                                     // (beside the scroll bar)
                                     let width = ui.available_width().min(258.);

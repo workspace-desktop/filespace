@@ -1666,21 +1666,25 @@ pub struct FileArea {
 }
 
 impl FileArea {
-    /// Call right before `area` is shown in `ui`, and show the one that it returns. It scrolls along `axis`: 0 is sideways,
-    /// 1 up and down. The last line of files begins `last` after the first one.
+    /// Call right before `area` is shown in `ui`, and show the one that it returns. It is at most `height` high (don't limit
+    /// it anywhere else), and scrolls along `axis`: 0 is sideways, 1 up and down. The last line of files begins `last` after
+    /// the first one.
     pub fn new(
         ui: &mut Ui,
         area: egui::ScrollArea,
+        height: f32,
         last: f32,
         axis: usize,
     ) -> (Self, egui::ScrollArea) {
-        let place = ui.available_rect_before_wrap();
+        let mut place = ui.available_rect_before_wrap();
+        place.max.y = place.max.y.min(place.min.y + height);
         // A tiny handle is hard to grab in a long folder. (egui panics at a press beside one that is longer than its bar.)
         let scroll = &mut ui.spacing_mut().scroll;
         let bar = place.size().min_elem() - scroll.allocated_width();
         scroll.handle_min_length = (bar / 2.0).clamp(0.0, 40.0);
         // (or the last file could be below a low panel)
         let area = area.min_scrolled_width(0.0).min_scrolled_height(0.0);
+        let area = area.max_height(height);
         let place = place.intersect(ui.clip_rect());
         (Self { place, last, axis }, area)
     }
@@ -1706,10 +1710,9 @@ impl FileArea {
             }
         };
         ui.scroll_to_rect_animation(to, Some(align), egui::style::ScrollAnimation::none());
-        // A turn of the wheel over the files that isn't over yet would stop that, and its rest would go on from there.
-        if ui.input(|i| i.smooth_scroll_delta != Vec2::ZERO)
-            && ui.ctx().rect_contains_pointer(ui.layer_id(), self.place)
-        {
+        // A turn of the wheel over the files that isn't over yet would stop that, and its rest would go on from there. (It
+        // doesn't always show: no time goes by in a second pass of a frame.)
+        if ui.ctx().rect_contains_pointer(ui.layer_id(), self.place) {
             ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
             ui.data_mut(|d| d.insert_temp(wheel_turn(), ()));
         }
