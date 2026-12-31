@@ -6840,6 +6840,17 @@ mod tests {
             compress_with(tools, &from, &to, ArchiveFormat::SevenZ, &no)
         };
         let Tools { bsdtar, sevenz, .. } = available_tools().clone();
+        // (whatever the locale of the test is)
+        fs::create_dir(d.join("utf8")).unwrap();
+        let in_utf8 = |tool: PathBuf| {
+            let script = format!("LC_ALL=C.UTF-8 exec '{}' \"$@\"", tool.display());
+            program(&d.join("utf8"), "bsdtar", &script)
+        };
+        let bsdtar = bsdtar.and_then(in_utf8);
+        let all_tools = Tools {
+            bsdtar: bsdtar.clone(),
+            ..available_tools().clone()
+        };
         // (if 7-Zip fails, bsdtar isn't asked, either)
         let broken = program(&d, "7z", "exit 2");
         for (sevenz, why) in [(None, NOT_IN_7Z), (broken, "7z failed")] {
@@ -6854,8 +6865,8 @@ mod tests {
             assert!(!d.join("a.7z").exists());
         }
         if sevenz.is_some() {
-            let made = make(available_tools()).unwrap();
-            let all = extract_with(available_tools(), &made, &d, &no).unwrap();
+            let made = make(&all_tools).unwrap();
+            let all = extract_with(&all_tools, &made, &d, &no).unwrap();
             fs::remove_file(made).unwrap();
             // (bsdtar spells such names from 7-Zip in another way, but both are there)
             let files = fs::read_dir(&all).unwrap();
@@ -6893,7 +6904,7 @@ mod tests {
             // (some versions can do it)
             match make_by(bsdtar) {
                 Ok(made) => {
-                    let all = extract_with(available_tools(), &made, &d, &no).unwrap();
+                    let all = extract_with(&all_tools, &made, &d, &no).unwrap();
                     assert!(all.join("link").is_symlink());
                     fs::remove_dir_all(all).unwrap();
                 }
