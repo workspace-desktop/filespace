@@ -1986,6 +1986,7 @@ impl FilespaceApp {
                     dest_dir,
                     pos,
                     offer,
+                    shown: (None, None),
                 };
                 if self.drop_menu.is_some() {
                     self.queued_menus.push_back(menu);
@@ -3194,7 +3195,24 @@ impl FilespaceApp {
     fn draw_drop_menu(&mut self, ctx: &egui::Context) {
         use ui::menu::{self, Row};
         use ui::views::DropOp;
-        let Some(m) = &self.drop_menu else { return };
+        /// Nobody has read it before that many seconds.
+        const UNREAD: f64 = 0.5;
+        let Some(m) = &mut self.drop_menu else { return };
+        let (now, held) = ctx.input(|i| {
+            let key = |held| {
+                let mut events = i.events.iter();
+                events.any(|e| matches!(e, egui::Event::Key { pressed: true, repeat, .. } if *repeat == held))
+            };
+            (i.time, key(true) && !key(false))
+        });
+        if now > *m.shown.0.get_or_insert(now) {
+            m.shown.1.get_or_insert(now);
+        } else {
+            ctx.request_repaint();
+        }
+        // If files are dropped twice, the second menu comes right after an answer to the first. What is left of
+        // that (half of a double click, a held key) is not for this one.
+        let unread = held || m.shown.1.is_none_or(|shown| now < shown + UNREAD);
         let t = &self.theme;
         let mut pick: Option<Option<DropOp>> = None;
         let sources = m.sources.paths();
@@ -3218,6 +3236,8 @@ impl FilespaceApp {
             // (no tooltip on top of the menu) and the first item is right below it
             .fixed_pos(m.pos - egui::vec2(16.0, 12.0))
             .constrain(true);
+        // (a click beside it puts the window behind it in front, which would then take the next one)
+        ctx.move_to_top(menu.layer());
         ctx.memory_mut(|m| m.set_modal_layer(menu.layer()));
         let area = menu.show(ctx, |ui| {
             menu::style(ui.style_mut());
@@ -3273,10 +3293,8 @@ impl FilespaceApp {
                     }
                 }
                 menu::separator(ui);
-                if ui
-                    .add(Row::new(egui_phosphor::regular::X, "Cancel"))
-                    .clicked()
-                {
+                let cancel = Row::new(egui_phosphor::regular::X, "Cancel");
+                if ui.add(cancel).clicked() {
                     pick = Some(None);
                 }
             });
@@ -3284,7 +3302,9 @@ impl FilespaceApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || area.response.clicked_elsewhere() {
             pick.get_or_insert(None);
         }
-        if let Some(op) = pick {
+        if let Some(op) = pick
+            && !unread
+        {
             self.close_drop_menu(op);
         }
     }
@@ -3684,6 +3704,8 @@ struct DropMenu {
     pos: egui::Pos2,
     /// Negotiated Copy offer awaiting the user's choice.
     offer: Option<crate::native_dnd::DropOffer>,
+    /// When the first frame with it began, and the one after that. By then, it is on the screen.
+    shown: (Option<f64>, Option<f64>),
 }
 
 /// Logs slow frames (> 8 ms) when FILESPACE_TIMING is set.

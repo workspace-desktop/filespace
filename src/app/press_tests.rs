@@ -10,6 +10,8 @@ struct Screen {
     app: FilespaceApp,
     ctx: egui::Context,
     time: f64,
+    /// How long a frame takes.
+    step: f64,
     /// What the desktop was told to do with the window.
     grabs: Vec<ViewportCommand>,
     /// Something asks for one more pass in each frame, such as a new layout.
@@ -58,6 +60,7 @@ impl Screen {
             app,
             ctx,
             time: 0.,
+            step: 0.3,
             grabs: vec![],
             again: false,
             size: SIZE,
@@ -66,7 +69,7 @@ impl Screen {
 
     /// Draw a frame as eframe does; returns where which text is in it.
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
-        self.time += 0.3;
+        self.time += self.step;
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
@@ -922,30 +925,56 @@ fn the_next_menu_for_a_drop_is_not_answered_unseen() {
     let ctx = screen.ctx.clone();
     let files = ["1.txt", "2.txt"].map(|name| from.join(name));
     let escape = key(Key::Escape, Modifiers::NONE);
-    for (over_goto, by_key) in [(false, false), (false, true), (true, false), (true, true)] {
-        let what = format!("over_goto: {over_goto}, by_key: {by_key}");
+    let mut again = escape[0].clone();
+    if let Event::Key { repeat, .. } = &mut again {
+        *repeat = true;
+    }
+    let mut cases = vec![];
+    // the first menu is answered with its first row, a click beside it, Escape, or Escape that is held;
+    // the second one comes up in the same place or in another
+    for how in ["row", "beside", "escape", "held"] {
+        // in one frame, or with a frame for each step, that take(s) as long as this
+        for step in [None, Some(0.02), Some(0.15)] {
+            for over_goto in [false, true] {
+                for x in [500., 150.] {
+                    // (there, the rest of a double click is a click beside "Go to", which closes that)
+                    if how != "row" || !over_goto || x == 500. {
+                        cases.push((how, step, over_goto, pos2(x, 300.)));
+                    }
+                }
+            }
+        }
+    }
+    for case in cases {
+        let (how, step, over_goto, second) = case;
+        let moves = how == "row";
         screen.app.popup = None;
         if over_goto {
             screen.app.run(&ctx, CommandId::GoTo);
         }
         (0..3).for_each(|_| drop(screen.frame(vec![])));
-        for file in &files {
+        for (file, pos) in files.iter().zip([pos2(500., 300.), second]) {
             fs::write(file, "").unwrap();
             let action = Action::AskDrop {
                 placement: None,
                 sources: vec![file.clone()],
                 dest_dir: dir.clone(),
                 offer: None,
-                pos: Some(pos2(500., 300.)),
+                pos: Some(pos),
             };
             screen.app.execute(&ctx, action);
         }
-        (0..3).for_each(|_| drop(screen.frame(vec![])));
-        let texts = screen.frame(vec![]);
-        let row = texts.iter().find(|(text, _)| text == "Move Here").unwrap();
-        let answer = match by_key {
-            true => vec![escape.clone()],
-            false => click(row.1).to_vec(),
+        let answer = |screen: &mut Screen| {
+            (0..3).for_each(|_| drop(screen.frame(vec![])));
+            let texts = screen.frame(vec![]);
+            let at = |text: &str| texts.iter().find(|(t, _)| t == text).unwrap().1;
+            match how {
+                "row" => click(at("Move Here")).to_vec(),
+                // (that text is in "Go to", which stays behind the menu)
+                "beside" if over_goto => click(at("dismiss")).to_vec(),
+                "beside" => click(pos2(700., 250.)).to_vec(),
+                _ => vec![escape.clone()],
+            }
         };
         // (the file that the menu is about, and which of them were moved)
         let now = |screen: &Screen| {
@@ -958,17 +987,30 @@ fn the_next_menu_for_a_drop_is_not_answered_unseen() {
             let menu = menu.map(|menu| menu.sources.paths()[0].clone());
             (menu, files.each_ref().map(|file| !file.exists()))
         };
-        screen.take(&[&answer[..], &answer].concat(), 0);
-        let expected = (Some(files[1].clone()), [!by_key, false]);
-        assert_eq!(now(&screen), expected, "{what}");
+        let first = answer(&mut screen);
+        let twice = match how {
+            "held" => {
+                let mut events = vec![escape[0].clone()];
+                events.extend(vec![again.clone(); 10]);
+                events.push(escape[1].clone());
+                events.into_iter().map(|event| vec![event]).collect()
+            }
+            _ => [&first[..], &first].concat(),
+        };
+        screen.step = step.unwrap_or(0.3);
+        let ends = step.map_or(0, |_| (1 << (twice.len() - 1)) - 1);
+        screen.take(&twice, ends);
+        screen.step = 0.3;
+        let expected = (Some(files[1].clone()), [moves, false]);
+        assert_eq!(now(&screen), expected, "{case:?}");
         // by now it has been on the screen
-        screen.frame(vec![]);
-        screen.take(&answer, 0);
-        assert_eq!(now(&screen), (None, [!by_key; 2]), "{what}");
+        let second = answer(&mut screen);
+        screen.take(&second, 0);
+        assert_eq!(now(&screen), (None, [moves; 2]), "{case:?}");
         for file in &files {
             let _ = fs::remove_file(dir.join(file.file_name().unwrap()));
         }
-        assert_eq!(screen.app.popup.is_some(), over_goto, "{what}");
+        assert_eq!(screen.app.popup.is_some(), over_goto, "{case:?}");
     }
 }
 
