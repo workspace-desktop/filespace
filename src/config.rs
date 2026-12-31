@@ -217,6 +217,8 @@ pub struct Config {
     /// Opacity (0..1) applied to unfocused panels' content.
     pub inactive_panel_opacity: f32,
     pub show_tooltips: bool,
+    /// Whether a menu that is too high for the window may reach past its edge.
+    pub menus_past_window: bool,
     pub show_diagnostics: bool,
     // files
     pub show_hidden: bool,
@@ -327,6 +329,7 @@ impl Default for Config {
             alternating_rows: true,
             inactive_panel_opacity: 0.85,
             show_tooltips: true,
+            menus_past_window: true,
             show_diagnostics: false,
             show_hidden: false,
             show_extensions: true,

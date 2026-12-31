@@ -199,6 +199,9 @@ impl FilespaceApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> FilespaceApp {
         let mut app = Self::new_with_context(cc.egui_ctx.clone(), start, true);
         app.native_dnd = crate::native_dnd::NativeDnd::new(cc);
+        if let Some(window) = cc.winit_window() {
+            ui::outside::install(&cc.egui_ctx, window);
+        }
         app
     }
 
@@ -2841,6 +2844,7 @@ impl FilespaceApp {
             self.theme = ui::theme::apply(ctx, &self.cfg, &self.desktop);
             self.bindings = self.cfg.keymap.bindings();
             self.assets.set_budget(self.cfg.asset_cache_mb);
+            ui::outside::set_on(ctx, self.cfg.menus_past_window);
             for t in self.ws.all_tabs_mut() {
                 t.visible_dirty = true;
             }
@@ -3706,6 +3710,7 @@ impl eframe::App for FilespaceApp {
         if let Some(dnd) = &self.native_dnd {
             dnd.inject(ctx, raw_input);
         }
+        ui::outside::inject(ctx, raw_input);
         if let Some(a) = self.automation.as_mut() {
             a.inject(raw_input);
         }
@@ -3714,6 +3719,7 @@ impl eframe::App for FilespaceApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state(true);
+        ui::outside::close(&self.egui_ctx);
         crate::native_dnd::join_detached();
     }
 }

@@ -24,6 +24,7 @@ pub mod media;
 pub mod menu;
 mod name_elision;
 pub mod options;
+pub mod outside;
 pub mod palette;
 pub mod panel;
 pub mod playlist_view;

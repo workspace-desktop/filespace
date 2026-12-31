@@ -33,6 +33,16 @@ pub fn parts(ctx: &egui::Context) -> Option<Arc<Parts>> {
     ctx.plugin_opt::<Glass>()?.lock().made_for.clone()
 }
 
+/// Give shapes their light that don't go to the screen with the others.
+pub fn light(ctx: &egui::Context, shapes: &mut [ClippedShape]) {
+    if let Some(glass) = ctx.plugin_opt::<Glass>() {
+        let (glass, window) = (glass.lock(), ctx.content_rect());
+        for ClippedShape { shape, .. } in shapes {
+            glass.light(shape, window);
+        }
+    }
+}
+
 /// The background of a part. The screen blends between the pixels.
 fn texture(look: &Look) -> ColorImage {
     let part = |i: usize| i as f32 / (SIDE - 1) as f32;

@@ -9,6 +9,7 @@ mod fs;
 mod launch_args;
 mod model;
 mod native_dnd;
+mod native_menu;
 mod new_files;
 mod query;
 mod shell_theme;

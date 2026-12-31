@@ -55,10 +55,18 @@ const MAX_DROP_PATHS: usize = 10_000;
 /// Upper bound for an incoming uri list; larger offers are rejected in full.
 const MAX_OFFER_BYTES: u64 = 16 << 20;
 
-/// Setup threads that timed out but may still use the display (see [`join_detached`]).
+/// Threads that nobody waits for but that may still use the display (see [`join_detached`]).
 static DETACHED: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 
-/// Join setup threads that timed out, so none outlives the window's display. Call from
+/// Leave a thread that uses the display to end by itself. It is joined at exit, if it hasn't ended.
+pub fn detach(thread: std::thread::JoinHandle<()>) {
+    if let Ok(mut detached) = DETACHED.lock() {
+        detached.retain(|thread| !thread.is_finished());
+        detached.push(thread);
+    }
+}
+
+/// Join the threads from [`detach`], so none outlives the window's display. Call from
 /// `App::on_exit`. Their roundtrip returns once the compositor answers or the connection
 /// fails; only a compositor that is alive but stuck can delay this (and the whole session).
 pub fn join_detached() {
@@ -263,9 +271,7 @@ impl NativeDnd {
                 // objects and exits on its own (joining here could block the UI). It still uses
                 // the display, so it is kept and joined at exit ([`join_detached`]).
                 stop.store(true, Ordering::Release);
-                if let Ok(mut d) = DETACHED.lock() {
-                    d.push(thread);
-                }
+                detach(thread);
                 Err("compositor did not answer".into())
             }
         }
