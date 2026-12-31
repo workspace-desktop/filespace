@@ -23,6 +23,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The ring in place of the eject button turns while a drive is being ejected. It stood still.
 - On X11, a key that is still held down from another window, such as Enter, no longer opens a file
   or answers a question when Filespace gets the keyboard.
 - A file with a star that is renamed in Filespace stays in the Starred list.
