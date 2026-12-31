@@ -9,6 +9,8 @@ All notable changes to this project are documented here. The format follows
 
 - The view options stay where they are while you change something in them. Going from "Free
   placement" to "Flowing" moved them to the side of their button if there was too little room below.
+- Screen readers say the names of what is in the sidebar, also of the button that ejects a drive.
+- After ejecting a drive, the message that it can be removed also shows while the sidebar is hidden.
 
 ## 1 Alpha 3 (1-alpha.3) - 2026-12-31
 

@@ -3467,6 +3467,9 @@ impl eframe::App for FilespaceApp {
         self.refresh_mounts();
         self.refresh_templates(false);
         self.refresh_scripts();
+        for msg in ui::sidebar::take_eject_messages() {
+            self.toast(msg);
+        }
         while let Ok((msg, err, reload)) = self.bg_rx.try_recv() {
             if err {
                 self.toast_err(msg)
