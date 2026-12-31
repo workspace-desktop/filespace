@@ -81,6 +81,8 @@ struct Menu {
     passive: bool,
     /// On the screen, in pixels.
     rect: Rect,
+    /// How much of that takes clicks, from the top.
+    height: f32,
     /// Once there is something to show, with the space around the menu in there.
     window: Option<(Window, f32)>,
 }
@@ -150,6 +152,7 @@ impl State {
                     key,
                     passive,
                     rect,
+                    height: rect.height(),
                     window: None,
                 });
             }
@@ -265,11 +268,12 @@ impl State {
         if !look.see_through {
             shape(SK::BOUNDING, &solid(&picture.bgra, width))?;
         }
+        let height = (picture.height * self.scale).round();
         let inside = Rectangle {
             x: margin as i16,
             y: margin as i16,
             width: menu.rect.width() as u16,
-            height: menu.rect.height() as u16,
+            height: used(menu.rect, height).height() as u16,
         };
         // The shadow is not for clicks.
         let clickable = if menu.passive { vec![] } else { vec![inside] };
@@ -281,7 +285,7 @@ impl State {
             conn.configure_window(window, &on_top)?;
             conn.map_window(window)?;
         }
-        self.menus[at].window = Some((window, margin));
+        (self.menus[at].window, self.menus[at].height) = (Some((window, margin)), height);
         Ok(())
     }
 
@@ -362,8 +366,9 @@ impl State {
                 let on_screen = pos2(pointer.root_x.into(), pointer.root_y.into());
                 let size = vec2(window.width.into(), window.height.into());
                 let in_window = pos2(pointer.win_x.into(), pointer.win_y.into());
+                let is_on = |menu: &Menu| used(menu.rect, menu.height).contains(on_screen);
                 let is_ours = Rect::from_min_size(Pos2::ZERO, size).contains(in_window)
-                    || self.menus.iter().any(|menu| menu.rect.contains(on_screen));
+                    || self.menus.iter().any(is_on);
                 if !is_ours {
                     self.events.push(Event::Dismissed);
                 }
@@ -405,6 +410,11 @@ fn button(number: u8) -> Option<PointerButton> {
     })
 }
 
+/// The part of its room that a menu uses if it is this high.
+fn used(room: Rect, height: f32) -> Rect {
+    room.with_max_y(room.bottom().min(room.top() + height))
+}
+
 /// Where a menu goes, on the screen with what it belongs to. As desktops with Wayland do it.
 fn fit(place: Place, screens: &[Rect]) -> Rect {
     let Place {
@@ -427,7 +437,7 @@ fn fit(place: Place, screens: &[Rect]) -> Rect {
     let below = (beside.bottom() + gap, beside.top() - gap - size.y);
     let ((x, other_x), (y, other_y)) = match side {
         Side::Below => ((left, right), below),
-        Side::BelowEnd => ((right, left), below),
+        Side::BelowEnd => ((right, left), (below.0, below.0)),
         Side::Right => (
             (beside.right() + gap, beside.left() - gap - size.x),
             (beside.top(), beside.top()),
@@ -505,6 +515,18 @@ mod tests {
         let at = |left, right| placed(Side::BelowEnd, [left, 10.0, right, 40.0], size);
         assert_eq!(at(500.0, 530.0), [230.0, 40.0, 530.0, 640.0]);
         assert_eq!(at(100.0, 130.0), [100.0, 40.0, 400.0, 640.0]);
+        // never above it: with another height it would be below it again
+        let low = placed(Side::BelowEnd, [500.0, 700.0, 530.0, 730.0], size);
+        assert_eq!(low, [230.0, 200.0, 530.0, 800.0]);
+    }
+
+    #[test]
+    fn a_click_below_a_menu_is_not_on_it() {
+        let room = Rect::from_min_size(pos2(100.0, 200.0), vec2(300.0, 700.0));
+        let low = used(room, 550.0);
+        assert!(low.contains(pos2(250.0, 740.0)) && !low.contains(pos2(250.0, 760.0)));
+        // (the screen has less room than it needs)
+        assert_eq!(used(room, 900.0), room);
     }
 
     #[test]

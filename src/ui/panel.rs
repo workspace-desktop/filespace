@@ -1044,6 +1044,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         egui::Popup::from_toggle_button_response(&vb)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .width(304.0),
+        highest_view_popover(ui),
         |ui| view_popover(ui, tab, sh),
     );
 
@@ -1666,6 +1667,17 @@ fn view_changed(tab: &mut Tab) {
     tab.prefs_dirty = true;
     tab.visible_dirty = true;
     tab.scroll_to_cursor = true;
+}
+
+/// Nothing that is chosen in there makes it higher than this: with five labels and the four rows of
+/// "Sort by". The rest of it hardly depends on the font.
+pub(super) fn highest_view_popover(ui: &Ui) -> f32 {
+    let font = body_font(ui);
+    let row = |size: f32| {
+        let font = FontId::new(size, font.family.clone());
+        ui.fonts_mut(|fonts| fonts.row_height(&font)).ceil()
+    };
+    490.0 + 5.0 * row(font.size * 0.86) + 4.0 * (row(font.size) + 8.0).max(32.0)
 }
 
 fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {

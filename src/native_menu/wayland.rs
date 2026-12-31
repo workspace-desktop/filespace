@@ -396,10 +396,8 @@ impl State {
             }
         }
         let turn = match place.side {
-            Side::Below | Side::BelowEnd => {
-                ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY
-            }
-            Side::Right => ConstraintAdjustment::FlipX,
+            Side::Below => ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY,
+            Side::BelowEnd | Side::Right => ConstraintAdjustment::FlipX,
         };
         let shift = ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY;
         positioner.set_constraint_adjustment(turn | shift | ConstraintAdjustment::ResizeY);
@@ -452,7 +450,7 @@ impl Menu {
         // The shadow is not for clicks.
         let region = compositor.create_region(queue, ());
         if !self.passive {
-            region.add(margin, margin, width, height);
+            region.add(margin, margin, width, picture.height as i32);
         }
         self.surface.set_input_region(Some(&region));
         region.destroy();

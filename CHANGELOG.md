@@ -3,6 +3,13 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- The view options stay where they are while you change something in them. Going from "Free
+  placement" to "Flowing" moved them to the side of their button if there was too little room below.
+
 ## 1 Alpha 3 (1-alpha.3) - 2026-12-31
 
 ### Added
