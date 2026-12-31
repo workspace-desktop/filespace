@@ -165,7 +165,10 @@ impl<'a> Row<'a> {
         let icon_color = if self.danger || !ui.is_enabled() {
             color
         } else {
-            self.icon_color.unwrap_or(muted)
+            // (a check mark is easy to see)
+            let checked = self.selected == Some(true);
+            self.icon_color
+                .unwrap_or(if checked { color } else { muted })
         };
         let font = TextStyle::Button.resolve(ui.style());
         let icon_size = font.size.max(16.0);
@@ -191,16 +194,22 @@ impl<'a> Row<'a> {
         if let Some(selected) = self.selected {
             button = button.selected(selected);
         }
-        if self.danger
-            && ui.is_enabled()
-            && ui
-                .ctx()
-                .read_response(ui.next_auto_id())
-                .is_some_and(|r| r.hovered() || r.has_focus() || r.is_pointer_button_down_on())
-        {
+        let hot = ui
+            .ctx()
+            .read_response(ui.next_auto_id())
+            .is_some_and(|r| r.hovered() || r.has_focus() || r.is_pointer_button_down_on());
+        if self.danger && ui.is_enabled() && hot {
             button = button.fill(v.error_fg_color.gamma_multiply(0.16));
         } else if open {
             button = button.fill(v.widgets.open.weak_bg_fill);
+        } else if self.selected == Some(true) {
+            // (not the color of chosen files: the text in it would need another color)
+            button = button.fill(match self.icon {
+                _ if hot => v.widgets.hovered.weak_bg_fill,
+                // that says it already
+                ph::CHECK => Color32::TRANSPARENT,
+                _ => v.widgets.open.weak_bg_fill,
+            });
         }
         let layer = ui.layer_id();
         let before = ui.ctx().graphics(|all| {
@@ -254,10 +263,9 @@ impl Widget for Row<'_> {
 }
 
 pub fn command(ui: &mut Ui, sh: &mut Shared, checked: Option<bool>, label: &str, cmd: CommandId) {
-    let row = if let Some(on) = checked {
-        Row::choice(on, label).icon_color(sh.theme.accent)
-    } else {
-        Row::new("", label)
+    let row = match checked {
+        Some(on) => Row::choice(on, label),
+        None => Row::new("", label),
     };
     if ui.add(row.trailing(sh.shortcut(cmd))).clicked() {
         sh.run(cmd);
@@ -355,6 +363,65 @@ mod tests {
             }
         }
         assert!(clicked);
+    }
+
+    #[test]
+    fn a_check_mark_can_be_seen_in_each_theme() {
+        for theme in theme::Theme::builtin() {
+            let ctx = Context::default();
+            let cfg = crate::config::Config {
+                theme: match theme.dark {
+                    true => crate::config::ThemeChoice::Dark,
+                    false => crate::config::ThemeChoice::Light,
+                },
+                dark_scheme: theme.name.clone(),
+                light_scheme: theme.name.clone(),
+                ..Default::default()
+            };
+            let theme = theme::apply(&ctx, &cfg, &Default::default());
+            let mut shapes = vec![];
+            // (it fades in)
+            for time in 0..4 {
+                let input = RawInput {
+                    time: Some(time.into()),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 400.))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let id = Id::new("test menu");
+                    let menu = Popup::new(id, ctx.clone(), Pos2::ZERO, ui.layer_id()).open(true);
+                    popup(menu, |ui| {
+                        ui.add(Row::choice(true, "Sidebar"));
+                    });
+                });
+                output.textures_delta.clear();
+                shapes = output.shapes;
+            }
+            for text in [ph::CHECK, "Sidebar"] {
+                // all that is painted there, one over the other
+                let (mut below, mut color) = (theme.popup, None);
+                let at = shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == text => {
+                        color = Some(t.galley.job.sections[0].format.color);
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                });
+                for shape in &shapes {
+                    if let Shape::Rect(r) = &shape.shape
+                        && r.rect.contains(at.unwrap())
+                    {
+                        below = below.blend(r.fill);
+                    }
+                }
+                let contrast = crate::shell_theme::contrast(color.unwrap(), below);
+                assert!(
+                    contrast >= 4.5,
+                    "{} {text}: {contrast} {color:?} {below:?}",
+                    theme.name
+                );
+            }
+        }
     }
 
     #[test]
