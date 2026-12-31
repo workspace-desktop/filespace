@@ -229,6 +229,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                             vec2(20., 20.),
                                         );
                                         crate::ui::icons::paint_entry_icon(p, icon, entry, sh, 20.);
+                                        let star = star_of(sh, entry, &response);
                                         let text_rect = Rect::from_min_max(
                                             egui::pos2(rect.left() + 30., rect.top()),
                                             egui::pos2(rect.right() - 20., rect.bottom()),
@@ -241,6 +242,8 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                         {
                                             rename_editor(ui, sh, tab, text_rect, &env.font);
                                         } else {
+                                            let text_w =
+                                                text_rect.width() - star_room(star, &env.font);
                                             let galley = p.layout_job(env.name_job(
                                                 env.label(
                                                     entry,
@@ -248,7 +251,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                                     rect,
                                                     Space {
                                                         font: &env.font,
-                                                        width: text_rect.width(),
+                                                        width: text_w,
                                                         rows: 1,
                                                     },
                                                     Some(&column.path),
@@ -256,10 +259,18 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                                 sh.theme.text,
                                                 sh.theme.accent,
                                                 &env.font,
-                                                text_rect.width(),
+                                                text_w,
                                                 1,
                                                 Align::LEFT,
                                             ));
+                                            let end = egui::pos2(
+                                                text_rect.left() + galley.size().x,
+                                                rect.center().y,
+                                            );
+                                            let theme = sh.theme;
+                                            // (names have the same color there)
+                                            let chosen = selected.then_some(theme.text);
+                                            paint_row_star(p, star, end, &env.font, chosen, theme);
                                             p.galley(
                                                 egui::pos2(
                                                     text_rect.left(),

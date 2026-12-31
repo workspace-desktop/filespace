@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::model::SortKey;
-use crate::ui::icons;
 use egui::{Align2, CursorIcon};
 use std::time::{Duration, Instant};
 
@@ -421,7 +420,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     vec2(icon, icon),
                 );
                 let text_x = rect.left() + nx0 + name_text_dx;
-                let text_w = (rect.left() + nx1 - text_x - 6.0).max(10.0);
+                let star = star_of(sh, e, &resp);
+                let star_w = star_room(star, &env.font);
+                let text_w = (rect.left() + nx1 - text_x - 6.0 - star_w).max(10.0);
                 let cut = env.is_cut(&e.path);
                 let selected_before = tab.selection.contains(&e.path);
                 let name = env.label(
@@ -451,7 +452,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     Align::LEFT,
                 ));
                 let drag_zone = Rect::from_x_y_ranges(
-                    icon_rect.left() - 4.0..=text_x + galley.size().x.max(24.0) + 6.0,
+                    icon_rect.left() - 4.0..=text_x + galley.size().x.max(24.0) + star_w + 6.0,
                     rect.y_range(),
                 );
 
@@ -511,6 +512,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     } else {
                         galley
                     };
+                    let end = egui::pos2(text_x + galley.size().x, rect.center().y);
+                    let chosen = selected.then_some(theme.selection_text);
+                    paint_row_star(&icon_painter, star, end, &env.font, chosen, theme);
                     painter.galley(
                         egui::pos2(text_x, rect.center().y - galley.size().y / 2.0),
                         galley,

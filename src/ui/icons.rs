@@ -68,7 +68,7 @@ fn special_folder_badge(entry: &Entry, sh: &Shared) -> Option<&'static str> {
 /// instead, the folders with a badge for XDG and network folders.
 pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut Shared, size: f32) {
     let (drawn, front) = paint_entry_shape(painter, rect, entry, sh, size);
-    paint_entry_marks(painter, drawn, front, entry, sh, size);
+    paint_entry_marks(painter, (drawn, front), entry, None, sh, size);
 }
 
 fn is_remote(entry: &Entry, sh: &Shared) -> bool {
@@ -119,26 +119,19 @@ pub fn paint_entry_shape(
     }
 }
 
-/// The badge on Filespace's own folder icon and the link badge, over what
-/// [`paint_entry_shape`] has drawn.
+/// The badge on Filespace's own folder icon and those for a link and a `star`, over what
+/// [`paint_entry_shape`] has drawn. (In a row, the star is after the name instead.)
 pub fn paint_entry_marks(
     painter: &Painter,
-    drawn: Rect,
-    front: Front,
+    (drawn, front): (Rect, Front),
     entry: &Entry,
+    star: Option<StarShape>,
     sh: &Shared,
     size: f32,
 ) {
-    let mut shape = drawn;
-    if matches!(front, Front::Own(_)) {
+    let is_own = matches!(front, Front::Own(_));
+    if is_own {
         let unit = drawn.height() / 128.0;
-        if entry.is_dir() {
-            // The drawing spans 22..108 of its 128 units, and its front panel 56..108.
-            shape.max.y = drawn.top() + 110.0 * unit;
-        } else {
-            // The drawings of files stay 10 units away from the edges.
-            shape = drawn.shrink(8.0 * unit);
-        }
         let badge = if is_remote(entry, sh) {
             Some(ph::NETWORK)
         } else {
@@ -154,9 +147,28 @@ pub fn paint_entry_marks(
             );
         }
     }
-    if entry.is_symlink && entry.kind != EntryKind::BrokenLink {
-        paint_link_badge(painter, shape, size, sh.theme);
+    let link = entry.is_symlink && entry.kind != EntryKind::BrokenLink;
+    if link || star.is_some() {
+        let shape = if is_own {
+            own_shape(drawn, entry)
+        } else {
+            drawn
+        };
+        let star = star.map(|star| (star, size));
+        paint_badges(painter, shape, link.then_some(size), star, sh.theme);
     }
+}
+
+/// Where badges go on Filespace's own icon for `entry`, which is drawn in the square `drawn`.
+fn own_shape(drawn: Rect, entry: &Entry) -> Rect {
+    let unit = drawn.height() / 128.0;
+    if entry.is_dir() {
+        // The drawing spans 22..108 of its 128 units, and its front panel 56..108.
+        return drawn.with_max_y(drawn.top() + 110.0 * unit);
+    }
+    // The drawings of files stay 10 units away from the edges, and a page 22 from the sides.
+    let is_page = FileIcon::of(entry).is_some_and(FileIcon::is_page);
+    drawn.shrink2(vec2(if is_page { 20.0 } else { 8.0 }, 8.0) * unit)
 }
 
 /// Draw a theme icon fitted into a `size` square centered at `center`; symbolic icons are tinted
@@ -224,30 +236,100 @@ fn paint_glyph(painter: &Painter, rect: Rect, entry: &Entry, sh: &Shared, size: 
     }
 }
 
-/// Link badge at the bottom right of an icon or picture in `rect`. Always drawn, because icon
-/// themes often have this one as a tiny bitmap only.
-pub fn paint_link_badge(painter: &Painter, rect: Rect, size: f32, theme: &Theme) {
+/// The shape that a starred file is marked with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StarShape {
+    Star,
+}
+
+impl StarShape {
+    /// In the font of [`fill_family`].
+    pub fn glyph(self) -> &'static str {
+        match self {
+            StarShape::Star => ph::STAR,
+        }
+    }
+
+    pub fn color(self, theme: &Theme) -> Color32 {
+        match self {
+            StarShape::Star => theme.warning,
+        }
+    }
+
+    /// For a screen reader, after the name of the file.
+    pub fn spoken(self) -> &'static str {
+        match self {
+            StarShape::Star => "Starred",
+        }
+    }
+}
+
+/// Badges at the bottom of an icon or picture in `rect`, each for an icon of the size that comes
+/// with it: on the left for a link, and on the right for a star. That for a link is always drawn,
+/// because icon themes often have this one as a tiny bitmap only.
+pub fn paint_badges(
+    painter: &Painter,
+    mut rect: Rect,
+    link: Option<f32>,
+    star: Option<(StarShape, f32)>,
+    theme: &Theme,
+) {
+    let link = link.map(|size| (size * 0.45).clamp(10.0, 32.0));
+    let star = star.map(|(shape, size)| (shape, (size * 0.3).clamp(10.0, 32.0)));
+    if let (Some(link), Some((_, star))) = (link, star) {
+        // On a tiny icon or a narrow picture they would cover each other.
+        let missing = (link + star) * INSIDE - rect.width();
+        rect = rect.expand2(vec2(missing.max(0.0) / 2.0, 0.0));
+    }
+    if let Some(s) = link {
+        let left = rect.left() - s * (1.0 - INSIDE);
+        let font = FontId::proportional(s * 0.8);
+        let min = Pos2::new(left, rect.bottom() - s * INSIDE);
+        paint_badge(
+            painter,
+            min,
+            s,
+            (ph::ARROW_UP_RIGHT, font, theme.text),
+            theme,
+        );
+    }
+    if let Some((shape, s)) = star {
+        let font = FontId::new(s * 0.76, fill_family());
+        let min = rect.right_bottom() - Vec2::splat(s * INSIDE);
+        paint_badge(
+            painter,
+            min,
+            s,
+            (shape.glyph(), font, shape.color(theme)),
+            theme,
+        );
+    }
+}
+
+/// The part of a badge that lies on its icon, in each direction.
+const INSIDE: f32 = 0.9;
+
+/// A `glyph` on a square of its own, with an edge, so that it is easy to see on any picture.
+fn paint_badge(
+    painter: &Painter,
+    min: Pos2,
+    size: f32,
+    (glyph, font, color): (&str, FontId, Color32),
+    theme: &Theme,
+) {
     use egui::emath::GuiRounding;
-    let s = (size * 0.45).clamp(10.0, 32.0);
-    let min = rect.right_bottom() - Vec2::splat(s * 0.9);
     let r = Rect::from_min_size(
         min.round_to_pixels(painter.pixels_per_point()),
-        Vec2::splat(s),
+        Vec2::splat(size),
     );
     painter.rect(
         r,
-        s * 0.2,
+        size * 0.2,
         theme.bg,
         Stroke::new(1.0, theme.text_dim),
         egui::StrokeKind::Inside,
     );
-    painter.text(
-        r.center(),
-        Align2::CENTER_CENTER,
-        ph::ARROW_UP_RIGHT,
-        FontId::proportional(s * 0.8),
-        theme.text,
-    );
+    painter.text(r.center(), Align2::CENTER_CENTER, glyph, font, color);
 }
 
 fn friendly_ext(ext: &str) -> Option<&'static str> {

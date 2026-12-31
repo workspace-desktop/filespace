@@ -5,6 +5,16 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- Files and folders with a star show it in every view: as a badge on the icon in the Icons view,
+  and after the name in the others. Options → Files & Folders → "Show stars on files" turns it
+  off.
+
+### Changed
+
+- The arrow on the icon of a link is at the bottom left now, as the star is at the bottom right.
+
 ### Fixed
 
 - On X11, a key that is still held down from another window, such as Enter, no longer opens a file

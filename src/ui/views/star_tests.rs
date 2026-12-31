@@ -1,0 +1,162 @@
+//! The star on a starred file, in every view.
+
+use super::drop_tests::{DropView, VIEWS, press};
+use super::*;
+use crate::model::{SortKey, ViewMode};
+use egui::{Event, FullOutput, Shape};
+use egui_phosphor::regular as ph;
+
+/// Where `text` was drawn.
+fn drawn(output: &FullOutput, text: &str) -> Vec<Rect> {
+    let shapes = output.shapes.iter().filter_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+        _ => None,
+    });
+    shapes.collect()
+}
+
+#[test]
+fn every_view_shows_which_files_have_a_star() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let (folder, file) = (view.folder.clone(), view.file.clone());
+        assert!(drawn(&view.frame(vec![]), ph::STAR).is_empty(), "{mode:?}");
+        for path in [&file, &folder] {
+            view.user.starred.add(path.clone());
+            let output = view.frame(vec![]);
+            let [star] = drawn(&output, ph::STAR)[..] else {
+                panic!("{mode:?}: not one star");
+            };
+            assert!(view.row(path).contains_rect(star), "{mode:?}: {star:?}");
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let name = drawn(&output, name)[0];
+            if mode == ViewMode::Grid {
+                assert!(star.max.y < name.min.y, "{star:?}, {name:?}");
+            } else {
+                let gap = star.min.x - name.max.x;
+                assert!((0. ..10.).contains(&gap), "{mode:?}: {gap}");
+            }
+            view.user.starred.remove(path);
+            assert!(drawn(&view.frame(vec![]), ph::STAR).is_empty(), "{mode:?}");
+        }
+        view.user.starred.add(file);
+        view.cfg.show_stars = false;
+        assert!(drawn(&view.frame(vec![]), ph::STAR).is_empty(), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_long_name_leaves_room_for_the_star() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let folder = view.folder.clone();
+        let long = folder.join("a name that is too long ".repeat(9));
+        std::fs::write(&long, "").unwrap();
+        view.user.starred.add(long.clone());
+        view.show(&folder, &[&long]);
+        let output = view.frame(vec![]);
+        let row = view.row(&long);
+        let star = drawn(&output, ph::STAR)[0];
+        assert!(row.contains_rect(star), "{mode:?}: {star:?} in {row:?}");
+        let names = output.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text().starts_with("a name") => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        });
+        let names: Vec<_> = names.collect();
+        assert!(!names.is_empty(), "{mode:?}");
+        for name in names {
+            assert!(!name.intersects(star), "{mode:?}: {name:?} on {star:?}");
+        }
+    }
+}
+
+#[test]
+fn a_click_on_the_star_only_selects_the_file() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let file = view.file.clone();
+        view.user.starred.add(file.clone());
+        let at = drawn(&view.frame(vec![]), ph::STAR)[0].center();
+        for event in [Event::PointerMoved(at), press(at, true), press(at, false)] {
+            view.frame(vec![event]);
+        }
+        assert_eq!(view.tab.selection, [file].into(), "{mode:?}");
+        assert!(view.actions.is_empty(), "{mode:?}: {:?}", view.actions);
+    }
+}
+
+#[test]
+fn a_file_can_be_dragged_by_its_star() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let file = view.file.clone();
+        view.user.starred.add(file.clone());
+        let at = drawn(&view.frame(vec![]), ph::STAR)[0].center();
+        let to = at + vec2(3., 30.);
+        for event in [
+            Event::PointerMoved(at),
+            press(at, true),
+            Event::PointerMoved(to),
+        ] {
+            view.frame(vec![event]);
+        }
+        let dragged = egui::DragAndDrop::payload::<FileDrag>(&view.ctx);
+        let paths = dragged.map(|drag| drag.paths.clone());
+        assert_eq!(paths, Some(vec![file]), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_screen_reader_says_that_a_file_has_a_star() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        view.ctx.enable_accesskit();
+        view.user.starred.add(view.file.clone());
+        let output = view.frame(vec![]);
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let said = |name: &str| {
+            let mut nodes = tree.nodes.iter().map(|(_, node)| node);
+            let node = nodes.find(|node| node.label() == Some(name)).unwrap();
+            node.description().map(str::to_owned)
+        };
+        assert_eq!(said("b").as_deref(), Some("Starred"), "{mode:?}");
+        assert_eq!(said("a"), None, "{mode:?}");
+    }
+}
+
+#[test]
+fn the_badges_of_a_link_and_a_star_both_fit() {
+    let ctx = egui::Context::default();
+    crate::ui::install_fonts(&ctx);
+    let theme = Theme::filespace_dark();
+    for size in [
+        vec2(16., 16.),
+        vec2(96., 96.),
+        vec2(256., 256.),
+        // a narrow and a flat picture
+        vec2(9., 256.),
+        vec2(256., 9.),
+    ] {
+        let icon = Rect::from_center_size(egui::pos2(200., 200.), size);
+        let size = size.max_elem();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let star = Some((StarShape::Star, size));
+            icons::paint_badges(ui.painter(), icon, Some(size), star, &theme);
+        });
+        output.textures_delta.clear();
+        let badges = output.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Rect(badge) => Some(badge.rect),
+            _ => None,
+        });
+        let [link, star] = badges.collect::<Vec<_>>()[..] else {
+            panic!("not two badges");
+        };
+        assert!(link.contains_rect(drawn(&output, ph::ARROW_UP_RIGHT)[0]));
+        assert!(star.contains_rect(drawn(&output, ph::STAR)[0]));
+        // (each begins at a whole pixel)
+        assert!(link.max.x <= star.min.x + 1., "{link:?}, {star:?}");
+        assert!(link.intersects(icon) && star.intersects(icon));
+    }
+}

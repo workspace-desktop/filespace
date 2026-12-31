@@ -2302,3 +2302,47 @@ fn keys_and_mouse_buttons_run_their_own_command() {
         assert_eq!(&screen.app.current_dir(), folder);
     }
 }
+
+#[test]
+fn a_new_star_shows_in_each_panel_at_once() {
+    let Some(profile) = own_profile("a_new_star_shows_in_each_panel_at_once") else {
+        return;
+    };
+    let dir = profile.join("files");
+    let [a, b] = ["a", "b"].map(|name| dir.join(name));
+    fs::create_dir(&dir).unwrap();
+    fs::write(&a, "").unwrap();
+    fs::write(&b, "").unwrap();
+    let mut screen = Screen::new(dir);
+    let ctx = screen.ctx.clone();
+    screen.app.cfg.show_inspector = false;
+    screen.app.run(&ctx, CommandId::SplitRight);
+    // In how many panels the file has one.
+    let stars = |screen: &mut Screen| {
+        let mut texts = screen.frame(vec![]);
+        texts.retain(|(text, _)| text == egui_phosphor::regular::STAR);
+        let has_star = |tab: &&Tab| {
+            let id = egui::Id::new(("row", tab.id, &a));
+            let row = screen.ctx.read_response(id).unwrap().rect;
+            texts.iter().any(|(_, pos)| row.contains(*pos))
+        };
+        screen.app.ws.all_tabs().filter(has_star).count()
+    };
+    let start = Instant::now();
+    while !screen.app.ws.all_tabs().all(|t| t.visible.order.len() == 2) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        screen.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    screen.frame(vec![]);
+    assert_eq!(stars(&mut screen), 0);
+    let tab = screen.app.ws.tab_mut();
+    tab.selection = [a.clone()].into();
+    tab.cursor = Some(a.clone());
+    for expected in [2, 0] {
+        let run = Action::Run(CommandId::ToggleStar);
+        screen.app.actions.push(run);
+        screen.frame(vec![]);
+        assert_eq!(stars(&mut screen), expected);
+    }
+}

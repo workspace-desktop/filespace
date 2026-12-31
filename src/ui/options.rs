@@ -338,6 +338,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Files,
+            "Show stars on files",
+            "Mark each starred file and folder with a star in every view",
+            Kind::Bool(|c| c.show_stars, |c, v| c.show_stars = v),
+        ),
+        s(
+            Files,
             "Click to open",
             "Whether a single or double click opens items",
             Kind::Choice(

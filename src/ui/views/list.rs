@@ -1,7 +1,6 @@
 //! List view: names flowing in vertical columns (column-major) with horizontal scrolling.
 
 use super::*;
-use crate::ui::icons;
 
 const PAD: f32 = 8.0;
 
@@ -70,7 +69,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                             vec2(icon, icon),
                         );
                         let text_x = icon_rect.right() + 10.0;
-                        let text_w = (rect.right() - text_x - 8.0).max(8.0);
+                        let star = star_of(sh, e, &resp);
+                        let star_w = star_room(star, &env.font);
+                        let text_w = (rect.right() - text_x - 8.0 - star_w).max(8.0);
                         let cut = env.is_cut(&e.path);
                         let name = env.label(
                             e,
@@ -93,7 +94,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                             Align::LEFT,
                         ));
                         let drag_zone = Rect::from_x_y_ranges(
-                            rect.left()..=text_x + pre.size().x + 6.0,
+                            rect.left()..=text_x + pre.size().x + star_w + 6.0,
                             rect.y_range(),
                         );
                         let out =
@@ -145,6 +146,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                                 1,
                                 Align::LEFT,
                             ));
+                            let end = egui::pos2(text_x + g.size().x, rect.center().y);
+                            let chosen = selected.then_some(theme.selection_text);
+                            paint_row_star(&ip, star, end, &env.font, chosen, theme);
                             painter.galley(
                                 egui::pos2(text_x, rect.center().y - g.size().y / 2.0),
                                 g,

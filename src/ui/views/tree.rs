@@ -3,7 +3,6 @@
 //! through `DirService::load_children`.
 
 use super::*;
-use crate::ui::icons;
 
 const INDENT: f32 = 20.0;
 
@@ -125,7 +124,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     vec2(icon, icon),
                 );
                 let text_x = icon_rect.right() + 10.0;
-                let text_w = (rect.right() - text_x - 8.0).max(8.0);
+                let star = star_of(sh, e, &resp);
+                let star_w = star_room(star, &env.font);
+                let text_w = (rect.right() - text_x - 8.0 - star_w).max(8.0);
                 let name = env.label(
                     e,
                     &resp,
@@ -148,7 +149,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     Align::LEFT,
                 ));
                 let drag_zone = Rect::from_x_y_ranges(
-                    icon_rect.left() - 4.0..=text_x + pre.size().x + 6.0,
+                    icon_rect.left() - 4.0..=text_x + pre.size().x + star_w + 6.0,
                     rect.y_range(),
                 );
                 let out = item_interact(ui, sh, tab, env, &items, k, &resp, drag_zone, origin);
@@ -236,6 +237,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         1,
                         Align::LEFT,
                     ));
+                    let end = egui::pos2(text_x + g.size().x, rect.center().y);
+                    let chosen = selected.then_some(theme.selection_text);
+                    paint_row_star(&ip, star, end, &env.font, chosen, theme);
                     painter.galley(
                         egui::pos2(text_x, rect.center().y - g.size().y / 2.0),
                         g,

@@ -434,7 +434,7 @@ impl FilespaceApp {
             flatten: tab.query.flatten,
             show_hidden,
             ignore,
-            starred: self.user.starred.clone(),
+            starred: self.user.starred.to_vec(),
         };
         let expanded: Vec<PathBuf> =
             if matches!(tab.prefs.mode, ViewMode::Tree | ViewMode::Columns) && !tab.query.flatten {
@@ -1942,11 +1942,9 @@ impl FilespaceApp {
                         continue;
                     }
                     if starred {
-                        if !self.user.starred.contains(&path) {
-                            self.user.starred.push(path);
-                        }
+                        self.user.starred.add(path);
                     } else {
-                        self.user.starred.retain(|p| p != &path);
+                        self.user.starred.remove(&path);
                     }
                 }
                 self.user_dirty = true;
@@ -2339,7 +2337,7 @@ impl FilespaceApp {
                 self.inspector.refresh_pin();
             }
             self.arrangements.remap(&remapped);
-            if crate::fs::starred::remap(&mut self.user.starred, &remapped) {
+            if self.user.starred.remap(&remapped) {
                 self.user_dirty = true;
             }
             if let Some(p) = self.landing_jobs.remove(&id)
