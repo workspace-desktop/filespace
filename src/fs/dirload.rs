@@ -580,6 +580,8 @@ fn run_load(req: &LoadRequest, latest: &AtomicU64, out: &Out) {
             if cancelled() {
                 return;
             }
+            // (without the slash that versions up to 1 Alpha 2 saved after a renamed file)
+            let path = path.components().as_path();
             match Entry::from_path(path) {
                 Ok(mut e) => {
                     e.rel_parent = path.parent().map(|p| p.display().to_string());
@@ -1176,6 +1178,28 @@ mod tests {
             .unwrap();
         assert_eq!(top.size, Some(5));
         assert!(top.rel_parent.is_none());
+    }
+
+    #[test]
+    fn a_star_saved_with_a_slash_at_the_end_is_listed() {
+        let t = TempDir::new("starred");
+        let file = t.0.join("file");
+        fs::write(&file, "").unwrap();
+        let mut svc = DirService::new(egui::Context::default());
+        let mut load = req(TabId(1), 1, &crate::fs::starred::location(), false);
+        load.starred = vec![file.join("")];
+        svc.load(load);
+        let found = wait_for(&mut svc, Duration::from_secs(5), |e| {
+            matches!(e, DirEvent::Listing { .. })
+        });
+        let [DirEvent::Listing { listing, .. }] = &found[..] else {
+            panic!("{found:?}");
+        };
+        // (as text, because paths with and without the slash are equal)
+        let [entry] = &listing.entries[..] else {
+            panic!("{listing:?}");
+        };
+        assert_eq!(entry.path.as_os_str(), file.as_os_str());
     }
 
     #[test]

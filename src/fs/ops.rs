@@ -989,7 +989,7 @@ enum Swap {
 
 /// `root` joined with `rel`, where an empty `rel` means `root` itself (`join("")` would add a
 /// trailing slash, which makes `lstat` of a file fail with ENOTDIR).
-fn at(root: &Path, rel: &Path) -> PathBuf {
+pub(super) fn at(root: &Path, rel: &Path) -> PathBuf {
     if rel.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
