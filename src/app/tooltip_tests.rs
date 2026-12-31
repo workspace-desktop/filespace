@@ -596,11 +596,16 @@ fn a_hidden_sidebar_says_what_became_of_a_drive() {
     window.press("Eject");
     window.app.cfg.show_sidebar = false;
     let start = Instant::now();
-    while window.app.toasts.is_empty() {
+    let messages = |app: &FilespaceApp| {
+        let said = app.toasts.iter().map(|toast| &toast.text);
+        said.filter(|text| text.starts_with("Could not eject Stick: "))
+            .count()
+    };
+    while messages(&window.app) == 0 {
         assert!(start.elapsed() < Duration::from_secs(60), "no message");
         std::thread::sleep(Duration::from_millis(5));
         window.frame(0.05, None);
     }
-    let said = &window.app.toasts[0].text;
-    assert!(said.starts_with("Could not eject Stick: "), "{said}");
+    window.frame(0.05, None);
+    assert_eq!(messages(&window.app), 1);
 }

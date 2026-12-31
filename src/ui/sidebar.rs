@@ -65,7 +65,8 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                             link: info.is_some_and(|i| i.link),
                             tip: String::new(),
                         };
-                        let r = row(ui, sh, &spec, Id::new(("qa-place", path)));
+                        // (two of them can be the same folder)
+                        let r = row(ui, sh, &spec, Id::new(("qa-place", label, path)));
                         handle_path_row(ui, sh, &r, path, PathRowKind::Place);
                     }
                     if label == "Home" {
@@ -1066,6 +1067,7 @@ fn start_eject(ctx: egui::Context, m: Mount) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::accesskit::{Role, Toggled};
 
     #[test]
     fn place_icons() {
@@ -1089,6 +1091,7 @@ mod tests {
     fn draw(
         ctx: &egui::Context,
         time: f64,
+        places: &[(String, PathBuf)],
         mut add: impl FnMut(&mut egui::Ui, &mut Shared),
     ) -> egui::FullOutput {
         let cfg = crate::config::Config::default();
@@ -1108,7 +1111,7 @@ mod tests {
                 clipboard: &Default::default(),
                 templates: &[],
                 mounts: &[],
-                places: &[],
+                places,
                 assets: &mut crate::ui::assets::AssetCache::with_cache(Default::default(), 1, None),
                 actions: &mut vec![],
                 open_popup: &mut None,
@@ -1123,7 +1126,7 @@ mod tests {
     /// Draw the row of the drive `m` at `time`. Returns the letters and lines that are not
     /// text, and after how long the next frame is due.
     fn draw_drive(ctx: &egui::Context, m: &Mount, time: f64) -> (String, Vec<Lines>, Duration) {
-        let out = draw(ctx, time, |ui, sh| drive_row(ui, sh, m, false));
+        let out = draw(ctx, time, &[], |ui, sh| drive_row(ui, sh, m, false));
         let (mut text, mut lines) = (String::new(), vec![]);
         for shape in out.shapes {
             match shape.shape {
@@ -1150,10 +1153,21 @@ mod tests {
         }
     }
 
+    /// The name of each button and what is said after it, whether it is selected, and whether it is on.
+    fn said(out: egui::FullOutput) -> Vec<(String, Option<Toggled>, bool)> {
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let buttons = tree.nodes.iter().filter(|(_, n)| n.role() == Role::Button);
+        let said = buttons.map(|(_, node)| {
+            let texts = [node.label(), node.description()].map(|text| text.unwrap_or("none"));
+            (texts.join(", "), node.toggled(), !node.is_disabled())
+        });
+        let mut said: Vec<_> = said.collect();
+        said.sort_by(|a, b| a.0.cmp(&b.0));
+        said
+    }
+
     #[test]
     fn a_screen_reader_knows_what_is_there() {
-        use egui::accesskit::{Role, Toggled};
-
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
         ctx.enable_accesskit();
@@ -1170,46 +1184,51 @@ mod tests {
             tip: String::new(),
         };
         let places = [place("Home", true, false), place("Old", false, true)];
-        // the name, what is said after it, and whether it is selected
         let said = || {
-            let out = draw(&ctx, 1., |ui, sh| {
+            said(draw(&ctx, 1., &[], |ui, sh| {
                 section(ui, sh, "screen-reader-test", "Drives", |ui, sh| {
                     for place in &places {
                         row(ui, sh, place, Id::new(&place.label));
                     }
                     drive_row(ui, sh, &m, false);
                 });
-            });
-            let tree = out.platform_output.accesskit_update.unwrap();
-            let buttons = tree.nodes.iter().filter(|(_, n)| n.role() == Role::Button);
-            let said = buttons.map(|(_, node)| {
-                let texts = [node.label(), node.description()].map(|text| text.unwrap_or("none"));
-                (texts.join(", "), node.toggled())
-            });
-            let mut said: Vec<_> = said.collect();
-            said.sort_by(|a, b| a.0.cmp(&b.0));
-            said
+            }))
         };
         let (on, off) = (Some(Toggled::True), Some(Toggled::False));
-        let with = |heading: &str, eject: &str| {
+        let with = |eject: &str, can_eject| {
             let rows = [
-                (heading, None),
-                (eject, None),
-                ("Home, none", on),
-                ("Old, Offline or missing", off),
-                ("Stick, none", off),
+                ("Drives, Expanded", None, true),
+                (eject, None, can_eject),
+                ("Home, none", on, true),
+                ("Old, Offline or missing", off, true),
+                ("Stick, none", off, true),
             ];
-            rows.map(|(texts, selected)| (texts.to_owned(), selected))
+            rows.map(|(texts, selected, is_on)| (texts.to_owned(), selected, is_on))
         };
-        assert_eq!(said(), with("Drives, Expanded", "Eject, Stick"));
+        assert_eq!(said(), with("Eject, Stick", true));
         with_eject(|s| s.busy.insert(m.mount_point.clone()));
         let busy = said();
         with_eject(|s| s.busy.remove(&m.mount_point));
-        assert_eq!(busy, with("Drives, Expanded", "Ejecting…, Stick"));
+        assert_eq!(busy, with("Ejecting…, Stick", false));
 
         let id = Id::new(("qa-section", "screen-reader-test"));
         ctx.data_mut(|d| d.insert_persisted(id, true));
-        assert_eq!(said(), [("Drives, Collapsed".to_owned(), None)]);
+        assert_eq!(said(), [("Drives, Collapsed".to_owned(), None, true)]);
+    }
+
+    #[test]
+    fn two_places_can_be_the_same_folder() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let same = PathBuf::from("/filespace-test/same");
+        let places = ["Documents", "Downloads"].map(|label| (label.to_owned(), same.clone()));
+        let ws = Workspace::new("/filespace-test".into(), Default::default());
+        let said = said(draw(&ctx, 1., &places, |ui, sh| show(ui, sh, &ws)));
+        for (name, _) in &places {
+            let name = format!("{name}, none");
+            assert!(said.iter().any(|(texts, ..)| *texts == name), "{said:?}");
+        }
     }
 
     #[test]
