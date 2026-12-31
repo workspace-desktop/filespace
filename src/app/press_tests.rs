@@ -173,6 +173,67 @@ fn click(pos: Pos2) -> [Vec<Event>; 3] {
     [Event::PointerMoved(pos), button(true), button(false)].map(|e| vec![e])
 }
 
+/// The bar at the bottom says how many of the selected files a filter hides, also when that changes.
+#[test]
+fn the_number_of_hidden_selected_files_is_up_to_date() {
+    let name = "the_number_of_hidden_selected_files_is_up_to_date";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let files = ["a.txt", "b.txt", "c.md"].map(|name| dir.join(name));
+    for file in &files {
+        fs::write(file, "12345").unwrap();
+    }
+    let mut screen = Screen::new(dir);
+    screen.shows(&[&files[0], &files[1], &files[2]]);
+    let all: &[&PathBuf] = &[&files[0], &files[1], &files[2]];
+    let hidden = "(1 hidden by filter)";
+    for (selected, filter, shown, text) in [
+        (&files[1..], "", all, "2 selected · 10 B"),
+        (&files[1..], "txt", &all[..2], hidden),
+        (&files[2..], "txt", &all[..2], hidden),
+        (&files[..1], "txt", &all[..2], "1 selected · 5 B"),
+        (&files[..1], "md", &all[2..], hidden),
+        (&files[..1], "", all, "1 selected · 5 B"),
+    ] {
+        let tab = screen.app.ws.tab_mut();
+        tab.selection = selected.iter().cloned().collect();
+        if tab.query.text != filter {
+            tab.query.text = filter.into();
+            tab.visible_dirty = true;
+        }
+        screen.shows(shown);
+        let texts = screen.frame(vec![]);
+        let mut said = texts.iter().filter(|(t, _)| t.contains(" selected"));
+        assert!(said.next().unwrap().0.ends_with(text), "{texts:?}");
+    }
+}
+
+/// The size of a folder is counted in the background, so the bar can only have it later.
+#[test]
+fn the_size_of_a_selected_folder_is_up_to_date() {
+    let Some(profile) = own_profile("the_size_of_a_selected_folder_is_up_to_date") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    let inner = dir.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    let mut screen = Screen::new(dir);
+    screen.shows(&[&inner]);
+    screen.app.ws.tab_mut().selection = [inner.clone()].into();
+    for (file, text) in [("a", "1 selected · 5 B"), ("b", "1 selected · 10 B")] {
+        fs::write(inner.join(file), "12345").unwrap();
+        screen.app.dirs.invalidate_stats(&inner);
+        let start = Instant::now();
+        while !screen.frame(vec![]).iter().any(|(t, _)| t == text) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{text}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 #[test]
 fn only_the_file_that_was_selected_is_deleted() {
     let Some(profile) = own_profile("only_the_file_that_was_selected_is_deleted") else {

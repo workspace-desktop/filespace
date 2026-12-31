@@ -993,11 +993,7 @@ fn update_neighbors_layout(
     }
     tab.nav_neighbors.key = key;
     tab.nav_neighbors.entries.clear();
-    let Some(pos) = tab
-        .cursor
-        .as_deref()
-        .and_then(|c| items.iter().position(|e| e.path == c))
-    else {
+    let Some(pos) = cursor_pos(tab, items) else {
         return;
     };
     for nav in [Nav::Up, Nav::Down, Nav::Left, Nav::Right] {
@@ -1502,7 +1498,7 @@ fn band_id(tab: &Tab) -> Id {
 
 pub fn band_begin(ui: &Ui, tab: &Tab, start_content: Pos2, additive: bool) {
     let base = if additive {
-        tab.selection.clone()
+        HashSet::clone(&tab.selection)
     } else {
         HashSet::new()
     };

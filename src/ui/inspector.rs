@@ -2152,18 +2152,13 @@ fn audio_prefetch(
             push_audio(&mut out, e, max_neighbors);
         }
         // When the RAM allowance permits more than the 4 immediate arrow-key neighbors,
-        // expand outward along the visible order around the cursor.
+        // expand outward along the visible order around the cursor. This is done in each frame, so it doesn't
+        // go far: in a large folder without audio files, it would go through all of it.
+        const FAR: usize = 64;
         if out.len() < max_neighbors
-            && let Some(cursor) = &tab.cursor
-            && let Some(pos) = tab.visible.order.iter().position(|&i| {
-                tab.listing
-                    .entries
-                    .get(i)
-                    .is_some_and(|e| &e.path == cursor)
-            })
+            && let Some(pos) = tab.cursor_index()
         {
-            let len = tab.visible.order.len();
-            for dist in 1..len {
+            for dist in 1..=FAR {
                 if out.len() >= max_neighbors {
                     break;
                 }
@@ -5561,5 +5556,18 @@ mod tests {
         assert_eq!(audio_prefetch(&ctx, tab, &cfg).len(), 6);
         cfg.asset_cache_mb = 1000;
         assert_eq!(audio_prefetch(&ctx, tab, &cfg).len(), 10);
+
+        // it doesn't look at all files of a large folder
+        let mut entries = vec![tab.listing.entries[0].clone(); 200];
+        for (i, entry) in entries.iter_mut().enumerate().skip(1) {
+            entry.path = format!("/music/{i}.txt").into();
+        }
+        tab.visible.order = (0..entries.len()).collect();
+        tab.listing.entries = Arc::new(entries);
+        tab.nav_neighbors.entries.clear();
+        for (cursor, found) in [(20, 1), (150, 0)] {
+            tab.cursor = Some(tab.listing.entries[cursor].path.clone());
+            assert_eq!(audio_prefetch(&ctx, tab, &cfg).len(), found);
+        }
     }
 }

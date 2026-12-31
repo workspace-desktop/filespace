@@ -68,12 +68,12 @@ impl Filespace {
             return;
         };
         let base = if event.modifiers.control || event.modifiers.shift {
-            self.core.ws.tab().selection.clone()
+            HashSet::clone(&self.core.ws.tab().selection)
         } else {
             HashSet::new()
         };
         let start = event.position - bounds.origin + self.content_offset(id);
-        self.core.ws.tab_mut().selection = base.clone();
+        self.core.ws.tab_mut().selection = base.clone().into();
         self.band = Some(Band {
             panel: id,
             start,
@@ -162,7 +162,7 @@ impl Filespace {
             .panel_mut(band.panel)
             .unwrap()
             .tab_mut()
-            .selection = selected;
+            .selection = selected.into();
         self.band = Some(band);
         cx.notify();
     }

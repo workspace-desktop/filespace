@@ -2399,14 +2399,13 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
 
     // selection
     if !tab.selection.is_empty() {
-        let bytes = selection_bytes(ui, tab, sh);
+        let (bytes, hidden) = selection_sums(ui, tab, sh);
         let n = tab.selection.len();
         let mut text = if bytes > 0 {
             format!("{n} selected · {}", crate::query::format_size(bytes))
         } else {
             format!("{n} selected")
         };
-        let hidden = tab.hidden_selection_count();
         if hidden > 0 {
             text.push_str(&format!(" ({hidden} hidden by filter)"));
         }
@@ -2538,45 +2537,48 @@ fn put_cursor_on_first(tab: &mut Tab) {
     tab.scroll_to_cursor = true;
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SelCache {
-    key: (usize, usize, u64),
-    bytes: u64,
+    key: (usize, u64, u64),
+    files: u64,
+    dirs: std::sync::Arc<[PathBuf]>,
+    in_dirs: (u64, u64),
+    hidden: usize,
 }
 
-/// Total size of the selected items (files + known folder sizes), cached until the selection changes.
-fn selection_bytes(ui: &Ui, tab: &Tab, sh: &Shared) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut x = 0u64;
-    for p in &tab.selection {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        p.hash(&mut h);
-        x ^= h.finish();
-    }
+/// Total size of the selected items (files + known folder sizes), and how many of them are hidden by
+/// filters. For both, all files of the folder are looked at, so this is only done if something has changed.
+fn selection_sums(ui: &Ui, tab: &Tab, sh: &Shared) -> (u64, usize) {
     let key = (
         std::sync::Arc::as_ptr(&tab.listing.entries) as usize,
-        tab.selection.len(),
-        x,
+        tab.selection.version(),
+        tab.visible_gen,
     );
-    let id = Id::new(("sel_bytes", tab.id));
-    if let Some(c) = ui.ctx().data(|d| d.get_temp::<SelCache>(id))
-        && c.key == key
-    {
-        return c.bytes;
-    }
-    let mut bytes = 0u64;
-    for e in tab.listing.entries.iter() {
-        if tab.selection.contains(&e.path) {
-            bytes += if e.is_dir() {
-                sh.dirs.stats(&e.path).map(|s| s.bytes).unwrap_or(0)
-            } else {
-                e.size.unwrap_or(0)
-            };
+    let id = Id::new(("selection_sums", tab.id));
+    let known = ui.ctx().data(|d| d.get_temp::<SelCache>(id));
+    let mut sums = known.filter(|known| known.key == key).unwrap_or_else(|| {
+        let (mut files, mut dirs) = (0, Vec::new());
+        for e in tab.listing.entries.iter() {
+            if !tab.selection.contains(&e.path) {
+                continue;
+            }
+            match e.is_dir() {
+                true => dirs.push(e.path.clone()),
+                false => files += e.size.unwrap_or(0),
+            }
         }
-    }
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(id, SelCache { key, bytes }));
-    bytes
+        SelCache {
+            key,
+            files,
+            in_dirs: sh.dirs.bytes_in(&dirs, None),
+            dirs: dirs.into(),
+            hidden: tab.hidden_selection_count(),
+        }
+    });
+    sums.in_dirs = sh.dirs.bytes_in(&sums.dirs, Some(sums.in_dirs));
+    let result = (sums.files + sums.in_dirs.0, sums.hidden);
+    ui.ctx().data_mut(|d| d.insert_temp(id, sums));
+    result
 }
 
 pub fn type_search_id(tab: crate::workspace::TabId) -> Id {

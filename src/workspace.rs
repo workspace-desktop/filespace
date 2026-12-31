@@ -3,6 +3,7 @@
 
 use crate::model::{Listing, ViewPrefs};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -137,6 +138,60 @@ pub struct LastClick {
     pub count: usize,
 }
 
+/// The paths that are selected. After each change they have another `version`, so that it is known
+/// when to count them again.
+#[derive(Clone, Debug, Default)]
+pub struct Selection {
+    paths: HashSet<PathBuf>,
+    version: u64,
+}
+
+impl Selection {
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+impl From<HashSet<PathBuf>> for Selection {
+    fn from(paths: HashSet<PathBuf>) -> Selection {
+        let version = next_id();
+        Selection { paths, version }
+    }
+}
+
+impl<const N: usize> From<[PathBuf; N]> for Selection {
+    fn from(paths: [PathBuf; N]) -> Selection {
+        HashSet::from(paths).into()
+    }
+}
+
+impl FromIterator<PathBuf> for Selection {
+    fn from_iter<I: IntoIterator<Item = PathBuf>>(paths: I) -> Selection {
+        HashSet::from_iter(paths).into()
+    }
+}
+
+impl PartialEq for Selection {
+    fn eq(&self, other: &Selection) -> bool {
+        self.paths == other.paths
+    }
+}
+
+impl std::ops::Deref for Selection {
+    type Target = HashSet<PathBuf>;
+
+    fn deref(&self) -> &HashSet<PathBuf> {
+        &self.paths
+    }
+}
+
+impl std::ops::DerefMut for Selection {
+    fn deref_mut(&mut self) -> &mut HashSet<PathBuf> {
+        self.version = next_id();
+        &mut self.paths
+    }
+}
+
 #[derive(Debug)]
 pub struct Tab {
     pub id: TabId,
@@ -177,7 +232,9 @@ pub struct Tab {
     pub collapsed_groups: HashSet<String>,
     // --- selection contract (design doc 6.4): cursor, selection and anchor are independent ---
     pub cursor: Option<PathBuf>,
-    pub selection: HashSet<PathBuf>,
+    /// Where the cursor is in `visible.order`, and which cursor and `visible_gen` that is for.
+    cursor_at: RefCell<(Option<PathBuf>, u64, Option<usize>)>,
+    pub selection: Selection,
     pub anchor: Option<PathBuf>,
     pub last_click: Option<LastClick>,
     /// Ask the view to scroll the cursor into view next frame.
@@ -270,7 +327,8 @@ impl Tab {
             label_cache: Default::default(),
             collapsed_groups: HashSet::new(),
             cursor: None,
-            selection: HashSet::new(),
+            cursor_at: Default::default(),
+            selection: Default::default(),
             anchor: None,
             last_click: None,
             scroll_to_cursor: false,
@@ -317,6 +375,26 @@ impl Tab {
             }
         }
         self.type_prefix = Some((needle, now));
+    }
+
+    /// Where the cursor is in the order that is shown.
+    pub fn cursor_index(&self) -> Option<usize> {
+        let cursor = self.cursor.as_ref()?;
+        let order = &self.visible.order;
+        let is_it = |&i: &usize| {
+            let entry = self.listing.entries.get(i);
+            entry.is_some_and(|e| &e.path == cursor)
+        };
+        // (to look for it among all files in each frame takes long in a large folder)
+        let mut known = self.cursor_at.borrow_mut();
+        let is_right = known.0.as_ref() == Some(cursor)
+            && known.1 == self.visible_gen
+            && known.2.is_none_or(|at| order.get(at).is_some_and(is_it));
+        if !is_right {
+            let at = order.iter().position(is_it);
+            *known = (Some(cursor.clone()), self.visible_gen, at);
+        }
+        known.2
     }
 
     pub fn free_requested(&self) -> bool {
@@ -488,7 +566,11 @@ impl Tab {
     }
 
     pub fn cursor_entry(&self) -> Option<&crate::model::Entry> {
-        self.cursor.as_deref().and_then(|p| self.entry(p))
+        let shown = || {
+            let entry = *self.visible.order.get(self.cursor_index()?)?;
+            self.listing.entries.get(entry)
+        };
+        shown().or_else(|| self.entry(self.cursor.as_deref()?))
     }
 
     /// Serializable snapshot for sessions/layouts and reopen-closed-tab.
@@ -945,6 +1027,53 @@ mod tests {
         let id = ws.panels[0].tabs[2].id;
         ws.close_tab(a, 0);
         assert_eq!(ws.panels[0].tabs[ws.panels[0].active].id, id);
+    }
+
+    #[test]
+    fn the_cursor_is_found_again_after_changes() {
+        let entry = |name: &str| {
+            let mut entry = crate::model::Entry::from_path(Path::new("/")).unwrap();
+            entry.path = Path::new("/").join(name);
+            entry
+        };
+        let mut t = Tab::new("/".into(), Default::default());
+        t.listing.entries = ["a", "b", "c"].map(entry).to_vec().into();
+        for (order, cursor, at) in [
+            (vec![2, 0], "c", Some(0)),
+            (vec![2, 0], "a", Some(1)),
+            // (these are hidden)
+            (vec![2, 0], "b", None),
+            (vec![1, 2], "a", None),
+            (vec![1, 2], "b", Some(0)),
+        ] {
+            t.visible_gen += u64::from(order != t.visible.order);
+            t.visible.order = order;
+            t.cursor = Some(Path::new("/").join(cursor));
+            for _ in 0..2 {
+                assert_eq!(t.cursor_index(), at);
+                assert_eq!(t.cursor_entry().map(|e| &e.path), t.cursor.as_ref());
+            }
+        }
+        // the folder is read again, and is not sorted yet
+        t.listing.entries = ["b"].map(entry).to_vec().into();
+        assert_eq!(t.cursor_index(), None);
+        assert_eq!(t.cursor_entry().map(|e| &e.path), t.cursor.as_ref());
+        t.listing.entries = Default::default();
+        assert!(t.cursor_entry().is_none());
+    }
+
+    #[test]
+    fn a_changed_selection_has_another_version() {
+        let mut selection: Selection = ["/a".into(), "/b".into()].into();
+        let mut versions = HashSet::from([Selection::default().version(), selection.version()]);
+        let same = selection.clone();
+        selection.remove(Path::new("/a"));
+        assert!(versions.insert(selection.version()));
+        selection.insert("/a".into());
+        assert!(versions.insert(selection.version()));
+        // (reading it changes nothing)
+        assert!(selection.contains(Path::new("/a")) && selection == same);
+        assert!(!versions.insert(selection.version()));
     }
 
     #[test]
