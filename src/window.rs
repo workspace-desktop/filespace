@@ -5,7 +5,7 @@
 //! preceded by one of a key that no keyboard has, which egui passes on in its place among the
 //! others, and [`return_keys`] turns it into the key that was meant.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use eframe::UserEvent;
@@ -229,20 +229,31 @@ fn kept(logical: &WinitKey, physical: PhysicalKey, held: ModifiersState) -> Opti
     held.control_key().then_some(stand_in)
 }
 
-/// Keys that were already down when the window got the keyboard. X11 reports them once more, and
-/// winit doesn't mark the first of their repeats as one.
+/// Keys that were already down when the window got the keyboard, and whether they have repeated
+/// since. X11 reports them once more, and then their repeats, without a mark on the first one. egui
+/// would take that for a press, and it could answer a question that nobody has read.
+///
+/// (winit looks which keys are down a moment after the window got the keyboard. One that is pressed
+/// in between counts as held, too.)
 #[derive(Default)]
-struct Held(HashSet<PhysicalKey>);
+struct Held(HashMap<PhysicalKey, bool>);
 
 impl Held {
     /// Takes note of the key, and tells whether it is held on instead of pressed.
-    fn holds(&mut self, key: PhysicalKey, pressed: bool, synthetic: bool) -> bool {
+    fn holds(&mut self, key: PhysicalKey, pressed: bool, repeat: bool, synthetic: bool) -> bool {
         if !pressed {
             self.0.remove(&key);
         } else if synthetic {
-            self.0.insert(key);
+            self.0.insert(key, false);
+        } else if let Some(has_repeated) = self.0.get_mut(&key)
+            && std::mem::replace(has_repeated, true)
+            && !repeat
+        {
+            // Only the first repeat has no mark, so this is a new press. That the key was let go
+            // went to another program.
+            self.0.remove(&key);
         }
-        self.0.contains(&key)
+        self.0.contains_key(&key)
     }
 }
 
@@ -266,13 +277,17 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
                 is_synthetic,
             } => {
                 let down = pressed.state.is_pressed();
-                let held = self.held.holds(pressed.physical_key, down, *is_synthetic);
+                let (key, repeat) = (pressed.physical_key, pressed.repeat);
+                if self.held.holds(key, down, repeat, *is_synthetic) && !is_synthetic {
+                    // Wayland doesn't report it at all until it is let go.
+                    return;
+                }
                 if down
                     && !is_synthetic
                     && let Some(stand_in) =
                         kept(&pressed.logical_key, pressed.physical_key, self.modifiers)
                 {
-                    if pressed.repeat || held {
+                    if repeat {
                         // Files are never pasted again, only text. And copying once is enough:
                         // egui would copy the text, whichever shortcut is held.
                         if stand_in == NamedKey::F35 {
@@ -318,6 +333,13 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
     }
 
     fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        // If a shortcut of the desktop has given the window the keyboard, only the desktop gets the
+        // event of the window when its key is let go.
+        if let DeviceEvent::Key(key) = &event
+            && !key.state.is_pressed()
+        {
+            self.held.0.remove(&key.physical_key);
+        }
         self.app.device_event(event_loop, id, event);
     }
 
@@ -403,17 +425,23 @@ mod tests {
     fn a_key_held_since_before_the_focus_is_not_a_press() {
         let mut held = Held::default();
         let [v, c] = [KeyCode::KeyV, KeyCode::KeyC].map(PhysicalKey::Code);
-        assert!(!held.holds(v, true, false));
-        assert!(!held.holds(v, false, false));
-        held.holds(v, true, true); // the window gets the keyboard
-        assert!(held.holds(v, true, false));
-        assert!(!held.holds(c, true, false));
-        assert!(held.holds(v, true, false));
-        assert!(!held.holds(v, false, false));
-        assert!(!held.holds(v, true, false));
-        held.holds(v, true, true);
-        held.holds(v, false, true); // the window loses it again
-        assert!(!held.holds(v, true, false));
+        assert!(!held.holds(v, true, false, false));
+        assert!(!held.holds(v, true, true, false));
+        assert!(!held.holds(v, false, false, false));
+        held.holds(v, true, false, true); // the window gets the keyboard
+        assert!(held.holds(v, true, false, false));
+        assert!(!held.holds(c, true, false, false));
+        assert!(held.holds(v, true, true, false));
+        assert!(!held.holds(v, false, false, false));
+        assert!(!held.holds(v, true, false, false));
+        held.holds(v, true, false, true);
+        held.holds(v, false, false, true); // the window loses it again
+        assert!(!held.holds(v, true, false, false));
+        // Without a word that it was let go, it isn't lost for good.
+        held.holds(v, true, false, true);
+        assert!(held.holds(v, true, false, false));
+        assert!(!held.holds(v, true, false, false));
+        assert!(!held.holds(v, true, true, false));
     }
 
     #[test]
