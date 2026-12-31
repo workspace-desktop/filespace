@@ -1993,7 +1993,8 @@ impl FilespaceApp {
                     offer,
                     follows: since < DropMenu::unread_for(ctx),
                     shown: (None, None),
-                    pressed: false,
+                    ready: None,
+                    pressed: vec![],
                 };
                 if self.drop_menu.is_some() {
                     self.queued_menus.push_back(menu);
@@ -3203,11 +3204,10 @@ impl FilespaceApp {
         use ui::menu::{self, Row};
         use ui::views::DropOp;
         let Some(m) = &mut self.drop_menu else { return };
-        let now = ctx.input(|i| i.time);
-        if now > *m.shown.0.get_or_insert(now) {
+        let (id, now) = (egui::Id::new("drop-menu"), ctx.input(|i| i.time));
+        // (the very first one is drawn for a frame only to measure it, and nobody sees that)
+        if egui::AreaState::load(ctx, id).is_some() && now > *m.shown.0.get_or_insert(now) {
             m.shown.1.get_or_insert(now);
-        } else {
-            ctx.request_repaint();
         }
         // If files are dropped twice, the second menu comes right after an answer to the first. What is left of
         // that (half of a double click, a button or a key that is still down) is not for this one.
@@ -3216,26 +3216,48 @@ impl FilespaceApp {
         } else {
             0.0
         };
-        let read = m.shown.1.is_some_and(|shown| now >= shown + wait);
-        let escape = |e: &egui::Event| {
-            matches!(
-                e,
-                egui::Event::Key {
-                    key: egui::Key::Escape,
-                    pressed: true,
-                    repeat: false,
-                    ..
-                }
-            )
-        };
-        let (press, escape) = ctx.input(|i| (i.pointer.any_pressed(), i.events.iter().any(escape)));
-        if press {
-            m.pressed = read;
+        let left = m.shown.1.map_or(0.0, |shown| shown + wait - now);
+        let is_ready = m.shown.1.is_some() && left <= 0.0;
+        if is_ready {
+            m.ready.get_or_insert(now);
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64(left.max(0.0)));
         }
-        let pressed = m.pressed;
+        // (what comes with the first frame of that has happened before it)
+        let read = m.ready.is_some_and(|ready| now > ready);
+        let clicked = ctx.input_mut(|i| {
+            use egui::{Event, Key};
+            i.events.retain(|e| {
+                let Event::Key { key, repeat, .. } = e else {
+                    return true;
+                };
+                !(*repeat && [Key::Escape, Key::Enter, Key::Space].contains(key))
+            });
+            let mut clicked = vec![];
+            for event in &i.events {
+                let Event::PointerButton {
+                    button, pressed, ..
+                } = event
+                else {
+                    continue;
+                };
+                let before = m.pressed.len();
+                m.pressed.retain(|b| b != button);
+                if *pressed && read {
+                    m.pressed.push(*button);
+                } else if !pressed && m.pressed.len() < before {
+                    clicked.push(*button);
+                }
+            }
+            clicked
+        });
         let answers = |row: egui::Response| {
-            let by_hand = row.clicked_by(egui::PointerButton::Primary);
-            row.clicked() && if by_hand { pressed } else { read }
+            let by = egui::PointerButton::Primary;
+            let counts = match row.clicked_by(by) {
+                true => clicked.contains(&by),
+                false => read,
+            };
+            row.clicked() && counts
         };
         let t = &self.theme;
         let mut pick: Option<Option<DropOp>> = None;
@@ -3254,7 +3276,7 @@ impl FilespaceApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| m.dest_dir.display().to_string());
-        let menu = egui::Area::new(egui::Id::new("drop-menu"))
+        let menu = egui::Area::new(id)
             .order(egui::Order::Foreground)
             // the pointer rests on the menu's title, so whatever was under it loses hover
             // (no tooltip on top of the menu) and the first item is right below it
@@ -3305,6 +3327,9 @@ impl FilespaceApp {
                         }
                     });
                     ui.add_space(2.0);
+                    if m.follows && !is_ready {
+                        ui.disable();
+                    }
                     for (op, icon, text) in [
                         (
                             DropOp::Move,
@@ -3326,7 +3351,8 @@ impl FilespaceApp {
                 });
             });
         });
-        if read && escape || pressed && area.response.clicked_elsewhere() {
+        let escape = read && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escape || !clicked.is_empty() && area.response.clicked_elsewhere() {
             pick.get_or_insert(None);
         }
         if let Some(op) = pick {
@@ -3738,8 +3764,10 @@ struct DropMenu {
     shown: (Option<f64>, Option<f64>),
     /// It came up right after an answer to another one.
     follows: bool,
-    /// The last press of a button came when it could be read.
-    pressed: bool,
+    /// The first frame in which it could be answered.
+    ready: Option<f64>,
+    /// The buttons that went down since then, and are still down.
+    pressed: Vec<egui::PointerButton>,
 }
 
 impl DropMenu {

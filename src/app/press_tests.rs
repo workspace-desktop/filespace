@@ -1024,6 +1024,13 @@ fn the_next_menu_for_a_drop_is_not_answered_unseen() {
     // What was pressed before the second menu could be read isn't for it, no matter when it is let go. How long
     // each frame takes, and what happens in the next one:
     let [_, press, release] = click(Pos2::ZERO).map(|step| step[0].clone());
+    let [_, press_beside, release_beside] = click(pos2(700., 250.)).map(|step| step[0].clone());
+    let second = |mut event: Event| {
+        if let Event::PointerButton { button, .. } = &mut event {
+            *button = PointerButton::Secondary;
+        }
+        event
+    };
     let [enter, tab, other] =
         [Key::Enter, Key::Tab, Key::A].map(|k| key(k, Modifiers::NONE)[0].clone());
     let long = vec![(0.1, vec![]); 5];
@@ -1063,7 +1070,64 @@ fn the_next_menu_for_a_drop_is_not_answered_unseen() {
             "a held Enter and other keys",
             true,
             0.3,
-            [&[(0.02, vec![tab]), (0.02, vec![enter])][..], &held].concat(),
+            [
+                &[(0.02, vec![tab.clone()]), (0.02, vec![enter.clone()])][..],
+                &held,
+            ]
+            .concat(),
+        ),
+        (
+            "Enter that is held since before",
+            true,
+            0.3,
+            [
+                &click[..],
+                &[(0.1, vec![enter])],
+                &long,
+                &long,
+                &[(0.1, vec![tab])],
+                &held,
+            ]
+            .concat(),
+        ),
+        (
+            "an early press beside it, and another button later",
+            true,
+            0.3,
+            [
+                &click[..],
+                &long[..3],
+                &[(0.1, vec![press_beside.clone()])],
+                &long,
+                &[(
+                    0.1,
+                    vec![second(press_beside.clone()), release_beside.clone()],
+                )],
+            ]
+            .concat(),
+        ),
+        (
+            "a click while a frame takes long",
+            true,
+            0.3,
+            [
+                &click[..],
+                &[(0.02, vec![]), (0.02, vec![])],
+                &[(0.7, vec![press.clone(), release.clone()])],
+                &[(0.02, vec![])],
+            ]
+            .concat(),
+        ),
+        (
+            "Escape while a frame takes long",
+            true,
+            0.3,
+            [
+                &click[..],
+                &[(0.02, vec![]), (0.02, vec![])],
+                &[(0.7, escape.clone())],
+            ]
+            .concat(),
         ),
     ] {
         // the second drop is there before the answer to the first, or it comes a little later
@@ -1086,7 +1150,9 @@ fn the_next_menu_for_a_drop_is_not_answered_unseen() {
             let mut waits = late;
             for (step, mut events) in steps.clone() {
                 for event in &mut events {
-                    if let Event::PointerButton { pos, .. } = event {
+                    if let Event::PointerButton { pos, .. } = event
+                        && *pos == Pos2::ZERO
+                    {
                         *pos = row;
                     }
                 }
@@ -1109,6 +1175,7 @@ fn the_next_menu_for_a_drop_is_not_answered_unseen() {
             };
             screen.step = 0.3;
             screen.frame([Key::Enter, Key::Tab, Key::A, Key::Escape].map(up).to_vec());
+            screen.frame(vec![second(release_beside.clone())]);
             (0..3).for_each(|_| drop(screen.frame(vec![])));
             screen.frame(vec![escape[0].clone()]);
             screen.frame(vec![up(Key::Escape)]);
@@ -1116,6 +1183,17 @@ fn the_next_menu_for_a_drop_is_not_answered_unseen() {
             let _ = fs::remove_file(dir.join("1.txt"));
         }
     }
+
+    // The very first one is drawn once before anybody sees it.
+    (0..5).for_each(|_| drop(screen.frame(vec![])));
+    ctx.memory_mut(|m| m.reset_areas());
+    ask_drop(&mut screen, &files[0], &dir, pos2(500., 300.));
+    for _ in 0..3 {
+        screen.frame(escape.clone());
+        assert!(screen.app.drop_menu.is_some());
+    }
+    screen.frame(escape);
+    assert!(screen.app.drop_menu.is_none());
 }
 
 #[test]
