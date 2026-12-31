@@ -2414,7 +2414,7 @@ fn every_view_jumps_to_the_top_and_the_bottom() {
             (true, 1.0, zooms),
             (true, -1.0, zooms),
         ] {
-            screen.step = if modifiers == zooms { 1. / 60. } else { 0.3 };
+            screen.step = if modifiers == zooms { 1. / 60. } else { 0.005 };
             // (from the middle, too)
             for (n, (command, name, edge)) in JUMPS.into_iter().cycle().take(4).enumerate() {
                 let place =
@@ -2548,11 +2548,12 @@ fn a_jump_in_a_small_panel_still_shows_the_last_file() {
             (vec2(160., 600.), 256.),
             (vec2(300., 260.), 256.),
         ];
-        // The lowest is what a divider allows. (There, these two have only room for their heading.)
-        let least = if matches!(mode, Details | Columns) {
-            180
-        } else {
-            160
+        // The lowest is what a divider allows. (There, these two have only room for their heading. Icons begin further
+        // down, and a repository has a row of 24 points below them, so this leaves only 11 points for them.)
+        let least = match mode {
+            Details | Columns => 180,
+            Grid if !free => 141,
+            _ => 160,
         };
         let low = (least..240).step_by(5);
         let low = low.map(|h| (vec2(600., h as f32), 96.));
@@ -2603,6 +2604,36 @@ fn a_jump_in_a_small_panel_still_shows_the_last_file() {
                 assert!(!scrolled.is_at(Edge::Bottom), "{place}: {scrolled:?}");
             }
         }
+    }
+}
+
+/// The files don't fit beside each other any more, so there is another scroll bar below them from then on.
+#[test]
+fn a_jump_counts_the_bar_that_comes_with_it() {
+    let Some(profile) = own_profile("a_jump_counts_the_bar_that_comes_with_it") else {
+        return;
+    };
+    let (dir, files) = long_folder(&profile);
+    let mut screen = Screen::new(dir);
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    let tab = screen.app.ws.tab_mut();
+    tab.prefs.mode = ViewMode::Grid;
+    tab.prefs.free_placement = true;
+    tab.visible_dirty = true;
+    for larger in [1.0, 1.5, 1.0 / 1.5] {
+        for _ in 0..5 {
+            screen.frame(vec![]);
+        }
+        let tab = screen.app.ws.tab_mut();
+        tab.prefs.zoom *= larger;
+        tab.jump_to(Edge::Bottom);
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        let tab = screen.app.ws.tab();
+        let scrolled = tab.scrolled.unwrap();
+        assert!(scrolled.is_at(Edge::Bottom), "{larger}: {scrolled:?}");
+        assert_eq!(tab.jump, None);
     }
 }
 
@@ -2769,7 +2800,7 @@ fn a_narrow_window_keeps_the_buttons_to_jump() {
     }
     assert!(!counted[0] && counted[counted.len() - 1]);
     // Such a panel comes from several splits. The filter stays there.
-    for width in [60, 100, 145, 146] {
+    for width in [45, 50, 77, 78, 100, 145, 146] {
         // (every file has that letter)
         for text in ["", "t"] {
             screen.size.x = width as f32;

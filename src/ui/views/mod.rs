@@ -1669,7 +1669,7 @@ pub struct FileArea {
 impl FileArea {
     /// Call right before `area` is shown in `ui`, and show the one that it returns. It is at most `height` high (don't limit
     /// it anywhere else), and scrolls along `axis`: 0 is sideways, 1 up and down. The last line of files begins `last` after
-    /// the first one.
+    /// the start.
     pub fn new(
         ui: &mut Ui,
         area: egui::ScrollArea,
@@ -1693,8 +1693,15 @@ impl FileArea {
     /// Call in the area: scrolls to the top or the bottom if [`Tab::jump`] asks for it. `all` is the place of everything in
     /// it. A small view stops at the last line of files, because the room below that could fill it.
     pub fn jump(&self, ui: &Ui, tab: &mut Tab, all: Rect) {
-        let Some(edge) = tab.jump.take() else { return };
         let axis = self.axis;
+        let length = ui.clip_rect().size()[axis];
+        let edge = match (tab.jump.take(), tab.jumped.take()) {
+            (Some(edge), _) => edge,
+            // (the other scroll bar came with the jump or went, so the end is somewhere else)
+            (None, Some((edge, before))) if before != length => edge,
+            _ => return,
+        };
+        tab.jumped = Some((edge, length));
         // egui leaves as much room as between two items. What is in view already doesn't move along the other axis.
         let gap = ui.spacing().item_spacing;
         let view = ui.clip_rect();

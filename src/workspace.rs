@@ -267,6 +267,8 @@ pub struct Tab {
     pub scroll_to_cursor: bool,
     /// Ask the view to scroll there next frame.
     pub jump: Option<Edge>,
+    /// The last one that was done, and how long the view was then.
+    pub jumped: Option<(Edge, f32)>,
     /// How far the view is scrolled, if there is anything to scroll.
     pub scrolled: Option<Scrolled>,
     /// After a load completes, put the cursor on this path (e.g. the folder we came up from).
@@ -364,6 +366,7 @@ impl Tab {
             last_click: None,
             scroll_to_cursor: false,
             jump: None,
+            jumped: None,
             scrolled: None,
             pending_cursor: None,
             rename: None,

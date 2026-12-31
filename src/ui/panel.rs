@@ -2248,7 +2248,7 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
     x
 }
 
-/// The least width of the filter field with all of it: its icon, a letter or two, and the button that clears it.
+/// The least width of the filter field with its icon and the button that clears it. A narrower one has only the text.
 const MIN_FILTER: f32 = 64.0;
 
 /// The buttons that jump to the top and the bottom of the files, while there is anything to scroll. Returns where the room
@@ -2326,17 +2326,20 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     ui.painter()
         .rect(fbox, theme.round(8.0), fill, border, StrokeKind::Inside);
     let active_filter = !tab.query.text.is_empty();
-    ui.painter().text(
-        pos2(fbox.left() + 15.0, cy),
-        Align2::CENTER_CENTER,
-        ph::MAGNIFYING_GLASS,
-        FontId::proportional(15.0),
-        if active_filter || has_focus {
-            theme.accent
-        } else {
-            theme.text_dim
-        },
-    );
+    let roomy = box_w >= MIN_FILTER;
+    if roomy {
+        ui.painter().text(
+            pos2(fbox.left() + 15.0, cy),
+            Align2::CENTER_CENTER,
+            ph::MAGNIFYING_GLASS,
+            FontId::proportional(15.0),
+            if active_filter || has_focus {
+                theme.accent
+            } else {
+                theme.text_dim
+            },
+        );
+    }
     if tab.focus_filter {
         tab.focus_filter = false;
         let end = CCursor::new(tab.query.text.chars().count());
@@ -2348,11 +2351,11 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         ui.ctx().memory_mut(|m| m.surrender_focus(fid));
         to_list = true;
     }
-    // (a narrower field has only room for its text, and Esc clears it as well)
-    let clears = active_filter && box_w >= MIN_FILTER;
+    // (Esc clears it as well)
+    let clears = active_filter && roomy;
     let clear_w = if clears { 20.0 } else { 0.0 };
     let edit_r = Rect::from_min_max(
-        pos2(fbox.left() + 28.0, fbox.top()),
+        pos2(fbox.left() + if roomy { 28.0 } else { 6.0 }, fbox.top()),
         pos2(fbox.right() - 4.0 - clear_w, fbox.bottom()),
     );
     let before = tab.query.text.clone();
