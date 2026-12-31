@@ -61,6 +61,13 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1~alpha.2" type="development" date="2026-12-31">
+      <description>
+        <p>Big folders scroll smoothly, "Free placement" says when a folder has too many files for
+          it, and archives made with 7-Zip or bsdtar no longer wait forever or lose files with
+          unusual names.</p>
+      </description>
+    </release>
     <release version="1~alpha" type="development" date="2026-12-30">
       <description>
         <p>The first version for everybody.</p>
