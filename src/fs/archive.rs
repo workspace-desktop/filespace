@@ -31,7 +31,7 @@ use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, ErrorKind, Read};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -148,7 +148,7 @@ impl Tools {
 
     /// Is some installed tool able to create `format`?
     pub fn can_compress(&self, format: ArchiveFormat) -> bool {
-        !compress_plans(self, format, Path::new("/t"), &[]).is_empty()
+        !compress_plans(self, format, Path::new("/t"), &[], &[]).is_empty()
     }
 }
 
@@ -693,10 +693,36 @@ fn compress_with(
             format.extension()
         ));
     }
-    let mut items = Vec::new();
+    let (mut items, mut special) = (Vec::new(), Vec::new());
     for source in sources {
-        items.extend(look_at_all(source, cancel)?);
+        let found = look_at_all(source, cancel)?;
+        items.extend(found.0);
+        special.extend(found.1);
     }
+    // 7-Zip 16 reads names that aren't UTF-8 in ways of its own. Two of them can be the same for it then, so that it
+    // would leave out a file with a pipe, or it doesn't know the pipe that it was told and waits for it.
+    let is_odd = |name: &[u8]| std::str::from_utf8(name).is_err();
+    let other_tools;
+    let tools = match special.first() {
+        Some(first)
+            if items.iter().any(|name| is_odd(name))
+                || special.iter().any(|name| is_odd(name.as_bytes())) =>
+        {
+            other_tools = Tools {
+                sevenz: None,
+                ..tools.clone()
+            };
+            if !other_tools.can_compress(format) {
+                return Err(format!(
+                    "“{}” is a pipe, a socket or a device, and 7-Zip can't leave it out safely here, because some \
+                     names aren't UTF-8. Remove it, or install bsdtar/libarchive.",
+                    first.to_string_lossy()
+                ));
+            }
+            &other_tools
+        }
+        _ => tools,
+    };
     let items = Rc::new(items);
     // The archive is made in a folder of its own, which on most drives only the user can change, because 7-Zip
     // opens it by its name. Where the user can't make or use such a folder, the archive has the hidden name.
@@ -724,7 +750,7 @@ fn compress_with(
     let archive = own.as_ref().map_or(tmp.clone(), |(folder, _)| {
         inside(folder).join(format!("archive{}", format.extension()))
     });
-    let mut plans = compress_plans(tools, format, &archive, &names);
+    let mut plans = compress_plans(tools, format, &archive, &names, &special);
     plans.retain_mut(|plan| {
         plan.cwd = Some(parent.clone());
         plan.items = items.clone();
@@ -3262,9 +3288,13 @@ fn extract_plans(
 }
 
 /// Whether everything in there can be found, for zip: it leaves out an item that is gone, and what it can't get
-/// at in a folder, and doesn't say so. Returns the names that the files, folders and links in there get in a zip.
-fn look_at_all(source: &Path, cancel: &AtomicBool) -> Result<Vec<Vec<u8>>, String> {
-    let mut items = Vec::new();
+/// at in a folder, and doesn't say so. Returns the names that the files, folders and links in there get in a zip,
+/// and the names of what doesn't get into one: pipes, sockets and devices.
+fn look_at_all(
+    source: &Path,
+    cancel: &AtomicBool,
+) -> Result<(Vec<Vec<u8>>, Vec<OsString>), String> {
+    let (mut items, mut special) = (Vec::new(), Vec::new());
     let around = source.parent().unwrap_or(source);
     for entry in walkdir::WalkDir::new(source).follow_root_links(false) {
         if cancel.load(Ordering::Relaxed) {
@@ -3278,8 +3308,9 @@ fn look_at_all(source: &Path, cancel: &AtomicBool) -> Result<Vec<Vec<u8>>, Strin
                 if meta.is_dir() {
                     name.push(b'/');
                 }
-                if meta.is_dir() || meta.is_file() || meta.is_symlink() {
-                    items.push(name);
+                match meta.is_dir() || meta.is_file() || meta.is_symlink() {
+                    true => items.push(name),
+                    false => special.push(OsString::from_vec(name)),
                 }
                 continue;
             }
@@ -3295,15 +3326,17 @@ fn look_at_all(source: &Path, cancel: &AtomicBool) -> Result<Vec<Vec<u8>>, Strin
         let name = name.to_string_lossy();
         return Err(format!("“{name}” could not be read: {why}"));
     }
-    Ok(items)
+    Ok((items, special))
 }
 
-/// Candidate commands to write archive `out` from `names` (relative to the plan's cwd).
+/// Candidate commands to write archive `out` from `names` (relative to the plan's cwd). There are pipes and the like
+/// in there with the names `special`.
 fn compress_plans(
     tools: &Tools,
     format: ArchiveFormat,
     out: &Path,
     names: &[OsString],
+    special: &[OsString],
 ) -> Vec<Plan> {
     let o = out.as_os_str();
     let with_names = |mut p: Plan| {
@@ -3313,11 +3346,19 @@ fn compress_plans(
     };
     let mut v = Vec::new();
     // 7-Zip opens the archive by its name, and would copy what is in one that someone else has put there
-    // (-up0q0). It would also follow links (-snl), and take "*" and "?" in names for anything (-spd).
+    // (-up0q0). It would also follow links (-snl), and take "*" and "?" in names for anything (-spd). For a ZIP, it
+    // would open a pipe and wait for a program that writes to it, so it leaves out what the others can't put there.
     let sevenz = |z: &Path, kind: &str| {
         let args = ["a", kind, "-up0q0", "-snl", "-spd", "-y", "-bd", "-bb0"];
-        let args: Vec<_> = args.into_iter().map(s).chain([o]).collect();
-        with_names(Plan::new(z, &args))
+        let mut plan = Plan::new(z, &args.map(s));
+        let without = |name: &OsString| {
+            let mut without = OsString::from("-x!");
+            without.push(name);
+            without
+        };
+        plan.argv.extend(special.iter().map(without));
+        plan.argv.push(o.into());
+        with_names(plan)
     };
     let tar_flag = |f: ArchiveFormat| match f {
         ArchiveFormat::TarGz => Some((s("-z"), Comp::Gz)),
@@ -4176,6 +4217,7 @@ mod tests {
             ArchiveFormat::Tar,
             Path::new("/d/o.tar"),
             &["-x".into()],
+            &[],
         );
         assert_eq!(
             p[0].argv.iter().rev().take(2).collect::<Vec<_>>(),
@@ -6678,6 +6720,80 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// 7-Zip would open them for a ZIP, and wait until a program writes something.
+    #[test]
+    fn pipes_are_left_out_by_7zip() {
+        let tools = Tools {
+            sevenz: available_tools().sevenz.clone(),
+            ..Default::default()
+        };
+        if tools.sevenz.is_none() {
+            return;
+        }
+        let d = tmpdir("pipes");
+        // (it could take some of these names for an option, a list, another folder or a pattern)
+        let chosen = ["-x", "b\\s", "@at", "c:x", "pipe", "file"].map(|name| d.join(name));
+        for folder in &chosen[..4] {
+            fs::create_dir(folder).unwrap();
+            for name in ["file", "abc", "pip"] {
+                fs::write(folder.join(name), name).unwrap();
+            }
+        }
+        fs::write(&chosen[5], "file").unwrap();
+        fs::write(d.join("-x/pipe"), "not a pipe").unwrap();
+        let pipe = |path: &Path| {
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        };
+        for name in [
+            "b\\s/pipe",
+            "@at/pipe",
+            "c:x/pipe",
+            "-x/a*c",
+            "-x/ p\"\n",
+            "pipe",
+        ] {
+            pipe(&d.join(name));
+        }
+        let _socket = std::os::unix::net::UnixListener::bind(d.join("-x/socket")).unwrap();
+        for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ] {
+            let out = d.join(format!("out{}", format.extension()));
+            fs::create_dir(&out).unwrap();
+            let no = AtomicBool::new(false);
+            let archive = out.join(format!("a{}", format.extension()));
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let made = std::thread::scope(|scope| {
+                let no = &no;
+                scope.spawn(move || {
+                    if wait.recv_timeout(Duration::from_secs(20)).is_err() {
+                        no.store(true, Ordering::Relaxed);
+                    }
+                });
+                let made = compress_with(&tools, &chosen, &archive, format, no);
+                done.send(()).ok();
+                made
+            });
+            let all = extract_with(&tools, &made.unwrap(), &out, &no).unwrap();
+            assert_eq!(names(&all), ["-x", "@at", "b\\s", "c:x", "file"]);
+            assert_eq!(names(&all.join("-x")), ["abc", "file", "pip", "pipe"]);
+            assert_eq!(fs::read(all.join("-x/pipe")).unwrap(), b"not a pipe");
+            for folder in ["@at", "b\\s", "c:x"] {
+                assert_eq!(names(&all.join(folder)), ["abc", "file", "pip"]);
+            }
+        }
+        // For 7-Zip 16, these two have the same name, so it would leave out both.
+        fs::write(d.join("@at/é"), "").unwrap();
+        pipe(&d.join("@at").join(OsStr::from_bytes(b"\xe9")));
+        for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ] {
+            let archive = d.join(format!("odd{}", format.extension()));
+            let made = compress_with(&tools, &chosen, &archive, format, &AtomicBool::new(false));
+            let why = made.unwrap_err();
+            assert!(why.contains("7-Zip can't leave it out safely"), "{why}");
+            assert!(!archive.exists());
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// If a folder can't be read any more after Filespace has looked into it, zip leaves out what is in there, and
     /// doesn't mention it.
     #[test]
@@ -8484,7 +8600,7 @@ mod tests {
         let no = AtomicBool::new(false);
         for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ] {
             let make = |out: &Path, name: &str| {
-                let plans = compress_plans(&tools, format, out, &[name.into()]);
+                let plans = compress_plans(&tools, format, out, &[name.into()], &[]);
                 for plan in plans {
                     run_tool(&plan.cwd(&d), &no).unwrap();
                 }
