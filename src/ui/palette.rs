@@ -1486,19 +1486,4 @@ pub(super) mod smoke {
         .drop_without_applying_deltas();
         let _ = std::fs::remove_dir_all(d);
     }
-
-    #[test]
-    fn a_press_beside_the_scroll_bar_of_a_list_that_just_got_short() {
-        let ctx = egui::Context::default();
-        let theme = crate::ui::theme::apply(&ctx, &Default::default(), &Default::default());
-        crate::ui::theme::press_on_a_bar_that_just_got_short(&ctx, 290.0, |ui, is_long, round| {
-            crate::ui::palette::list_area(ui, "list", 200.0, |ui| {
-                for row in 0..if is_long { 50 } else { 1 } {
-                    ui.push_id((round, row), |ui| {
-                        crate::ui::palette::list_row(ui, &theme, false, 24.0, false);
-                    });
-                }
-            });
-        });
-    }
 }

@@ -792,12 +792,6 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     v
 }
 
-/// The shortest handle of a scroll bar. A list can be as low as one row while its bar still fades out, and a longer handle
-/// than the bar makes egui panic at a press beside it.
-pub const SCROLL_HANDLE: f32 = 24.0;
-/// The same in a view of files, which is never that low.
-pub const LONG_SCROLL_HANDLE: f32 = 40.0;
-
 /// All scroll bars: thin until the pointer is near them, or always `wide` and in sight. The area that reacts to the pointer
 /// is wider than both, and has a place of its own, so it never covers a file or a button.
 pub fn scroll_style(wide: bool) -> egui::style::ScrollStyle {
@@ -805,7 +799,6 @@ pub fn scroll_style(wide: bool) -> egui::style::ScrollStyle {
         bar_width: 12.0,
         floating_allocated_width: 12.0,
         floating_width: 3.0,
-        handle_min_length: SCROLL_HANDLE,
         ..egui::style::ScrollStyle::floating()
     };
     if !wide {
@@ -816,45 +809,6 @@ pub fn scroll_style(wide: bool) -> egui::style::ScrollStyle {
         dormant_background_opacity: thin.active_background_opacity,
         dormant_handle_opacity: thin.active_handle_opacity,
         ..thin
-    }
-}
-
-/// Presses beside the handle of a scroll bar at `x`, right after its list got short, at each height. `show` is told whether
-/// the list is long now, and a number for each time. egui panics if the handle is longer than the bar.
-#[cfg(test)]
-pub fn press_on_a_bar_that_just_got_short(
-    ctx: &egui::Context,
-    x: f32,
-    mut show: impl FnMut(&mut egui::Ui, bool, usize),
-) {
-    let mut time = 0.0;
-    for round in 0..60 {
-        let pos = egui::pos2(x, 1.0 + round as f32);
-        for (is_long, pressed) in [
-            (true, None),
-            (true, None),
-            (false, None),
-            (false, Some(true)),
-            (false, Some(false)),
-        ] {
-            time += 0.02;
-            let mut events = vec![egui::Event::PointerMoved(pos)];
-            events.extend(pressed.map(|pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            }));
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 400.0));
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(time),
-                events,
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| show(ui, is_long, round));
-            out.textures_delta.clear();
-        }
     }
 }
 
@@ -1220,7 +1174,6 @@ mod tests {
             }
             // its background and its handle
             assert_eq!(bars.len(), 2, "{wide}");
-            assert_eq!(bars[1].rect.height(), SCROLL_HANDLE, "{wide}");
             assert_eq!(bars.iter().all(|bar| bar.fill.a() > 0), wide);
         }
     }

@@ -199,7 +199,7 @@ pub enum Edge {
     Bottom,
 }
 
-/// How far a view is scrolled, and how far a jump to the bottom goes.
+/// How far a view is scrolled, and how far a jump to the bottom goes. (There can be some empty room below that.)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scrolled {
     pub offset: f32,
@@ -211,7 +211,7 @@ impl Scrolled {
     pub fn is_at(&self, edge: Edge) -> bool {
         match edge {
             Edge::Top => self.offset < 1.0,
-            Edge::Bottom => self.max - self.offset < 1.0,
+            Edge::Bottom => (self.max - self.offset).abs() < 1.0,
         }
     }
 }

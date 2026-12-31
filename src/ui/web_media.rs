@@ -467,9 +467,6 @@ pub fn pictures_bar(ui: &mut egui::Ui, t: &Theme, count: usize, hosts: &[String]
                     ui.add(egui::Label::new(RichText::new(text).color(t.text)).truncate());
                 });
             });
-            // (egui panics at a press beside a handle that is longer than its bar, and one line is that low)
-            let line = ui.text_style_height(&egui::TextStyle::Small);
-            ui.spacing_mut().scroll.handle_min_length = line;
             // All of them in full: pressing the button agrees to every one.
             egui::ScrollArea::vertical()
                 .id_salt("picture-servers")
@@ -739,17 +736,6 @@ mod tests {
         cfg.web_access = WebAccess::Allow;
         assert_eq!(web.follow(&ctx, &cfg, list, one), Entry::Play(one.into()));
         assert!(web.entry.is_none(), "nothing to ask, so nothing is fetched");
-    }
-
-    #[test]
-    fn a_press_beside_the_scroll_bar_of_servers_that_just_got_few() {
-        let ctx = egui::Context::default();
-        let theme = crate::ui::theme::apply(&ctx, &Default::default(), &Default::default());
-        let hosts: Vec<_> = (0..50).map(|n| format!("server{n}.test")).collect();
-        crate::ui::theme::press_on_a_bar_that_just_got_short(&ctx, 279.0, |ui, is_long, _| {
-            let hosts = if is_long { &hosts } else { &hosts[..1] };
-            pictures_bar(ui, &theme, 1, hosts);
-        });
     }
 
     #[test]

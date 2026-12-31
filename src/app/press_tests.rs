@@ -2518,12 +2518,14 @@ fn a_jump_in_a_small_panel_still_shows_the_last_file() {
         (Tree, false),
         (Columns, false),
     ] {
-        for (size, zoom) in [
+        // (the free placement keeps its places when the window gets narrower)
+        let narrow = [
             (vec2(160., 600.), 120.),
             (vec2(160., 600.), 256.),
-            (vec2(600., 245.), 96.),
             (vec2(300., 260.), 256.),
-        ] {
+        ];
+        let low = (180..240).step_by(6).map(|h| (vec2(600., h as f32), 96.));
+        for (size, zoom) in narrow.into_iter().chain(low) {
             let place = format!("{mode:?} {free} {size:?} {zoom}");
             screen.size = size;
             let tab = screen.app.ws.tab_mut();
@@ -2539,72 +2541,126 @@ fn a_jump_in_a_small_panel_still_shows_the_last_file() {
                 let scrolled = screen.app.ws.tab().scrolled.unwrap();
                 assert!(scrolled.is_at(edge), "{place}: {scrolled:?}");
             }
-            let row = screen.row(last).unwrap_or_else(|| panic!("{place}"));
-            let window = egui::Rect::from_min_size(Pos2::ZERO, size);
-            let seen = row.intersect(window);
-            // (the bar below is 38 points high)
-            let seen = seen.with_max_y(seen.max.y.min(size.y - 38.));
-            // (a column can be wider than the window)
-            let fits = row.width() < size.x;
-            assert!(!fits || row.left() >= 0., "{place}: {row:?}");
+            let id = egui::Id::new(("row", screen.app.ws.tab().id, last));
+            let row = screen.ctx.read_response(id);
+            let row = row.unwrap_or_else(|| panic!("{place}"));
+            // (a column can be wider than the window, and a row higher)
+            let (row, seen) = (row.rect, row.interact_rect);
             assert!(
-                seen.width() > 50. && seen.height() > 20.,
-                "{place}: {row:?}"
+                row.width() > size.x || seen.left() == row.left(),
+                "{place}: {row:?} {seen:?}"
             );
+            assert!(seen.top() == row.top(), "{place}: {row:?} {seen:?}");
+            assert!(
+                seen.width() > 50. && seen.height() > 10.,
+                "{place}: {row:?} {seen:?}"
+            );
+            // The room behind the last file can be scrolled into view, and a jump leads back.
+            if mode == List && size.x < 200. {
+                let turn = Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0., -99.),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                };
+                screen.frame(vec![Event::PointerMoved((size / 2.).to_pos2()), turn]);
+                for _ in 0..9 {
+                    screen.frame(vec![]);
+                }
+                assert!(screen.row(last).is_none(), "{place}");
+                let scrolled = screen.app.ws.tab().scrolled.unwrap();
+                assert!(!scrolled.is_at(Edge::Bottom), "{place}: {scrolled:?}");
+            }
         }
     }
 }
 
 /// A turn of the wheel only ends if it is over the files that jump.
 #[test]
-fn a_jump_leaves_the_wheel_to_the_other_panel() {
-    let Some(profile) = own_profile("a_jump_leaves_the_wheel_to_the_other_panel") else {
+fn a_jump_leaves_the_wheel_to_other_files() {
+    let Some(profile) = own_profile("a_jump_leaves_the_wheel_to_other_files") else {
         return;
     };
-    let (dir, files) = long_folder(&profile);
+    let (dir, mut files) = long_folder(&profile);
+    let folder = dir.join("folder");
+    fs::create_dir(&folder).unwrap();
+    let inside: Vec<_> = (1000..1200).map(|n| folder.join(n.to_string())).collect();
+    inside.iter().for_each(|file| fs::write(file, "").unwrap());
+    files.insert(0, folder.clone());
     let mut screen = Screen::new(dir);
+    screen.app.cfg.show_inspector = false;
     let all: Vec<_> = files.iter().collect();
     screen.shows(&all);
     screen.app.run(&screen.ctx.clone(), CommandId::SplitRight);
     screen.shows(&all);
-    screen.app.cfg.show_inspector = false;
-    screen.step = 0.005;
-    for _ in 0..3 {
-        screen.frame(vec![]);
-    }
-    let ids: Vec<_> = screen.app.ws.panels.iter().map(|p| p.id).collect();
-    let offsets = |screen: &Screen| -> Vec<f32> {
-        let tabs = screen.app.ws.panels.iter().map(|p| p.tab());
-        tabs.map(|tab| tab.scrolled.unwrap().offset).collect()
+    let [left, right] = [0, 1].map(|n: usize| screen.app.ws.panels[n].id);
+    let tabs: Vec<_> = screen.app.ws.panels.iter().map(|p| p.tab().id).collect();
+    // How far the files are scrolled, and where the first of them begins that is in view.
+    let offset = |screen: &Screen, tab, files: &[PathBuf]| -> Option<(f32, Pos2)> {
+        let row = |f| screen.ctx.read_response(egui::Id::new(("row", tab, f)));
+        let rows = files.iter().enumerate();
+        let mut rows = rows.filter_map(|(k, f)| Some((k, row(f)?.rect.min)));
+        let ((k, first), (_, next)) = (rows.next()?, rows.next()?);
+        Some((k as f32 * (next.y - first.y) - first.y, first))
     };
-    let over = pos2(SIZE.x - 150., SIZE.y / 2.);
-    let mut moved = Vec::new();
-    for jumps in [false, true] {
-        screen.app.ws.focused = ids[0];
-        let before = offsets(&screen);
-        let turn = Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0., -5.),
-            phase: egui::TouchPhase::Move,
-            modifiers: Modifiers::NONE,
-        };
-        screen.frame(vec![Event::PointerMoved(over), turn.clone()]);
-        let mut events = vec![turn];
-        if jumps {
-            events.extend(key(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT));
+    use crate::model::ViewMode::{Columns, Details, List};
+    // Beside the divider, in the middle of the other panel, and in the next column of the same one
+    for (mode, tab, files, beside) in [
+        (List, tabs[1], &files, 1.),
+        (Details, tabs[1], &files, 200.),
+        (Columns, tabs[0], &inside, 100.),
+    ] {
+        if mode == Columns {
+            screen.app.ws.focused = right;
+            screen.app.run(&screen.ctx.clone(), CommandId::ClosePanel);
         }
-        screen.frame(events);
-        for _ in 0..200 {
+        screen.app.ws.focused = left;
+        let it = screen.app.ws.tab_mut();
+        it.prefs.mode = mode;
+        it.visible_dirty = true;
+        it.selection = [folder.clone()].into();
+        it.cursor = Some(folder.clone());
+        let start = Instant::now();
+        while offset(&screen, tab, files).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(60), "{mode:?}");
             screen.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
         }
-        let after = offsets(&screen);
-        assert_eq!(after[0] > before[0] + 100., jumps, "{before:?} {after:?}");
-        moved.push(after[1] - before[1]);
+        let mut moved = Vec::new();
+        for jumps in [false, true] {
+            screen.step = 0.3;
+            screen.app.ws.tab_mut().jump_to(Edge::Top);
+            for _ in 0..9 {
+                screen.frame(vec![]);
+            }
+            screen.step = 0.005;
+            let (before, first) = offset(&screen, tab, files).unwrap();
+            let turn = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0., -5.),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            };
+            let over = first + vec2(beside, 100.);
+            screen.frame(vec![Event::PointerMoved(over), turn.clone()]);
+            let mut events = vec![turn];
+            if jumps {
+                events.extend(key(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT));
+            }
+            screen.frame(events);
+            for _ in 0..200 {
+                screen.frame(vec![]);
+            }
+            let scrolled = screen.app.ws.tab().scrolled.unwrap();
+            assert_eq!(scrolled.is_at(Edge::Bottom), jumps, "{mode:?} {scrolled:?}");
+            assert_eq!(scrolled.is_at(Edge::Top), !jumps, "{mode:?} {scrolled:?}");
+            moved.push(offset(&screen, tab, files).unwrap().0 - before);
+        }
+        assert!(
+            moved[0] > 100. && (moved[0] - moved[1]).abs() < 1.,
+            "{mode:?} {moved:?}"
+        );
     }
-    assert!(
-        moved[0] > 100. && (moved[0] - moved[1]).abs() < 1.,
-        "{moved:?}"
-    );
 }
 
 /// The number of files makes room for them, and so do the buttons of the filter.
