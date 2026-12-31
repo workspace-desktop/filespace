@@ -204,8 +204,13 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             size: d.size * k,
         }
     });
+    // (what is on the right doesn't move when the scroll bar comes)
     let avail = ui.available_width();
-    let lay = layout(&cols, &widths, avail);
+    let lay = layout(
+        &cols,
+        &widths,
+        avail - ui.spacing().scroll.allocated_width(),
+    );
     let header_h = (row_h * 0.9).round().max(32.0);
     let icon = row_icon_size(row_h);
     // name text starts after the icon (header label aligned with it)
@@ -368,7 +373,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         .animated(!tab.reveal)
         .show_viewport(ui, |ui, vp| {
             let origin = ui.max_rect().min;
-            let width = ui.max_rect().width().max(avail - 2.0);
+            let width = ui.max_rect().width();
             let total_h = n_rows as f32 * row_h + row_h * 2.0;
             ui.set_min_size(vec2(width, total_h.max(vp.height())));
             let clip = ui.clip_rect();

@@ -16,6 +16,7 @@ use crate::ui::{
     dialogs::accent_button,
     glass, icons,
     menu::{self, Row},
+    theme,
 };
 use crate::workspace::{Destination, Edge, Field, Panel, Tab};
 use egui::text::{CCursor, CCursorRange};
@@ -137,6 +138,7 @@ pub fn show(
                 .id_salt("content"),
         );
         cui.set_clip_rect(content.intersect(ui.clip_rect()));
+        cui.spacing_mut().scroll.handle_min_length = theme::LONG_SCROLL_HANDLE;
         let env = ViewEnv::new(&cui, sh, tab, focused, pid);
         tab.scrolled = None;
         if tab.free_active()

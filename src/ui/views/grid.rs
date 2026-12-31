@@ -120,7 +120,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     };
     let line_h = ui.fonts_mut(|f| f.row_height(&name_font));
     let small_h = ui.fonts_mut(|f| f.row_height(&env.small));
-    let avail_w = (ui.available_width() - 10.0).max(60.0);
+    let avail_w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(60.0);
     // tile ≈ icon + 40 px (labels need room for ~2 lines of text), like Nautilus
     let min_tile_w = (zoom + 40.0).max(if zoom < 40.0 { 84.0 } else { 104.0 });
     let cols = (((avail_w - 2.0 * PAD) / min_tile_w).floor() as usize).max(1);

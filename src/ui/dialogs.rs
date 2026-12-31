@@ -15,7 +15,7 @@ use crate::model::Entry;
 use crate::ui::goto::{display_path, fmt_size};
 use crate::ui::menu;
 use crate::ui::palette::{self, row_colors};
-use crate::ui::{Popup, Shared, Theme, icons, tips::Tip};
+use crate::ui::{Popup, Shared, Theme, icons, theme, tips::Tip};
 use crate::workspace::{Destination, Workspace};
 use egui::{Id, Key, RichText, vec2};
 use egui_phosphor::regular as ph;
@@ -346,7 +346,7 @@ fn run_or_open(
         title_row(ui, &theme, ph::WARNING, RUN_OR_OPEN, theme.error);
         ui.scope(|ui| {
             // (a command can be long; the bar shows that there is more)
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
+            ui.spacing_mut().scroll = theme::scroll_style(true);
             let warning = RichText::new(run_warning(file)).color(theme.text);
             let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
             let mut area = area.max_height(260.0);

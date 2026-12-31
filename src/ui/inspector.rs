@@ -1802,10 +1802,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                                 .color(sh.theme.text_dim),
                         );
                         ui.add_space(12.);
+                        // (with and without the bar: a lower picture could need none, and it would come and go)
+                        let bar = ui.spacing().scroll.allocated_width();
+                        let width = (ui.available_width() - bar).max(1.);
                         egui::ScrollArea::vertical()
                             .id_salt("font-specimen")
                             .show(ui, |ui| {
-                                let width = ui.available_width().max(1.);
                                 ui.add(
                                     egui::Image::new((
                                         texture.id(),
@@ -3744,7 +3746,7 @@ fn player_view(
                         Sense::click_and_drag(),
                     );
                     let thumb_w = (strip.width() * z.len() as f32)
-                        .max(24.0)
+                        .max(super::theme::SCROLL_HANDLE)
                         .min(strip.width());
                     // the thumb keeps a minimum width: map positions through the free track length
                     let free = (strip.width() - thumb_w).max(1.0);
@@ -4392,6 +4394,10 @@ fn properties(
     }
 
     let small = sh.cfg.ui_font_size * 0.92;
+    // (the lowest panel has less room than a handle, and egui panics at a press beside one that is longer than its bar)
+    let height = ui.available_height();
+    let handle = &mut ui.spacing_mut().scroll.handle_min_length;
+    *handle = handle.min(height / 2.0);
     egui::ScrollArea::vertical()
         .id_salt("inspector-props-scroll")
         .auto_shrink([false, false])
@@ -4446,15 +4452,25 @@ mod tests {
         cfg: &crate::config::Config,
         view: impl Fn(&mut egui::Ui, &mut Shared),
     ) -> Vec<(String, Rect)> {
+        written_after(vec![vec![]; 2], cfg, view)
+    }
+
+    /// The same after a frame with each of `events`.
+    fn written_after(
+        events: Vec<Vec<egui::Event>>,
+        cfg: &crate::config::Config,
+        view: impl Fn(&mut egui::Ui, &mut Shared),
+    ) -> Vec<(String, Rect)> {
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
         let theme = crate::ui::theme::apply(&ctx, cfg, &Default::default());
         let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 32);
         let dirs = crate::fs::dirload::DirService::new(ctx.clone());
         let mut texts = vec![];
-        for _ in 0..2 {
+        for events in events {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 900.0))),
+                events,
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
@@ -4484,6 +4500,29 @@ mod tests {
             texts = out.shapes.iter().filter_map(|s| text(&s.shape)).collect();
         }
         texts
+    }
+
+    /// egui panics at a press beside a handle that is longer than its bar.
+    #[test]
+    fn a_press_on_the_scroll_bar_of_the_lowest_properties() {
+        let entry = Entry::from_path(Path::new("Cargo.toml")).unwrap();
+        // (60 points with the edges of a card)
+        let room = Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(300.0, 17.0));
+        for y in 0..17 {
+            let pos = room.right_top() + vec2(-11.0, y as f32 + 0.5);
+            let press = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            };
+            // (at once, like a finger: the handle gets wide under a pointer)
+            let events = [vec![], vec![], vec![egui::Event::PointerMoved(pos), press]];
+            written_after(events.into(), &Default::default(), |ui, sh| {
+                let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(room));
+                properties(&mut inside, sh, &entry.path, Some(&entry), None);
+            });
+        }
     }
 
     #[test]

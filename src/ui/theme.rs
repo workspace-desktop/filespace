@@ -792,6 +792,33 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     v
 }
 
+/// The shortest handle of a scroll bar. A list can be as low as one row while its bar still fades out, and a longer handle
+/// than the bar makes egui panic at a press beside it.
+pub const SCROLL_HANDLE: f32 = 24.0;
+/// The same in a view of files, which is never that low.
+pub const LONG_SCROLL_HANDLE: f32 = 40.0;
+
+/// All scroll bars: thin until the pointer is near them, or always `wide` and in sight. The area that reacts to the pointer
+/// is wider than both, and has a place of its own, so it never covers a file or a button.
+pub fn scroll_style(wide: bool) -> egui::style::ScrollStyle {
+    let thin = egui::style::ScrollStyle {
+        bar_width: 12.0,
+        floating_allocated_width: 12.0,
+        floating_width: 3.0,
+        handle_min_length: SCROLL_HANDLE,
+        ..egui::style::ScrollStyle::floating()
+    };
+    if !wide {
+        return thin;
+    }
+    egui::style::ScrollStyle {
+        floating_width: 8.0,
+        dormant_background_opacity: thin.active_background_opacity,
+        dormant_handle_opacity: thin.active_handle_opacity,
+        ..thin
+    }
+}
+
 fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme, fs: f32, mono: f32) {
     style.text_styles = [
         (TextStyle::Small, FontId::proportional((fs * 0.82).round())),
@@ -827,11 +854,7 @@ fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme, fs: f32, mo
     s.slider_width = (160.0 * scale).round();
     s.combo_width = (160.0 * scale).round();
     s.text_edit_width = (240.0 * scale).round();
-    s.scroll = egui::style::ScrollStyle {
-        bar_width: 8.0,
-        floating_width: 3.0,
-        ..egui::style::ScrollStyle::floating()
-    };
+    s.scroll = scroll_style(cfg.wide_scroll_bars);
 
     let animate = cfg.animations;
     style.animation_time = if animate { 1.0 / 10.0 } else { 0.0 };
@@ -1119,6 +1142,47 @@ mod tests {
             // egui's own parts go along.
             let visuals = &ctx.global_style().visuals;
             assert_eq!((visuals.dark_mode, visuals.panel_fill), (t.dark, t.bg));
+        }
+    }
+
+    /// What a bar looks like while the pointer is somewhere else.
+    #[test]
+    fn scroll_bars_are_always_wide_with_the_option() {
+        for (wide, width) in [(false, 3.0), (true, 8.0)] {
+            let ctx = egui::Context::default();
+            let cfg = Config {
+                wide_scroll_bars: wide,
+                ..Default::default()
+            };
+            apply(&ctx, &cfg, &Default::default());
+            let mut bars = Vec::new();
+            // (it fades in)
+            for _ in 0..30 {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 200.0));
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let area = egui::ScrollArea::vertical().auto_shrink(false);
+                    area.show(ui, |ui| ui.set_min_height(100_000.0));
+                });
+                out.textures_delta.clear();
+                bars = out
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(bar) if (bar.rect.width() - width).abs() < 0.01 => {
+                            Some(bar.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            }
+            // its background and its handle
+            assert_eq!(bars.len(), 2, "{wide}");
+            assert_eq!(bars[1].rect.height(), SCROLL_HANDLE, "{wide}");
+            assert_eq!(bars.iter().all(|bar| bar.fill.a() > 0), wide);
         }
     }
 }

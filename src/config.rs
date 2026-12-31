@@ -188,6 +188,8 @@ pub struct Config {
     pub ui_font_follow_system: bool,
     /// Mouse-wheel scroll speed multiplier (1.0 ≈ three rows per wheel notch).
     pub scroll_speed: f32,
+    /// Scroll bars are always wide and in sight, not only under the pointer.
+    pub wide_scroll_bars: bool,
     pub inspector_font_size: f32,
     pub inspector_keep_playing: bool,
     /// Show Markdown files formatted instead of as source text.
@@ -306,6 +308,7 @@ impl Default for Config {
             ui_font_size: 13.0,
             ui_font_follow_system: true,
             scroll_speed: 1.0,
+            wide_scroll_bars: false,
             inspector_font_size: 13.0,
             inspector_keep_playing: false,
             inspector_markdown: true,

@@ -2530,3 +2530,90 @@ fn a_narrow_window_keeps_the_buttons_to_jump() {
     }
     assert!(!counted[0] && counted[counted.len() - 1]);
 }
+
+/// It is wider than the bar, but beside the files, so a press is either for the one or for the other.
+#[test]
+fn a_scroll_bar_can_be_grabbed_beside_it_and_covers_no_file() {
+    let name = "a_scroll_bar_can_be_grabbed_beside_it_and_covers_no_file";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let (dir, files) = long_folder(&profile);
+    let mut screen = Screen::new(dir);
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    screen.app.cfg.show_sidebar = false;
+    screen.app.cfg.show_inspector = false;
+    let button = |pos, pressed| {
+        vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    let area = 12.;
+    use crate::model::ViewMode::{Columns, Details, Grid, List, Tree};
+    for wide in [false, true] {
+        screen.app.cfg.wide_scroll_bars = wide;
+        for mode in [Details, List, Grid, Tree, Columns] {
+            let place = format!("{mode:?} {wide}");
+            let tab = screen.app.ws.tab_mut();
+            tab.prefs.mode = mode;
+            tab.visible_dirty = true;
+            tab.selection = [files[1].clone()].into();
+            tab.cursor = Some(files[1].clone());
+            tab.jump_to(Edge::Top);
+            for _ in 0..5 {
+                screen.frame(vec![]);
+            }
+            let row = |screen: &Screen, file| screen.row(file).unwrap();
+            let first = row(&screen, &files[0]);
+            // where the view ends, and the way along its bar
+            let end = match mode {
+                List => screen.size.y - 38.,
+                Columns => first.left() + 260.,
+                _ => screen.size.x,
+            };
+            // (icons have more room around them)
+            let start = first.min - egui::Vec2::splat(if mode == Grid { 15. } else { 0. });
+            let on_bar = |beside: f32, along: f32| match mode {
+                List => pos2(start.x + along, end - beside),
+                _ => pos2(end - beside, start.y + along),
+            };
+            // no file reaches below it
+            let shown: Vec<_> = files.iter().filter_map(|f| screen.row(f)).collect();
+            assert!(shown.len() > 9, "{place}");
+            for row in shown {
+                let last = if mode == List {
+                    row.bottom()
+                } else {
+                    row.right()
+                };
+                assert!(last <= end - area, "{place}: {row:?} {end}");
+            }
+            // The handle is long enough to be grabbed below its middle: nothing moves yet.
+            let from = on_bar(area - 1., 28.);
+            screen.frame(vec![Event::PointerMoved(from)]);
+            screen.frame(button(from, true));
+            screen.frame(vec![]);
+            let offset = |screen: &Screen| screen.app.ws.tab().scrolled.unwrap().offset;
+            assert_eq!(offset(&screen), 0., "{place}");
+            let to = on_bar(area - 1., 90.);
+            screen.frame(vec![Event::PointerMoved(to)]);
+            screen.frame(button(to, false));
+            screen.frame(vec![]);
+            assert!(offset(&screen) > 100., "{place}: {}", offset(&screen));
+            let tab = screen.app.ws.tab();
+            assert_eq!(tab.selection, [files[1].clone()].into(), "{place}");
+            // Right beside it is the file.
+            if matches!(mode, Details | Tree | Columns) {
+                let seen = files.iter().filter(|f| screen.row(f).is_some()).nth(5);
+                let file = seen.unwrap().clone();
+                let at = pos2(end - area - 5., row(&screen, &file).center().y);
+                screen.take(&click(at), 0b111);
+                let tab = screen.app.ws.tab();
+                assert_eq!(tab.selection, [file].into(), "{place}");
+            }
+        }
+    }
+}

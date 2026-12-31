@@ -124,6 +124,8 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
         .auto_shrink([false, false])
         .stick_to_right(true)
         .show(ui, |ui| {
+            // (above the scroll bar)
+            let height = ui.available_height();
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.;
                 for (index, column) in columns.iter().enumerate() {
@@ -164,17 +166,19 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                 .auto_shrink([false, false])
                                 .max_height(height - 35.)
                                 .show_rows(ui, row_h, items.len(), |ui, range| {
+                                    // (beside the scroll bar)
+                                    let width = ui.available_width().min(258.);
                                     if index == active {
                                         // (`ui` has only the rows in view)
                                         let above = range.start as f32 * step;
                                         let min = ui.max_rect().min - vec2(0., above);
                                         let gap = ui.spacing().item_spacing.y;
-                                        let all = vec2(258., items.len() as f32 * step - gap);
+                                        let all = vec2(width, items.len() as f32 * step - gap);
                                         jump(ui, tab, Rect::from_min_size(min, all), 1);
                                     }
                                     for k in range {
                                         let entry = items[k];
-                                        let size = vec2(258., row_h);
+                                        let size = vec2(width, row_h);
                                         let (rect, _) =
                                             ui.allocate_exact_size(size, Sense::hover());
                                         let response = ui.interact(

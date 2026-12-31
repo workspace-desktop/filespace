@@ -18,7 +18,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let row_h = env.row_h;
     let icon = row_icon_size(row_h);
     let col_w = (260.0 * (tab.prefs.zoom / 96.0).clamp(0.75, 1.6)).round();
-    let avail_h = (ui.available_height() - 12.0).max(row_h);
+    let avail_h = (ui.available_height() - ui.spacing().scroll.allocated_width()).max(row_h);
     let rows_per_col = (((avail_h - 2.0 * PAD) / row_h).floor() as usize).max(1);
     let n = items.len();
     let n_cols = n.div_ceil(rows_per_col);
