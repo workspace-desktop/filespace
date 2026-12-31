@@ -117,7 +117,8 @@ Ubuntu and the `PKGBUILD` for Arch. Three things have to be set in the project t
    publishes nothing. Try the files.
 4. Make the source package for the build service, first in a test project. Try each package in a
    virtual machine, as a new install and as an update of the last version.
-5. Push the tag. The workflow stops if it isn't the version in `Cargo.toml`. It builds in a
+5. Wait until Silas has approved the version, as [AGENTS.md](../AGENTS.md#releases) describes.
+   Then push the tag on the approved commit. The workflow stops if it isn't the version in `Cargo.toml`. It builds in a
    container with Ubuntu 22.04, so the program runs there and on everything newer, and publishes
    `filespace-1-alpha-linux-x86_64.tar.gz`, `filespace-1-alpha-x86_64.AppImage` and
    `SHA256SUMS.txt`.
