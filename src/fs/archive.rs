@@ -712,10 +712,11 @@ fn compress_with(
                 sevenz: None,
                 ..tools.clone()
             };
-            if !other_tools.can_compress(format) {
+            // (bsdtar gives all of them the same name in a .7z)
+            if format == ArchiveFormat::SevenZ || !other_tools.can_compress(format) {
                 return Err(format!(
                     "“{}” is a pipe, a socket or a device, and 7-Zip can't leave it out safely here, because some \
-                     names aren't UTF-8. Remove it, or install bsdtar/libarchive.",
+                     names aren't UTF-8. Remove it, or make a .tar.gz archive.",
                     first.to_string_lossy()
                 ));
             }
@@ -6784,9 +6785,14 @@ mod tests {
         // For 7-Zip 16, these two have the same name, so it would leave out both.
         fs::write(d.join("@at/é"), "").unwrap();
         pipe(&d.join("@at").join(OsStr::from_bytes(b"\xe9")));
-        for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ] {
+        for (format, tools) in [
+            (ArchiveFormat::Zip, &tools),
+            (ArchiveFormat::SevenZ, &tools),
+            // (bsdtar can't write all names to such an archive)
+            (ArchiveFormat::SevenZ, available_tools()),
+        ] {
             let archive = d.join(format!("odd{}", format.extension()));
-            let made = compress_with(&tools, &chosen, &archive, format, &AtomicBool::new(false));
+            let made = compress_with(tools, &chosen, &archive, format, &AtomicBool::new(false));
             let why = made.unwrap_err();
             assert!(why.contains("7-Zip can't leave it out safely"), "{why}");
             assert!(!archive.exists());
