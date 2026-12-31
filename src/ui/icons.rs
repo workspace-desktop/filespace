@@ -68,7 +68,8 @@ fn special_folder_badge(entry: &Entry, sh: &Shared) -> Option<&'static str> {
 /// instead, the folders with a badge for XDG and network folders.
 pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut Shared, size: f32) {
     let (drawn, front) = paint_entry_shape(painter, rect, entry, sh, size);
-    paint_entry_marks(painter, (drawn, front), entry, None, drawn, sh, size);
+    let marks = (None, Rect::EVERYTHING);
+    paint_entry_marks(painter, (drawn, front), entry, marks, sh, size);
 }
 
 fn is_remote(entry: &Entry, sh: &Shared) -> bool {
@@ -126,8 +127,7 @@ pub fn paint_entry_marks(
     painter: &Painter,
     (drawn, front): (Rect, Front),
     entry: &Entry,
-    star: Option<StarShape>,
-    within: Rect,
+    (star, within): (Option<StarShape>, Rect),
     sh: &Shared,
     size: f32,
 ) {
@@ -278,19 +278,17 @@ pub fn paint_badges(
     star: Option<(StarShape, f32)>,
     theme: &Theme,
 ) {
-    let mut rect = rect.intersect(within);
-    let mut link = link.map(|size| (size * 0.45).clamp(10.0, 32.0));
-    let mut star = star.map(|(shape, size)| (shape, (size * 0.3).clamp(10.0, 32.0)));
-    if let (Some(link), Some((_, star))) = (&mut link, &mut star) {
-        // On a tiny icon or a narrow picture they would cover each other.
-        let both = (*link + *star) * INSIDE;
-        let missing = (both - rect.width()).max(0.0);
-        rect = rect.expand2(vec2(missing / 2.0, 0.0)).intersect(within);
-        // (a panel can be too narrow for both)
-        let fit = (rect.width() / both).clamp(0.1, 1.0);
-        *link *= fit;
-        *star *= fit;
-    }
+    let link = link.map(|size| (size * 0.45).clamp(10.0, 32.0));
+    let star = star.map(|(shape, size)| (shape, (size * 0.3).clamp(10.0, 32.0)));
+    // On a tiny icon or a narrow picture they would cover each other, or stand beside it.
+    let width = (link.unwrap_or(0.0) + star.map_or(0.0, |(_, size)| size)) * INSIDE;
+    let rect = rect.intersect(within);
+    let missing = (width - rect.width()).max(0.0);
+    let rect = rect.expand2(vec2(missing / 2.0, 0.0)).intersect(within);
+    // (a panel can be too narrow for them)
+    let fit = (rect.width() / width).clamp(0.1, 1.0);
+    let link = link.map(|size| size * fit);
+    let star = star.map(|(shape, size)| (shape, size * fit));
     if let Some(s) = link {
         let left = rect.left() - s * (1.0 - INSIDE);
         let font = FontId::proportional(s * 0.8);

@@ -128,6 +128,22 @@ fn deep_in_a_narrow_tree_the_star_leaves_the_room_to_the_name() {
 }
 
 #[test]
+fn the_star_of_an_icon_that_is_out_of_view_is_not_on_the_arrow_that_opens_the_folder() {
+    let mut view = DropView::new(ViewMode::Tree, SortKey::Name, false);
+    let folder = view.folder.clone();
+    let entry = Entry::from_path(&folder).unwrap();
+    view.user.starred.add(folder);
+    view.width = 160.;
+    for depth in 0..12 {
+        view.tab.tree_rows = Arc::new(vec![(depth, entry.clone())]);
+        view.frame(vec![]);
+        let output = view.frame(vec![]);
+        let [star, arrow] = [ph::STAR, ph::CARET_RIGHT].map(|glyph| drawn(&output, glyph)[0]);
+        assert!(star.min.x > arrow.max.x, "{depth}: {star:?}, {arrow:?}");
+    }
+}
+
+#[test]
 fn a_click_on_the_star_only_selects_the_file() {
     for mode in VIEWS {
         let mut view = DropView::new(mode, SortKey::Name, false);
@@ -185,37 +201,54 @@ fn a_screen_reader_says_that_a_file_has_a_star() {
 }
 
 #[test]
-fn the_badges_of_a_link_and_a_star_both_fit() {
+fn badges_stay_on_their_tile_and_beside_each_other() {
     let ctx = egui::Context::default();
     crate::ui::install_fonts(&ctx);
     let theme = Theme::filespace_dark();
-    for size in [
+    let icons = [
         vec2(16., 16.),
         vec2(96., 96.),
         vec2(256., 256.),
         // a narrow and a flat picture
         vec2(9., 256.),
         vec2(256., 9.),
-    ] {
-        let icon = Rect::from_center_size(egui::pos2(200., 200.), size);
-        let size = size.max_elem();
-        let mut output = ctx.run_ui(Default::default(), |ui| {
-            let star = Some((StarShape::Star, size));
-            let all = ui.max_rect();
-            icons::paint_badges(ui.painter(), (icon, all), Some(size), star, &theme);
-        });
-        output.textures_delta.clear();
-        let badges = output.shapes.iter().filter_map(|s| match &s.shape {
-            Shape::Rect(badge) => Some(badge.rect),
-            _ => None,
-        });
-        let [link, star] = badges.collect::<Vec<_>>()[..] else {
-            panic!("not two badges");
-        };
-        assert!(link.contains_rect(drawn(&output, ph::ARROW_UP_RIGHT)[0]));
-        assert!(star.contains_rect(drawn(&output, ph::STAR)[0]));
-        // (each begins at a whole pixel)
-        assert!(link.max.x <= star.min.x + 1., "{link:?}, {star:?}");
-        assert!(link.intersects(icon) && star.intersects(icon));
+    ];
+    let tiles = [8., 22., 40., 70., 600.];
+    let marks = [(true, true), (true, false), (false, true)];
+    for (size, tile) in icons.iter().flat_map(|i| tiles.map(|t| (*i, t))) {
+        let icon = Rect::from_center_size(egui::pos2(400., 400.), size);
+        let tile = Rect::from_center_size(icon.center(), vec2(tile, 300.));
+        for (link, star) in marks {
+            let place = format!("{size:?} {tile:?} {link} {star}");
+            let size = size.max_elem();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let star = star.then_some((StarShape::Star, size));
+                let link = link.then_some(size);
+                icons::paint_badges(ui.painter(), (icon, tile), link, star, &theme);
+            });
+            output.textures_delta.clear();
+            let badges = output.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(badge) => Some(badge.rect),
+                _ => None,
+            });
+            let badges: Vec<_> = badges.collect();
+            let glyphs = [(link, ph::ARROW_UP_RIGHT), (star, ph::STAR)];
+            let glyphs = glyphs.iter().filter(|(shown, _)| *shown);
+            assert_eq!(badges.len(), glyphs.clone().count(), "{place}");
+            for (badge, (_, glyph)) in badges.iter().zip(glyphs) {
+                let glyph = drawn(&output, glyph)[0];
+                // (each begins at a whole pixel, and a tenth of it is beside the icon)
+                assert!(badge.expand(0.5).contains_rect(glyph), "{place}: {glyph:?}");
+                let edge = badge.width() * 0.1 + 0.6;
+                assert!(
+                    tile.expand(edge).contains_rect(*badge),
+                    "{place}: {badge:?}"
+                );
+                assert!(badge.intersects(icon), "{place}: {badge:?}");
+            }
+            if let [link, star] = badges[..] {
+                assert!(link.max.x <= star.min.x + 1., "{place}: {link:?}, {star:?}");
+            }
+        }
     }
 }

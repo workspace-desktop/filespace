@@ -345,7 +345,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         let preview = sh.assets.folder_preview(&e.path, e.modified, px);
                         paint_folder_preview(&ip, drawn, &preview, front, theme);
                     }
-                    icons::paint_entry_marks(&ip, (drawn, front), e, star, within, sh, zoom);
+                    icons::paint_entry_marks(&ip, (drawn, front), e, (star, within), sh, zoom);
                 }
 
                 let name_rect = Rect::from_min_size(
