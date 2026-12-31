@@ -220,7 +220,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     ip.multiply_opacity(0.45);
                 }
                 let shape = icons::paint_entry_shape(&ip, icon_rect, e, sh, icon);
-                icons::paint_entry_marks(&ip, shape, e, on_icon, shape.0, sh, icon);
+                icons::paint_entry_marks(&ip, shape, e, on_icon, rect, sh, icon);
                 if tab.rename.as_ref().is_some_and(|r| r.path == e.path) {
                     let er = Rect::from_x_y_ranges(
                         text_x - 4.0..=rect.right() - 4.0,

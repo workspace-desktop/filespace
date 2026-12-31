@@ -330,7 +330,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     let link = e.is_symlink.then_some(zoom.min(32.0));
                     // (a tiny picture isn't enlarged that much)
                     let star = star.map(|star| (star, zoom.min(r.size().max_elem())));
-                    icons::paint_badges(&ip, r.intersect(within), link, star, theme);
+                    icons::paint_badges(&ip, (r, within), link, star, theme);
                     drew = true;
                 }
                 if !drew {

@@ -120,8 +120,8 @@ pub fn paint_entry_shape(
 }
 
 /// The badge on Filespace's own folder icon and those for a link and a `star`, over what
-/// [`paint_entry_shape`] has drawn. Those two stay `within` a part of it. (In a row, the star is
-/// after the name instead, if there is room.)
+/// [`paint_entry_shape`] has drawn. Those two stay `within` the place of the entry. (In a row, the
+/// star is after the name instead, if there is room.)
 pub fn paint_entry_marks(
     painter: &Painter,
     (drawn, front): (Rect, Front),
@@ -156,9 +156,9 @@ pub fn paint_entry_marks(
         } else {
             drawn
         };
-        let shape = shape.intersect(within);
         let star = star.map(|star| (star, size));
-        paint_badges(painter, shape, link.then_some(size), star, sh.theme);
+        let link = link.then_some(size);
+        paint_badges(painter, (shape, within), link, star, sh.theme);
     }
 }
 
@@ -269,20 +269,27 @@ impl StarShape {
 
 /// Badges at the bottom of an icon or picture in `rect`, each for an icon of the size that comes
 /// with it: on the left for a link, and on the right for a star. That for a link is always drawn,
-/// because icon themes often have this one as a tiny bitmap only.
+/// because icon themes often have this one as a tiny bitmap only. Only a small part of a badge can
+/// be outside of `within`: see [`INSIDE`].
 pub fn paint_badges(
     painter: &Painter,
-    mut rect: Rect,
+    (rect, within): (Rect, Rect),
     link: Option<f32>,
     star: Option<(StarShape, f32)>,
     theme: &Theme,
 ) {
-    let link = link.map(|size| (size * 0.45).clamp(10.0, 32.0));
-    let star = star.map(|(shape, size)| (shape, (size * 0.3).clamp(10.0, 32.0)));
-    if let (Some(link), Some((_, star))) = (link, star) {
+    let mut rect = rect.intersect(within);
+    let mut link = link.map(|size| (size * 0.45).clamp(10.0, 32.0));
+    let mut star = star.map(|(shape, size)| (shape, (size * 0.3).clamp(10.0, 32.0)));
+    if let (Some(link), Some((_, star))) = (&mut link, &mut star) {
         // On a tiny icon or a narrow picture they would cover each other.
-        let missing = (link + star) * INSIDE - rect.width();
-        rect = rect.expand2(vec2(missing.max(0.0) / 2.0, 0.0));
+        let both = (*link + *star) * INSIDE;
+        let missing = (both - rect.width()).max(0.0);
+        rect = rect.expand2(vec2(missing / 2.0, 0.0)).intersect(within);
+        // (a panel can be too narrow for both)
+        let fit = (rect.width() / both).clamp(0.1, 1.0);
+        *link *= fit;
+        *star *= fit;
     }
     if let Some(s) = link {
         let left = rect.left() - s * (1.0 - INSIDE);

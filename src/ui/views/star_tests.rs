@@ -76,14 +76,25 @@ fn a_long_name_leaves_room_for_the_star() {
 fn the_star_stays_on_the_tile_of_a_large_icon_in_a_narrow_panel() {
     let mut view = DropView::new(ViewMode::Grid, SortKey::Name, false);
     view.tab.prefs.zoom = 256.;
-    for path in [view.folder.clone(), view.file.clone()] {
+    let [folder, file] = [view.folder.clone(), view.file.clone()];
+    let link = folder.join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    for path in [folder, file, link.clone()] {
+        view.show(path.parent().unwrap(), &[&path]);
         view.user.starred.add(path.clone());
-        for width in [160., 200., 272., 300., 600.] {
+        for width in [70., 100., 160., 200., 272., 300., 600.] {
             view.width = width;
             view.frame(vec![]);
-            let star = drawn(&view.frame(vec![]), ph::STAR)[0];
+            let output = view.frame(vec![]);
+            let star = drawn(&output, ph::STAR)[0];
             let tile = view.row(&path);
             assert!(tile.contains_rect(star), "{width}: {star:?} in {tile:?}");
+            let arrow = drawn(&output, ph::ARROW_UP_RIGHT);
+            assert_eq!(arrow.len(), (path == link) as usize);
+            for arrow in arrow {
+                assert!(tile.contains_rect(arrow), "{width}: {arrow:?} in {tile:?}");
+                assert!(arrow.max.x < star.min.x, "{width}: {arrow:?}, {star:?}");
+            }
         }
         view.user.starred.remove(&path);
     }
@@ -190,7 +201,8 @@ fn the_badges_of_a_link_and_a_star_both_fit() {
         let size = size.max_elem();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let star = Some((StarShape::Star, size));
-            icons::paint_badges(ui.painter(), icon, Some(size), star, &theme);
+            let all = ui.max_rect();
+            icons::paint_badges(ui.painter(), (icon, all), Some(size), star, &theme);
         });
         output.textures_delta.clear();
         let badges = output.shapes.iter().filter_map(|s| match &s.shape {
