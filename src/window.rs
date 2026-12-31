@@ -26,6 +26,7 @@ use winit::keyboard::{
 };
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::platform::wayland::EventLoopExtWayland;
+use winit::platform::x11::ActiveEventLoopExtX11;
 use winit::window::WindowId;
 
 /// The keys that egui keeps, and what stands in for them.
@@ -233,27 +234,32 @@ fn kept(logical: &WinitKey, physical: PhysicalKey, held: ModifiersState) -> Opti
 /// since. X11 reports them once more, and then their repeats, without a mark on the first one. egui
 /// would take that for a press, and it could answer a question that nobody has read.
 ///
-/// (winit looks which keys are down a moment after the window got the keyboard. One that is pressed
-/// in between counts as held, too.)
+/// winit asks which keys are down a moment after the window got the keyboard. If one was let go in
+/// between, winit doesn't know of it, but its repeats are already waiting among the other events. So
+/// a press counts as held as long as the window `is_new` to the keyboard: until all of those have
+/// come. That can also be a key that was really pressed in that moment.
 #[derive(Default)]
-struct Held(HashMap<PhysicalKey, bool>);
+struct Held {
+    keys: HashMap<PhysicalKey, bool>,
+    is_new: bool,
+}
 
 impl Held {
     /// Takes note of the key, and tells whether it is held on instead of pressed.
     fn holds(&mut self, key: PhysicalKey, pressed: bool, repeat: bool, synthetic: bool) -> bool {
         if !pressed {
-            self.0.remove(&key);
-        } else if synthetic {
-            self.0.insert(key, false);
-        } else if let Some(has_repeated) = self.0.get_mut(&key)
+            self.keys.remove(&key);
+        } else if synthetic || (self.is_new && !repeat) {
+            self.keys.insert(key, !synthetic);
+        } else if let Some(has_repeated) = self.keys.get_mut(&key)
             && std::mem::replace(has_repeated, true)
             && !repeat
         {
             // Only the first repeat has no mark, so this is a new press. That the key was let go
             // went to another program.
-            self.0.remove(&key);
+            self.keys.remove(&key);
         }
-        self.0.contains_key(&key)
+        self.keys.contains_key(&key)
     }
 }
 
@@ -267,9 +273,10 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match &event {
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::Focused(true) => self.held.is_new = event_loop.is_x11(),
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
-                self.held.0.clear();
+                self.held = Held::default();
             }
             WindowEvent::KeyboardInput {
                 device_id,
@@ -338,12 +345,13 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
         if let DeviceEvent::Key(key) = &event
             && !key.state.is_pressed()
         {
-            self.held.0.remove(&key.physical_key);
+            self.held.keys.remove(&key.physical_key);
         }
         self.app.device_event(event_loop, id, event);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.held.is_new = false;
         self.app.about_to_wait(event_loop);
     }
 
@@ -442,6 +450,17 @@ mod tests {
         assert!(held.holds(v, true, false, false));
         assert!(!held.holds(v, true, false, false));
         assert!(!held.holds(v, true, true, false));
+        assert!(!held.holds(v, false, false, false));
+        // Let go before winit asks: only the events that were waiting tell of it.
+        held.is_new = true;
+        assert!(held.holds(v, true, false, false));
+        assert!(!held.holds(v, false, false, false));
+        assert!(held.holds(c, true, false, false));
+        held.is_new = false;
+        assert!(held.holds(c, true, true, false));
+        assert!(!held.holds(v, true, false, false));
+        assert!(!held.holds(c, false, false, false));
+        assert!(!held.holds(c, true, false, false));
     }
 
     #[test]
