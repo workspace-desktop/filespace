@@ -1,10 +1,11 @@
 //! Shared surfaces and command rows for egui menus.
-use super::{Shared, glass, theme, tips::Tip};
+use super::{Shared, glass, outside, theme, tips::Tip};
 use crate::commands::CommandId;
+use crate::native_menu::{Place, Side};
 use egui::containers::menu::{MenuState, SubMenu};
 use egui::{
-    Align2, Atom, AtomExt, Button, Color32, FontId, Frame, Id, Margin, Popup, Response, ScrollArea,
-    Shape, Stroke, Style, TextStyle, Ui, Widget, WidgetText, vec2,
+    Align2, Atom, AtomExt, Button, Color32, FontId, Frame, Id, LayerId, Margin, Order, Popup,
+    Response, ScrollArea, Shape, Stroke, Style, TextStyle, Ui, Vec2, Widget, WidgetText, vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -43,15 +44,17 @@ fn measure_width<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     result
 }
 
-fn contents<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let frame = Frame::menu(ui.style());
-    let height = (ui.ctx().content_rect().height() - frame.total_margin().sum().y).max(0.0);
+/// Returns the size of the menu if nothing is in its way.
+fn contents(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Vec2 {
+    let around = Frame::menu(ui.style()).total_margin().sum();
+    let height = (ui.ctx().content_rect().height() - around.y).max(0.0);
     ui.set_max_height(height);
-    measure_width(ui, |ui| {
-        let area = ScrollArea::vertical().max_height(height).show(ui, add);
-        room_for_bar(ui, area.content_size.y > height);
-        area.inner
-    })
+    let rows = measure_width(ui, |ui| {
+        let rows = ScrollArea::vertical().max_height(height).show(ui, add);
+        room_for_bar(ui, rows.content_size.y > height);
+        rows.content_size.y
+    });
+    around + vec2(ui.min_rect().width(), rows)
 }
 
 /// The scroll bar comes beside the rows only in the frame after they are measured.
@@ -88,7 +91,33 @@ pub fn combo(ui: &mut Ui, combo: egui::ComboBox, add: impl FnOnce(&mut Ui)) {
 }
 
 pub fn popup(popup: Popup<'_>, add: impl FnOnce(&mut Ui)) {
-    popup.style(style).show(|ui| contents(ui, add));
+    show(popup, Side::Below, 0.0, add);
+}
+
+/// One with more in it than rows, below the right end of its button.
+pub fn popover(popup: Popup<'_>, add: impl FnOnce(&mut Ui)) {
+    const GAP: f32 = 6.0;
+    let popup = popup.align(egui::RectAlign::BOTTOM_END).gap(GAP);
+    show(popup, Side::BelowEnd, GAP, add);
+}
+
+fn show(popup: Popup<'_>, side: Side, gap: f32, add: impl FnOnce(&mut Ui)) {
+    let (ctx, id, anchor) = (popup.ctx().clone(), popup.get_id(), popup.get_anchor());
+    let show = || {
+        let shown = popup.style(style).show(|ui| contents(ui, add));
+        shown.map(|menu| menu.inner)
+    };
+    // (where the pointer was is only known now)
+    let place = |size| {
+        Some(Place {
+            beside: anchor.rect(id, &ctx)?,
+            side,
+            gap,
+            size,
+        })
+    };
+    let layer = LayerId::new(Order::Foreground, id);
+    outside::show(&ctx, layer, None, show, place);
 }
 
 pub fn context(response: &Response, add: impl FnOnce(&mut Ui)) {
@@ -157,7 +186,24 @@ impl<'a> Row<'a> {
         let id = SubMenu::id_from_widget_id(ui.next_auto_id());
         let open = MenuState::from_ui(ui, |state, _| state.open_item == Some(id));
         let response = self.trailing(ph::CARET_RIGHT).show(ui, open);
-        SubMenu::new().show(ui, &response, |ui| contents(ui, add));
+        // (as `SubMenu` does it)
+        let around = Frame::menu(ui.style()).total_margin().sum();
+        let place = |size| {
+            Some(Place {
+                beside: response.interact_rect.expand2(vec2(0.0, around.y / 2.0)),
+                side: Side::Right,
+                // They touch: on a window between them, the pointer could give that the keyboard.
+                // (The room is up to two points wider than what is in it.)
+                gap: around.x / 2.0 - 2.0,
+                size,
+            })
+        };
+        let show = || {
+            let shown = SubMenu::new().show(ui, &response, |ui| contents(ui, add));
+            shown.map(|menu| menu.inner)
+        };
+        let layer = LayerId::new(Order::Foreground, id);
+        outside::show(ui.ctx(), layer, Some(ui.layer_id()), show, place);
     }
 
     fn show(self, ui: &mut Ui, open: bool) -> Response {

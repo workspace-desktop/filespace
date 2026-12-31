@@ -3,6 +3,7 @@
 //! A label that is cut off (`egui::Label::truncate`) shows all of its text by itself. One with another tooltip needs
 //! `show_tooltip_when_elided(false)`, or both of them appear.
 
+use crate::ui::outside;
 use egui::{Galley, Rect, Response, Tooltip, WidgetText};
 
 pub trait Tip {
@@ -43,10 +44,14 @@ impl Tip for Response {
         if text.is_empty() || self.is_covered() || is_second(&self) {
             return self;
         }
-        match self.enabled() {
-            true => self.on_hover_text(text),
-            false => self.on_disabled_hover_text(text),
-        }
+        outside::tooltip(&self, |item| {
+            let item = item.clone();
+            match item.enabled() {
+                true => item.on_hover_text(text),
+                false => item.on_disabled_hover_text(text),
+            };
+        });
+        self
     }
 
     fn tip_beside_menu(self, text: impl Into<WidgetText>) -> Response {
@@ -60,12 +65,14 @@ impl Tip for Response {
             self.ctx.request_repaint_after_secs(delay - rested);
             return self;
         }
-        let mut tooltip = Tooltip::for_widget(&self);
-        tooltip.popup = tooltip.popup.open(true);
-        tooltip.show(|ui| {
-            // (as `on_hover_text` does)
-            ui.set_max_width(ui.spacing().tooltip_width);
-            ui.label(text);
+        outside::tooltip(&self, |item| {
+            let mut tooltip = Tooltip::for_widget(item);
+            tooltip.popup = tooltip.popup.open(true);
+            tooltip.show(|ui| {
+                // (as `on_hover_text` does)
+                ui.set_max_width(ui.spacing().tooltip_width);
+                ui.label(text);
+            });
         });
         self
     }

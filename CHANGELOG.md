@@ -14,6 +14,9 @@ All notable changes to this project are documented here. The format follows
   `Alt+Shift+Down` do the same, and what is selected stays. Options → Layout → "Jump buttons"
   turns the buttons off.
 - Options → Appearance → "Wide scroll bars": always show them, and wide.
+- A menu that is too high for the window opens at its full height and reaches past the edge of the
+  window, and so do the menus in it. It only scrolls if it is higher than the screen. Options →
+  Appearance → "Menus past the window" turns it off.
 
 ### Changed
 

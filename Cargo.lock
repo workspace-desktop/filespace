@@ -2375,6 +2375,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "smithay-client-toolkit 0.19.2",
  "svgtypes 0.16.1",
  "tempfile",
  "truck-meshalgo",
@@ -2387,8 +2388,10 @@ dependencies = [
  "walkdir",
  "wayland-backend",
  "wayland-client",
+ "wayland-cursor",
  "wayland-protocols 0.32.13",
  "winit",
+ "x11rb",
  "zip",
  "zstd",
 ]

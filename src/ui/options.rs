@@ -260,6 +260,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             "Show tooltips when hovering buttons and items",
             Kind::Bool(|c| c.show_tooltips, |c, v| c.show_tooltips = v),
         ),
+        s(
+            Appearance,
+            "Menus past the window",
+            "Open a menu that is too high for the window in full, past its edge, instead of scrolling it",
+            Kind::Bool(|c| c.menus_past_window, |c, v| c.menus_past_window = v),
+        ),
         // ---------------- files
         s(
             Files,
