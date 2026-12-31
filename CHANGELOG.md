@@ -19,6 +19,7 @@ All notable changes to this project are documented here. The format follows
 
 - On X11, a key that is still held down from another window, such as Enter, no longer opens a file
   or answers a question when Filespace gets the keyboard.
+- The ring in place of the eject button turns while a drive is being ejected. It stood still.
 
 ## 1 Alpha 2 (1-alpha.2) - 2026-12-31
 

@@ -645,19 +645,19 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         if br.hovered() {
             ui.painter().rect_filled(b, t.corner_radius, t.hover);
         }
-        let glyph = if ejecting {
-            ph::CIRCLE_NOTCH
+        let color = if br.hovered() { t.text } else { dim };
+        if ejecting {
+            turning_ring(ui, b.center(), fs, color);
         } else {
-            ph::EJECT
-        };
-        ui.painter().text(
-            b.center(),
-            egui::Align2::CENTER_CENTER,
-            glyph,
-            FontId::proportional(fs),
-            if br.hovered() { t.text } else { dim },
-        );
-        let br = br.on_hover_text("Eject");
+            ui.painter().text(
+                b.center(),
+                egui::Align2::CENTER_CENTER,
+                ph::EJECT,
+                FontId::proportional(fs),
+                color,
+            );
+        }
+        let br = br.on_hover_text(if ejecting { "Ejecting…" } else { "Eject" });
         if br.clicked() && !ejecting {
             start_eject(ui.ctx().clone(), m.clone());
         }
@@ -783,6 +783,35 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
 }
 
 // ---------------------------------------------------------------------- helpers
+
+/// About 30 frames a second. (egui takes the time of a frame off.)
+const RING_FRAME: Duration = Duration::from_millis(50);
+
+/// Phosphor's `CIRCLE_NOTCH` at the font size `fs`, turning once a second. (`egui::Spinner` has lines
+/// that are much too thick for this size.)
+fn turning_ring(ui: &egui::Ui, center: egui::Pos2, fs: f32, color: Color32) {
+    use std::f32::consts::TAU;
+    const GAP: f32 = TAU / 8.0;
+    const PARTS: u8 = 32;
+
+    let rect = Rect::from_center_size(center, vec2(fs, fs));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let turned = ui.input(|i| i.time).fract() as f32 * TAU;
+    // (the gap is at the top at first)
+    let start = turned - TAU / 4.0 + GAP / 2.0;
+    let points = (0..=PARTS).map(|i| {
+        let angle = start + (TAU - GAP) * f32::from(i) / f32::from(PARTS);
+        center + fs * 0.375 * egui::Vec2::angled(angle)
+    });
+    // (looks as strong as the lines of the icon)
+    let stroke = Stroke::new(fs / 13.0, color);
+    ui.painter()
+        .add(egui::Shape::line(points.collect(), stroke));
+    // (enough for a ring of this size, and a slow drive can take minutes)
+    ui.ctx().request_repaint_after(RING_FRAME);
+}
 
 fn display_name(p: &Path) -> String {
     p.file_name()
@@ -983,24 +1012,32 @@ fn start_eject(ctx: egui::Context, m: Mount) {
     if !with_eject(|s| s.busy.insert(m.mount_point.clone())) {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let name = if m.label.is_empty() {
+        m.mount_point.display().to_string()
+    } else {
+        m.label.clone()
+    };
+    let end = |mount_point: &Path, msg| {
+        with_eject(|s| {
+            s.busy.remove(mount_point);
+            s.messages.push(msg);
+        });
+    };
+    let (drive, called) = (m.mount_point.clone(), name.clone());
+    let spawned = std::thread::Builder::new()
         .name("eject".into())
         .spawn(move || {
-            let name = if m.label.is_empty() {
-                m.mount_point.display().to_string()
-            } else {
-                m.label.clone()
-            };
             let msg = match crate::fs::mounts::eject(&m) {
                 Ok(()) => format!("{name} can be safely removed"),
                 Err(e) => format!("Could not eject {name}: {e}"),
             };
-            with_eject(|s| {
-                s.busy.remove(&m.mount_point);
-                s.messages.push(msg);
-            });
+            end(&m.mount_point, msg);
             ctx.request_repaint();
         });
+    // (or the ring would turn forever)
+    if let Err(e) = spawned {
+        end(&drive, format!("Could not eject {called}: {e}"));
+    }
 }
 
 #[cfg(test)]
@@ -1024,5 +1061,91 @@ mod tests {
     fn display_names() {
         assert_eq!(display_name(Path::new("/a/b")), "b");
         assert_eq!(display_name(Path::new("/")), "/");
+    }
+
+    /// Draw the row of the drive `m` at `time`. Returns the letters and lines that are not
+    /// text, and after how long the next frame is due.
+    fn draw_drive(ctx: &egui::Context, m: &Mount, time: f64) -> (String, Vec<Lines>, Duration) {
+        let cfg = crate::config::Config::default();
+        let theme = crate::ui::theme::apply(ctx, &cfg, &Default::default());
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(220., 200.))),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut sh = Shared {
+                cfg: &cfg,
+                user: &Default::default(),
+                theme: &theme,
+                // (a context of their own: what they load asks for frames, too)
+                dirs: &crate::fs::dirload::DirService::new(Default::default()),
+                clipboard: &Default::default(),
+                templates: &[],
+                mounts: &[],
+                places: &[],
+                assets: &mut crate::ui::assets::AssetCache::with_cache(Default::default(), 1, None),
+                actions: &mut vec![],
+                open_popup: &mut None,
+                focused_panel: crate::workspace::PanelId(1),
+            };
+            drive_row(ui, &mut sh, m, false);
+        });
+        out.textures_delta.clear();
+        let (mut text, mut lines) = (String::new(), vec![]);
+        for shape in out.shapes {
+            match shape.shape {
+                egui::Shape::Text(t) => text.push_str(t.galley.text()),
+                egui::Shape::Path(p) => lines.push(p.points),
+                _ => {}
+            }
+        }
+        let next = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        (text, lines, next)
+    }
+
+    type Lines = Vec<egui::Pos2>;
+
+    #[test]
+    fn the_ring_turns_while_a_drive_is_ejected() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let m = Mount {
+            mount_point: "/filespace-test/turning-ring".into(),
+            device: "/dev/none".into(),
+            fs_type: "ext4".into(),
+            label: "Stick".into(),
+            total: 100,
+            free: 50,
+            removable: true,
+        };
+        // (the first frames ask for another one in any case)
+        for _ in 0..5 {
+            draw_drive(&ctx, &m, 1.);
+        }
+        let (text, lines, next) = draw_drive(&ctx, &m, 1.);
+        assert!(text.contains(ph::EJECT) && lines.is_empty(), "{lines:?}");
+        assert!(next > RING_FRAME, "{next:?}");
+
+        with_eject(|s| s.busy.insert(m.mount_point.clone()));
+        let rings = [2., 2.25, 2.5].map(|time| {
+            let (text, mut lines, next) = draw_drive(&ctx, &m, time);
+            assert!(!text.contains(ph::EJECT) && !text.contains(ph::CIRCLE_NOTCH));
+            assert!(next <= RING_FRAME, "{next:?}");
+            assert_eq!(lines.len(), 1);
+            lines.remove(0)
+        });
+        with_eject(|s| s.busy.remove(&m.mount_point));
+
+        // half a turn moves each point to the other side of the same middle
+        let middle = |from: usize, to: usize| rings[from][0] + (rings[to][0] - rings[from][0]) / 2.;
+        for (a, b) in rings[0].iter().zip(&rings[2]) {
+            assert!((*a + (*b - *a) / 2.).distance(middle(0, 2)) < 0.01);
+        }
+        let radius = rings[0][0].distance(middle(0, 2));
+        assert!(radius > 3., "{radius}");
+        // and a quarter goes clockwise
+        let [from, to] = [0, 1].map(|n| rings[n][0] - middle(0, 2));
+        assert!((from.rot90() * -1. - to).length() < 0.01, "{from} {to}");
     }
 }
