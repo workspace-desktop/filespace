@@ -120,7 +120,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     };
     let line_h = ui.fonts_mut(|f| f.row_height(&name_font));
     let small_h = ui.fonts_mut(|f| f.row_height(&env.small));
-    let avail_w = (ui.available_width() - 10.0).max(60.0);
+    let avail_w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(60.0);
     // tile ≈ icon + 40 px (labels need room for ~2 lines of text), like Nautilus
     let min_tile_w = (zoom + 40.0).max(if zoom < 40.0 { 84.0 } else { 104.0 });
     let cols = (((avail_w - 2.0 * PAD) / min_tile_w).floor() as usize).max(1);
@@ -190,7 +190,12 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     } else {
         egui::ScrollArea::vertical().id_salt(("grid", tab.id))
     };
-    scroll
+    let rows = index
+        .as_ref()
+        .map_or(n_rows as f32, |idx| idx.extent.1 as f32 / UNIT as f32);
+    let last_row = offset.y + (rows - 1.0).max(0.0) * tile_h;
+    let (files, scroll) = FileArea::new(ui, scroll, f32::INFINITY, last_row, 1);
+    let area = scroll
         .auto_shrink([false, false])
         .animated(!tab.reveal)
         .show_viewport(ui, |ui, vp| {
@@ -215,6 +220,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             ctrl_wheel_zoom(ui, tab, clip);
             background_interact(ui, sh, tab, clip, origin);
             scroll_to_cursor(ui, tab, &items, origin, &rect_of);
+            files.jump(ui, tab, ui.min_rect());
 
             let r0 = ((vp.min.y - PAD) / tile_h).floor().max(0.0) as usize;
             let r1 = (((vp.max.y - PAD) / tile_h).ceil().max(0.0) as usize).min(n_rows);
@@ -530,6 +536,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             band_update(ui, tab, &items, origin, clip, theme, &hit);
             drag_autoscroll(ui, env, clip);
         });
+    files.note(tab, &area);
 }
 
 #[cfg(test)]

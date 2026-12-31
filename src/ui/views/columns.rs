@@ -101,7 +101,8 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
     let height = ui.available_height();
     // The rows have gaps between them.
     let step = row_h + ui.spacing().item_spacing.y;
-    let page = ((height - 30.) / step).max(1.) as usize;
+    let bar = ui.spacing().scroll.allocated_width();
+    let page = ((height - 30. - bar) / step).max(1.) as usize;
     if keyboard_allowed(ui, tab, env.focused) {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
             sh.run(CommandId::GoUp);
@@ -123,6 +124,8 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
         .auto_shrink([false, false])
         .stick_to_right(true)
         .show(ui, |ui| {
+            // (above the scroll bar)
+            let height = ui.available_height();
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.;
                 for (index, column) in columns.iter().enumerate() {
@@ -158,14 +161,25 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                             {
                                 scroll = scroll.vertical_scroll_offset((top - view.y / 2.).max(0.));
                             }
-                            scroll
+                            let last_row = items.len().saturating_sub(1) as f32 * step;
+                            let (files, scroll) = FileArea::new(ui, scroll, view.y, last_row, 1);
+                            let area = scroll
                                 .id_salt(("finder-column", tab.id, &column.path))
                                 .auto_shrink([false, false])
-                                .max_height(height - 35.)
                                 .show_rows(ui, row_h, items.len(), |ui, range| {
+                                    // (beside the scroll bar)
+                                    let width = ui.available_width().min(258.);
+                                    if index == active {
+                                        // (`ui` has only the rows in view)
+                                        let above = range.start as f32 * step;
+                                        let min = ui.max_rect().min - vec2(0., above);
+                                        let gap = ui.spacing().item_spacing.y;
+                                        let all = vec2(width, items.len() as f32 * step - gap);
+                                        files.jump(ui, tab, Rect::from_min_size(min, all));
+                                    }
                                     for k in range {
                                         let entry = items[k];
-                                        let size = vec2(258., row_h);
+                                        let size = vec2(width, row_h);
                                         let (rect, _) =
                                             ui.allocate_exact_size(size, Sense::hover());
                                         let response = ui.interact(
@@ -292,6 +306,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                     }
                                 });
                             if index == active {
+                                files.note(tab, &area);
                                 rename_housekeeping(ui, sh, tab, &items);
                             }
                         },

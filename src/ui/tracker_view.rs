@@ -732,29 +732,38 @@ pub fn samples(ui: &mut egui::Ui, t: &Theme, status: &TrackerStatus, font_size: 
 
     let list_area = body.available_rect_before_wrap();
     let pad_y = 4.0;
-    let usable_h = (list_area.height() - 2.0 * pad_y).max(row_h);
-    let (rows_per_col, col_count) = sample_columns(names.len(), usable_h, row_h);
     let num_prefix_w = 20.0 + (digits as f32 + 2.0) * char_w;
     let min_col_w = num_prefix_w + 10.0 * char_w + 18.0;
-    let mut col_widths = Vec::with_capacity(col_count);
-    for col in 0..col_count {
-        let start = col * rows_per_col;
-        let end = (start + rows_per_col).min(names.len());
-        let mut widest = 0.0f32;
-        for name in &names[start..end] {
-            let w = if name.is_ascii() {
-                name.len() as f32 * char_w
-            } else {
-                body.painter()
-                    .layout_no_wrap(name.clone(), font.clone(), t.text)
-                    .size()
-                    .x
-            };
-            widest = widest.max(w);
+    let columns_in = |height: f32| {
+        let usable_h = (height - 2.0 * pad_y).max(row_h);
+        let (rows_per_col, col_count) = sample_columns(names.len(), usable_h, row_h);
+        let mut col_widths = Vec::with_capacity(col_count);
+        for col in 0..col_count {
+            let start = col * rows_per_col;
+            let end = (start + rows_per_col).min(names.len());
+            let mut widest = 0.0f32;
+            for name in &names[start..end] {
+                let w = if name.is_ascii() {
+                    name.len() as f32 * char_w
+                } else {
+                    body.painter()
+                        .layout_no_wrap(name.clone(), font.clone(), t.text)
+                        .size()
+                        .x
+                };
+                widest = widest.max(w);
+            }
+            col_widths.push((num_prefix_w + widest + 20.0).max(min_col_w));
         }
-        col_widths.push((num_prefix_w + widest + 20.0).max(min_col_w));
+        let total_w: f32 = col_widths.iter().sum();
+        (rows_per_col, col_widths, total_w)
+    };
+    let mut columns = columns_in(list_area.height());
+    if columns.2 > list_area.width() {
+        // The scroll bar comes below them.
+        columns = columns_in(list_area.height() - body.spacing().scroll.allocated_width());
     }
-    let total_w: f32 = col_widths.iter().sum();
+    let (rows_per_col, col_widths, total_w) = columns;
 
     let paint_columns = |ui: &mut egui::Ui, rect: Rect| {
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
@@ -803,8 +812,8 @@ pub fn samples(ui: &mut egui::Ui, t: &Theme, status: &TrackerStatus, font_size: 
             .id_salt("module-samples")
             .auto_shrink([false, false])
             .show(&mut body, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(total_w, list_area.height()), Sense::hover());
+                let size = vec2(total_w, ui.available_height());
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                 paint_columns(ui, rect);
             });
     }

@@ -21,7 +21,7 @@ use crate::model::{Entry, ScanState};
 use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
 use crate::ui::icons::{self, StarShape};
 use crate::ui::{FileDrag, Shared, Theme, tips::Tip};
-use crate::workspace::{Destination, LastClick, PanelId, Tab};
+use crate::workspace::{Destination, Edge, LastClick, PanelId, Scrolled, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_selection::LabelSelectionState;
 use egui::{
@@ -1063,7 +1063,8 @@ fn update_neighbors_layout(
 
 /// Ctrl+wheel over the view changes the zoom (icon size).
 pub fn ctrl_wheel_zoom(ui: &Ui, tab: &mut Tab, rect: Rect) {
-    if !ui.rect_contains_pointer(rect) {
+    // (a jump ends that, and needs the sizes that this frame has)
+    if tab.jump.is_some() || !ui.rect_contains_pointer(rect) {
         return;
     }
     let z = ui.input(|i| i.zoom_delta());
@@ -1669,6 +1670,105 @@ pub fn scroll_to_cursor(
                 tab.scroll_to_cursor = false;
             }
         }
+    }
+}
+
+/// The scroll area of the files in a view, for the jumps to the top and the bottom.
+pub struct FileArea {
+    place: Rect,
+    last: f32,
+    axis: usize,
+}
+
+impl FileArea {
+    /// Call right before `area` is shown in `ui`, and show the one that it returns. It is at most `height` high (don't limit
+    /// it anywhere else), and scrolls along `axis`: 0 is sideways, 1 up and down. The last line of files begins `last` after
+    /// the start.
+    pub fn new(
+        ui: &mut Ui,
+        area: egui::ScrollArea,
+        height: f32,
+        last: f32,
+        axis: usize,
+    ) -> (Self, egui::ScrollArea) {
+        let mut place = ui.available_rect_before_wrap();
+        place.max.y = place.max.y.min(place.min.y + height);
+        // A tiny handle is hard to grab in a long folder. (egui panics at a press beside one that is longer than its bar.)
+        let scroll = &mut ui.spacing_mut().scroll;
+        let bar = place.size().min_elem() - scroll.allocated_width();
+        scroll.handle_min_length = (bar / 2.0).clamp(0.0, 40.0);
+        // (or the last file could be below a low panel)
+        let area = area.min_scrolled_width(0.0).min_scrolled_height(0.0);
+        let area = area.max_height(height);
+        let place = place.intersect(ui.clip_rect());
+        (Self { place, last, axis }, area)
+    }
+
+    /// Call in the area: scrolls to the top or the bottom if [`Tab::jump`] asks for it. `all` is the place of everything in
+    /// it. A small view stops at the last line of files, because the room below that could fill it.
+    pub fn jump(&self, ui: &Ui, tab: &mut Tab, all: Rect) {
+        let axis = self.axis;
+        let length = ui.clip_rect().size()[axis];
+        let edge = match (tab.jump.take(), tab.jumped.take()) {
+            (Some(edge), _) => edge,
+            // (the other scroll bar came with the jump or went, so the end is somewhere else)
+            (None, Some((edge, before))) if before != length => edge,
+            _ => return,
+        };
+        tab.jumped = Some((edge, length));
+        // egui leaves as much room as between two items. What is in view already doesn't move along the other axis.
+        let gap = ui.spacing().item_spacing;
+        let view = ui.clip_rect();
+        let mut to = view.shrink2(gap);
+        let align = match edge {
+            Edge::Top => {
+                to.min[axis] = all.min[axis] + gap[axis];
+                Align::Min
+            }
+            Edge::Bottom => {
+                let end = all.min[axis] + self.last + view.size()[axis];
+                to.max[axis] = all.max[axis].min(end) - gap[axis];
+                Align::Max
+            }
+        };
+        ui.scroll_to_rect_animation(to, Some(align), egui::style::ScrollAnimation::none());
+        // A turn of the wheel over the files that isn't over yet would stop that, and its rest would go on from there. (It
+        // doesn't always show: no time goes by in a second pass of a frame.)
+        if ui.ctx().rect_contains_pointer(ui.layer_id(), self.place) {
+            ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            ui.data_mut(|d| d.insert_temp(wheel_turn(), ()));
+        }
+    }
+
+    /// Remember for the bar below the files how far the area is scrolled.
+    pub fn note<R>(&self, tab: &mut Tab, area: &egui::scroll_area::ScrollAreaOutput<R>) {
+        let axis = self.axis;
+        let (all, view) = (area.content_size[axis], area.inner_rect.size()[axis]);
+        // (egui shows a scroll bar for the same)
+        tab.scrolled = (view.ceil() < all).then(|| Scrolled {
+            offset: area.state.offset[axis],
+            max: self.last.min(all - view),
+        });
+    }
+}
+
+fn wheel_turn() -> Id {
+    Id::new("end the turn of the wheel")
+}
+
+/// Call from `App::raw_input_hook`: ends the turn of the wheel that a [`FileArea::jump`] has stopped.
+pub fn end_wheel_turn(ctx: &egui::Context, input: &mut egui::RawInput) {
+    if ctx
+        .data_mut(|d| d.remove_temp::<()>(wheel_turn()))
+        .is_some()
+    {
+        let end = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::ZERO,
+            phase: egui::TouchPhase::Cancel,
+            modifiers: Modifiers::NONE,
+        };
+        input.events.insert(0, end);
     }
 }
 

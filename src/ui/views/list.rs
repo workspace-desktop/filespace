@@ -18,7 +18,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let row_h = env.row_h;
     let icon = row_icon_size(row_h);
     let col_w = (260.0 * (tab.prefs.zoom / 96.0).clamp(0.75, 1.6)).round();
-    let avail_h = (ui.available_height() - 12.0).max(row_h);
+    let avail_h = (ui.available_height() - ui.spacing().scroll.allocated_width()).max(row_h);
     let rows_per_col = (((avail_h - 2.0 * PAD) / row_h).floor() as usize).max(1);
     let n = items.len();
     let n_cols = n.div_ceil(rows_per_col);
@@ -36,9 +36,12 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         )
     };
 
+    let last_col = n_cols.saturating_sub(1) as f32 * col_w;
     ui.scope(|ui| {
         ui.style_mut().always_scroll_the_only_direction = true;
-        egui::ScrollArea::horizontal()
+        let area = egui::ScrollArea::horizontal();
+        let (files, area) = FileArea::new(ui, area, f32::INFINITY, last_col, 0);
+        let area = area
             .id_salt(("list", tab.id))
             .auto_shrink([false, false])
             .animated(!tab.reveal)
@@ -50,6 +53,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 ctrl_wheel_zoom(ui, tab, clip);
                 background_interact(ui, sh, tab, clip, origin);
                 scroll_to_cursor(ui, tab, &items, origin, &rect_of);
+                files.jump(ui, tab, ui.min_rect());
 
                 let c0 = ((vp.min.x - PAD) / col_w).floor().max(0.0) as usize;
                 let c1 = (((vp.max.x - PAD) / col_w).ceil().max(0.0) as usize).min(n_cols);
@@ -195,5 +199,6 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 band_update(ui, tab, &items, origin, clip, theme, &hit);
                 drag_autoscroll(ui, env, clip);
             });
+        files.note(tab, &area);
     });
 }

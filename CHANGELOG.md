@@ -10,10 +10,16 @@ All notable changes to this project are documented here. The format follows
 - Files and folders with a star show it in every view: as a badge on the icon in the Icons view,
   and after the name in the others. Options → Files & Folders → "Show stars on files" turns it
   off.
+- Two buttons below the files jump to the top and the bottom of a long folder. `Alt+Shift+Up` and
+  `Alt+Shift+Down` do the same, and what is selected stays. Options → Layout → "Jump buttons"
+  turns the buttons off.
+- Options → Appearance → "Wide scroll bars": always show them, and wide.
 
 ### Changed
 
 - The arrow on the icon of a link is at the bottom left now, as the star is at the bottom right.
+- Scroll bars are easier to grab: more room around them reacts to the pointer, without covering
+  files, and the handle no longer gets tiny in long folders.
 
 ### Fixed
 

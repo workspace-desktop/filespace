@@ -188,6 +188,8 @@ pub struct Config {
     pub ui_font_follow_system: bool,
     /// Mouse-wheel scroll speed multiplier (1.0 ≈ three rows per wheel notch).
     pub scroll_speed: f32,
+    /// Scroll bars are always wide and in sight, not only under the pointer.
+    pub wide_scroll_bars: bool,
     pub inspector_font_size: f32,
     pub inspector_keep_playing: bool,
     /// Show Markdown files formatted instead of as source text.
@@ -261,6 +263,8 @@ pub struct Config {
     /// "Display newly opened folders as": keep the current view or always use one mode.
     pub new_folder_view: NewFolderView,
     // layout
+    /// Buttons below the files that jump to the top and the bottom.
+    pub show_jump_buttons: bool,
     pub show_sidebar: bool,
     /// Places hidden by the user; paths also identify virtual Recent/Starred entries.
     #[serde(with = "path_text::list")]
@@ -304,6 +308,7 @@ impl Default for Config {
             ui_font_size: 13.0,
             ui_font_follow_system: true,
             scroll_speed: 1.0,
+            wide_scroll_bars: false,
             inspector_font_size: 13.0,
             inspector_keep_playing: false,
             inspector_markdown: true,
@@ -354,6 +359,7 @@ impl Default for Config {
             preload_folder_previews: true,
             default_view: ViewPrefs::default(),
             new_folder_view: NewFolderView::KeepCurrent,
+            show_jump_buttons: true,
             show_sidebar: true,
             hidden_places: Vec::new(),
             sidebar_width: 200.0,

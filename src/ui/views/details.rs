@@ -204,8 +204,13 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             size: d.size * k,
         }
     });
+    // (what is on the right doesn't move when the scroll bar comes)
     let avail = ui.available_width();
-    let lay = layout(&cols, &widths, avail);
+    let lay = layout(
+        &cols,
+        &widths,
+        avail - ui.spacing().scroll.allocated_width(),
+    );
     let header_h = (row_h * 0.9).round().max(32.0);
     let icon = row_icon_size(row_h);
     // name text starts after the icon (header label aligned with it)
@@ -361,14 +366,16 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let alternating = sh.cfg.alternating_rows;
 
     // ------------------------------------------------------------- body
-    egui::ScrollArea::vertical()
+    let last_row = n_rows.saturating_sub(1) as f32 * row_h;
+    let (files, area) = FileArea::new(ui, egui::ScrollArea::vertical(), f32::INFINITY, last_row, 1);
+    let area = area
         .id_salt(("details", tab.id))
         .auto_shrink([false, false])
         // (or egui would still scroll to where it was after its place has changed)
         .animated(!tab.reveal)
         .show_viewport(ui, |ui, vp| {
             let origin = ui.max_rect().min;
-            let width = ui.max_rect().width().max(avail - 2.0);
+            let width = ui.max_rect().width();
             let total_h = n_rows as f32 * row_h + row_h * 2.0;
             ui.set_min_size(vec2(width, total_h.max(vp.height())));
             let clip = ui.clip_rect();
@@ -386,6 +393,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 }
             };
             scroll_to_cursor(ui, tab, &items, origin, &|k| rect_of_row(item_row_of(k)));
+            files.jump(ui, tab, ui.min_rect());
 
             let first = ((vp.min.y / row_h).floor().max(0.0) as usize).min(n_rows);
             let last = ((vp.max.y / row_h).ceil().max(0.0) as usize).min(n_rows);
@@ -659,6 +667,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             band_update(ui, tab, &items, origin, clip, theme, &hit);
             drag_autoscroll(ui, env, clip);
         });
+    files.note(tab, &area);
 }
 
 /// Single-line elided job.

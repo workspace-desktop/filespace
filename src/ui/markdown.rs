@@ -318,11 +318,12 @@ impl Document {
     /// Draw the parts in view, and those near it, whose pictures can load before they are seen.
     /// To know where each one is, all are laid out for a new width. Returns whether they were.
     fn lay_out(&mut self, ui: &mut egui::Ui, id: impl egui::AsIdSalt) -> bool {
+        // (with and without the bar: a lower picture could need none, and it would come and go)
+        let width = ui.available_width() - ui.spacing().scroll.allocated_width();
         let area = egui::ScrollArea::vertical().id_salt(id);
         let area = area
             .auto_shrink([false, true])
             .show_viewport(ui, |ui, view| {
-                let width = ui.available_width();
                 let all = self.laid_out.replace(width) != Some(width);
                 let near = view.expand2(vec2(0.0, view.height()));
                 let line = ui.text_style_height(&egui::TextStyle::Body);
@@ -2234,5 +2235,22 @@ mod tests {
         assert!(!takes_long(&text) && for_viewer(&text).is_none());
         let parts = split_up(&text, |_| None).unwrap();
         assert!(parts.iter().all(|part| !part.text.contains('#')));
+    }
+
+    /// Otherwise, a picture that only fits beside the scroll bar would show and hide it in turns.
+    #[test]
+    fn the_scroll_bar_does_not_change_the_width() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx, &Default::default(), &Default::default());
+        let loader = Loader::install(&ctx);
+        let text = "Some text\n\n".repeat(20);
+        let mut document = Document::new(&ctx, &loader, &text, Origin::Folder(Path::new("/")));
+        let widths = [3_000.0, 100.0, 100.0, 100.0].map(|height| {
+            frame(&ctx, height, 0.0, |ui| {
+                document.lay_out(ui, "x");
+            });
+            document.laid_out.unwrap()
+        });
+        assert_eq!(widths, [widths[0]; 4]);
     }
 }

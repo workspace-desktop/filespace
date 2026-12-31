@@ -196,6 +196,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Appearance,
+            "Wide scroll bars",
+            "Always show scroll bars wide, not only under the pointer",
+            Kind::Bool(|c| c.wide_scroll_bars, |c, v| c.wide_scroll_bars = v),
+        ),
+        s(
+            Appearance,
             "Inspector font size",
             "Text size of previews in the Inspector",
             Kind::Slider {
@@ -632,6 +638,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             "Quick Access sidebar",
             "Show the bookmarks/places/drives sidebar",
             Kind::Bool(|c| c.show_sidebar, |c, v| c.show_sidebar = v),
+        ),
+        s(
+            Layout,
+            "Jump buttons",
+            "Show two buttons below the files that jump to the top and the bottom of a long folder",
+            Kind::Bool(|c| c.show_jump_buttons, |c, v| c.show_jump_buttons = v),
         ),
         s(
             Layout,
@@ -1469,12 +1481,7 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool) -> egui::Response {
 fn group(ui: &mut Ui, theme: &Theme, add: impl FnOnce(&mut Ui)) {
     match glass::card(theme) {
         Some(card) => {
-            // Leave room for the scroll bar.
-            card.outer_margin(egui::Margin {
-                right: 10,
-                ..egui::Margin::ZERO
-            })
-            .show(ui, add);
+            card.show(ui, add);
         }
         None => add(ui),
     }

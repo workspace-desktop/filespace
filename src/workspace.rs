@@ -192,6 +192,30 @@ impl std::ops::DerefMut for Selection {
     }
 }
 
+/// An end of the files in a view. In List view, the top is on the left and the bottom on the right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    Bottom,
+}
+
+/// How far a view is scrolled, and how far a jump to the bottom goes. (There can be some empty room below that.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scrolled {
+    pub offset: f32,
+    pub max: f32,
+}
+
+impl Scrolled {
+    /// (Less than a point is only rounding.)
+    pub fn is_at(&self, edge: Edge) -> bool {
+        match edge {
+            Edge::Top => self.offset < 1.0,
+            Edge::Bottom => (self.max - self.offset).abs() < 1.0,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Tab {
     pub id: TabId,
@@ -241,6 +265,12 @@ pub struct Tab {
     pub last_click: Option<LastClick>,
     /// Ask the view to scroll the cursor into view next frame.
     pub scroll_to_cursor: bool,
+    /// Ask the view to scroll there next frame.
+    pub jump: Option<Edge>,
+    /// The last one that was done, and how long the view was then.
+    pub jumped: Option<(Edge, f32)>,
+    /// How far the view is scrolled, if there is anything to scroll.
+    pub scrolled: Option<Scrolled>,
     /// After a load completes, put the cursor on this path (e.g. the folder we came up from).
     pub pending_cursor: Option<PathBuf>,
     pub rename: Option<InlineRename>,
@@ -335,6 +365,9 @@ impl Tab {
             anchor: None,
             last_click: None,
             scroll_to_cursor: false,
+            jump: None,
+            jumped: None,
+            scrolled: None,
             pending_cursor: None,
             rename: None,
             tree_expanded: BTreeSet::new(),
@@ -350,6 +383,12 @@ impl Tab {
             nav_neighbors: Default::default(),
             rescan_pending: false,
         }
+    }
+
+    /// Show the first or the last files, wherever the cursor is.
+    pub fn jump_to(&mut self, edge: Edge) {
+        self.jump = Some(edge);
+        self.scroll_to_cursor = false;
     }
 
     pub fn select_prefix(&mut self, typed: &str, now: std::time::Instant) {

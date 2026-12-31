@@ -557,6 +557,7 @@ same name. Subfolders become submenus. Hidden files and `*~` backups are ignored
 | Copy path | Ctrl+Shift+C |
 | Hidden files | Ctrl+H |
 | Views | Ctrl+1 … Ctrl+5 |
+| Jump to the top / bottom of a folder | Alt+Shift+Up / Alt+Shift+Down |
 | Terminal here | F4, Ctrl+Alt+T |
 
 You can rebind everything under Options → Key Bindings.

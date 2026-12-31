@@ -48,11 +48,18 @@ fn contents<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let height = (ui.ctx().content_rect().height() - frame.total_margin().sum().y).max(0.0);
     ui.set_max_height(height);
     measure_width(ui, |ui| {
-        ScrollArea::vertical()
-            .max_height(height)
-            .show(ui, add)
-            .inner
+        let area = ScrollArea::vertical().max_height(height).show(ui, add);
+        room_for_bar(ui, area.content_size.y > height);
+        area.inner
     })
+}
+
+/// The scroll bar comes beside the rows only in the frame after they are measured.
+fn room_for_bar(ui: &mut Ui, scrolls: bool) {
+    if ui.is_sizing_pass() && scrolls {
+        let bar = ui.spacing().scroll.allocated_width();
+        ui.set_min_width(ui.min_rect().width() + bar);
+    }
 }
 
 /// Only buttons are raised, not the rows of a menu.
@@ -74,9 +81,10 @@ pub fn flat_rows(ui: &mut Ui) {
 }
 
 pub fn combo(ui: &mut Ui, combo: egui::ComboBox, add: impl FnOnce(&mut Ui)) {
-    combo
-        .popup_style(style.into())
-        .show_ui(ui, |ui| measure_width(ui, add));
+    combo.popup_style(style.into()).show_ui(ui, |ui| {
+        measure_width(ui, add);
+        room_for_bar(ui, ui.min_rect().height() > ui.spacing().combo_height);
+    });
 }
 
 pub fn popup(popup: Popup<'_>, add: impl FnOnce(&mut Ui)) {
@@ -496,6 +504,49 @@ mod tests {
         for _ in 0..3 {
             let (tips, inner) = frame(0.5, None);
             assert!(tips.is_empty() && inner.is_some(), "{tips:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_list_has_room_for_its_scroll_bar() {
+        let ctx = Context::default();
+        crate::ui::theme::apply(&ctx, &Default::default(), &Default::default());
+        let label = "The longest one of all of these names";
+        let button = |pressed| Event::PointerButton {
+            pos: pos2(20.0, 15.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for frame in 0..8 {
+            let input = RawInput {
+                events: match frame {
+                    1 => vec![Event::PointerMoved(pos2(20.0, 15.0)), button(true)],
+                    2 => vec![button(false)],
+                    _ => vec![],
+                },
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 600.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                combo(ui, egui::ComboBox::from_id_salt("combo"), |ui| {
+                    ui.add(Row::new("", label));
+                    for i in 0..40 {
+                        ui.add(Row::new("", format!("Item {i}")));
+                    }
+                });
+            });
+            output.textures_delta.clear();
+            if frame >= 6 {
+                let mut texts = output.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        Some((text.visual_bounding_rect(), s.clip_rect, text.galley.elided))
+                    }
+                    _ => None,
+                });
+                let (text, clip, elided) = texts.next().expect("the list is open");
+                assert!(text.right() <= clip.right() && !elided, "{text:?} {clip:?}");
+            }
         }
     }
 }
