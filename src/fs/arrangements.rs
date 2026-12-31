@@ -71,7 +71,10 @@ pub fn unavailable(tab: &Tab) -> Option<&'static str> {
     {
         Some("Clear the filters and turn off Expand to arrange items.")
     } else if tab.listing.entries.len() > MAX_ITEMS {
-        Some("Arrangements support up to 20,000 items per folder.")
+        Some(
+            "This folder has more than 20,000 files and folders, so free placement and manual order \
+             don't work here.",
+        )
     } else if tab.listing.state != ScanState::Done || tab.listing.error_count != 0 {
         Some("A complete folder listing is needed to arrange items.")
     } else {
@@ -635,6 +638,19 @@ mod tests {
 
     fn names(store: &Arrangements, dir: &Path) -> Vec<String> {
         store.folders[store.index(dir).unwrap()].order.clone()
+    }
+
+    #[test]
+    fn a_folder_with_too_many_files_cannot_be_arranged() {
+        let entry = Entry::from_path(Path::new("/")).unwrap();
+        let mut tab = Tab::new("/".into(), Default::default());
+        tab.listing.state = ScanState::Done;
+        for (count, too_many) in [(MAX_ITEMS, false), (MAX_ITEMS + 1, true)] {
+            tab.listing.entries = vec![entry.clone(); count].into();
+            let reason = unavailable(&tab).unwrap_or_default();
+            assert_eq!(reason.contains("more than 20,000 files"), too_many);
+            assert_eq!(!reason.is_empty(), too_many);
+        }
     }
 
     #[test]
