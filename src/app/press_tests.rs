@@ -911,6 +911,31 @@ fn the_question_of_a_job_is_not_answered_unseen() {
     }
 }
 
+fn ask_drop(screen: &mut Screen, file: &Path, dir: &Path, pos: Pos2) {
+    fs::write(file, "").unwrap();
+    let action = Action::AskDrop {
+        placement: None,
+        sources: vec![file.to_owned()],
+        dest_dir: dir.to_owned(),
+        offer: None,
+        pos: Some(pos),
+    };
+    let ctx = screen.ctx.clone();
+    screen.app.execute(&ctx, action);
+}
+
+/// The file that the menu for a drop is about, and which of `files` were moved.
+fn dropped(screen: &Screen, files: &[PathBuf; 2]) -> (Option<PathBuf>, [bool; 2]) {
+    let start = Instant::now();
+    while !screen.app.ops.jobs().iter().all(|j| j.state.is_finished()) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let menu = screen.app.drop_menu.as_ref();
+    let menu = menu.map(|menu| menu.sources.paths()[0].clone());
+    (menu, files.each_ref().map(|file| !file.exists()))
+}
+
 /// If files are dropped twice, the second menu comes right after an answer to the first.
 #[test]
 fn the_next_menu_for_a_drop_is_not_answered_unseen() {
@@ -954,15 +979,7 @@ fn the_next_menu_for_a_drop_is_not_answered_unseen() {
         }
         (0..3).for_each(|_| drop(screen.frame(vec![])));
         for (file, pos) in files.iter().zip([pos2(500., 300.), second]) {
-            fs::write(file, "").unwrap();
-            let action = Action::AskDrop {
-                placement: None,
-                sources: vec![file.clone()],
-                dest_dir: dir.clone(),
-                offer: None,
-                pos: Some(pos),
-            };
-            screen.app.execute(&ctx, action);
+            ask_drop(&mut screen, file, &dir, pos);
         }
         let answer = |screen: &mut Screen| {
             (0..3).for_each(|_| drop(screen.frame(vec![])));
@@ -975,17 +992,6 @@ fn the_next_menu_for_a_drop_is_not_answered_unseen() {
                 "beside" => click(pos2(700., 250.)).to_vec(),
                 _ => vec![escape.clone()],
             }
-        };
-        // (the file that the menu is about, and which of them were moved)
-        let now = |screen: &Screen| {
-            let start = Instant::now();
-            while !screen.app.ops.jobs().iter().all(|j| j.state.is_finished()) {
-                assert!(start.elapsed() < Duration::from_secs(60));
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let menu = screen.app.drop_menu.as_ref();
-            let menu = menu.map(|menu| menu.sources.paths()[0].clone());
-            (menu, files.each_ref().map(|file| !file.exists()))
         };
         let first = answer(&mut screen);
         let twice = match how {
@@ -1002,15 +1008,113 @@ fn the_next_menu_for_a_drop_is_not_answered_unseen() {
         screen.take(&twice, ends);
         screen.step = 0.3;
         let expected = (Some(files[1].clone()), [moves, false]);
-        assert_eq!(now(&screen), expected, "{case:?}");
+        assert_eq!(dropped(&screen, &files), expected, "{case:?}");
         // by now it has been on the screen
         let second = answer(&mut screen);
         screen.take(&second, 0);
-        assert_eq!(now(&screen), (None, [moves; 2]), "{case:?}");
+        assert_eq!(dropped(&screen, &files), (None, [moves; 2]), "{case:?}");
         for file in &files {
             let _ = fs::remove_file(dir.join(file.file_name().unwrap()));
         }
         assert_eq!(screen.app.popup.is_some(), over_goto, "{case:?}");
+    }
+
+    screen.app.popup = None;
+
+    // What was pressed before the second menu could be read isn't for it, no matter when it is let go. How long
+    // each frame takes, and what happens in the next one:
+    let [_, press, release] = click(Pos2::ZERO).map(|step| step[0].clone());
+    let [enter, tab, other] =
+        [Key::Enter, Key::Tab, Key::A].map(|k| key(k, Modifiers::NONE)[0].clone());
+    let long = vec![(0.1, vec![]); 5];
+    let held = vec![(0.1, vec![enter.clone(), other.clone()]); 12];
+    let click = vec![(0.02, vec![press.clone()]), (0.02, vec![release.clone()])];
+    for (how, moves, delay, steps) in [
+        (
+            "a press on the first one, which Escape closes",
+            false,
+            0.3,
+            [
+                &[(0.02, vec![press.clone()]), (0.02, vec![escape[0].clone()])][..],
+                &long,
+                &[(0.2, vec![release.clone()])],
+            ]
+            .concat(),
+        ),
+        (
+            "a press that is held on",
+            true,
+            0.3,
+            [
+                &click[..],
+                &[(0.1, vec![press.clone()])],
+                &long,
+                &[(0.1, vec![release.clone()])],
+            ]
+            .concat(),
+        ),
+        (
+            "a slow double click",
+            true,
+            0.9,
+            [&click[..], &long, &long[..3], &click].concat(),
+        ),
+        (
+            "a held Enter and other keys",
+            true,
+            0.3,
+            [&[(0.02, vec![tab]), (0.02, vec![enter])][..], &held].concat(),
+        ),
+    ] {
+        // the second drop is there before the answer to the first, or it comes a little later
+        for late in [false, true] {
+            screen.step = 0.3;
+            (0..5).for_each(|_| drop(screen.frame(vec![])));
+            ctx.options_mut(|o| o.input_options.max_double_click_delay = delay);
+            let at = pos2(500., 300.);
+            ask_drop(&mut screen, &files[0], &dir, at);
+            fs::write(&files[1], "").unwrap();
+            if !late {
+                ask_drop(&mut screen, &files[1], &dir, at);
+            }
+            // (the first one can be answered at once)
+            screen.step = 0.02;
+            screen.frame(vec![]);
+            let texts = screen.frame(vec![]);
+            let row = texts.iter().find(|(t, _)| t == "Move Here").unwrap().1;
+            screen.frame(vec![Event::PointerMoved(row)]);
+            let mut waits = late;
+            for (step, mut events) in steps.clone() {
+                for event in &mut events {
+                    if let Event::PointerButton { pos, .. } = event {
+                        *pos = row;
+                    }
+                }
+                screen.step = step;
+                screen.frame(events);
+                if waits && screen.app.drop_menu.is_none() {
+                    waits = false;
+                    ask_drop(&mut screen, &files[1], &dir, at);
+                }
+            }
+            let expected = (Some(files[1].clone()), [moves, false]);
+            assert_eq!(dropped(&screen, &files), expected, "{how}, late: {late}");
+            // all is let go, and it is answered
+            let up = |key| Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            screen.step = 0.3;
+            screen.frame([Key::Enter, Key::Tab, Key::A, Key::Escape].map(up).to_vec());
+            (0..3).for_each(|_| drop(screen.frame(vec![])));
+            screen.frame(vec![escape[0].clone()]);
+            screen.frame(vec![up(Key::Escape)]);
+            assert_eq!(dropped(&screen, &files), (None, [moves, false]), "{how}");
+            let _ = fs::remove_file(dir.join("1.txt"));
+        }
     }
 }
 
