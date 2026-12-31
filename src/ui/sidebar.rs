@@ -603,7 +603,8 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
     let line_h = sidebar_row_h(t);
     let h = line_h + small.size + 9.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    let id = Id::new(("qa-drive", &m.mount_point));
+    // (one drive can be mounted over another one)
+    let id = Id::new(("qa-drive", &m.device, &m.mount_point));
     let resp = ui.interact(rect, id, Sense::click());
     let drag_over = resp.dnd_hover_payload::<FileDrag>().is_some();
     paint_row_bg(ui, t, rect, resp.hovered(), active, drag_over);
@@ -1229,6 +1230,23 @@ mod tests {
             let name = format!("{name}, none");
             assert!(said.iter().any(|(texts, ..)| *texts == name), "{said:?}");
         }
+    }
+
+    #[test]
+    fn two_drives_can_be_at_the_same_place() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut drives = [stick("/filespace-test/over"), stick("/filespace-test/over")];
+        drives[1].device = "/dev/other".into();
+        let said = said(draw(&ctx, 1., &[], |ui, sh| {
+            for m in &drives {
+                drive_row(ui, sh, m, false);
+            }
+        }));
+        let names: Vec<_> = said.iter().map(|(texts, ..)| texts.as_str()).collect();
+        let (eject, row) = ("Eject, Stick", "Stick, none");
+        assert_eq!(names, [eject, eject, row, row]);
     }
 
     #[test]
