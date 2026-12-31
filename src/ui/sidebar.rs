@@ -1110,6 +1110,8 @@ mod tests {
     fn the_ring_turns_while_a_drive_is_ejected() {
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
+        // (or a thread would read them, and then ask for a frame)
+        crate::ui::theme::all_schemes();
         let m = Mount {
             mount_point: "/filespace-test/turning-ring".into(),
             device: "/dev/none".into(),
@@ -1131,7 +1133,7 @@ mod tests {
         let rings = [2., 2.25, 2.5].map(|time| {
             let (text, mut lines, next) = draw_drive(&ctx, &m, time);
             assert!(!text.contains(ph::EJECT) && !text.contains(ph::CIRCLE_NOTCH));
-            assert!(next <= RING_FRAME, "{next:?}");
+            assert!(!next.is_zero() && next <= RING_FRAME, "{next:?}");
             assert_eq!(lines.len(), 1);
             lines.remove(0)
         });
