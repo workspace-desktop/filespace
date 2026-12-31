@@ -199,7 +199,7 @@ pub enum Edge {
     Bottom,
 }
 
-/// How far a view is scrolled, and how far it can be.
+/// How far a view is scrolled, and how far a jump to the bottom goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scrolled {
     pub offset: f32,

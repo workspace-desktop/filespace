@@ -2685,6 +2685,8 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
         .max_height(320.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            // (nothing may be left of them, and egui panics at a press beside a handle that is longer than its bar)
+            ui.set_min_height(ui.spacing().scroll.handle_min_length);
             menu::flat_rows(ui);
             if tab.visible.type_counts.is_empty() {
                 ui.label(RichText::new("No types in this folder").color(theme.text_dim));

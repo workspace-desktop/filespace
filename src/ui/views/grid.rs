@@ -190,6 +190,10 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     } else {
         egui::ScrollArea::vertical().id_salt(("grid", tab.id))
     };
+    let rows = index
+        .as_ref()
+        .map_or(n_rows as f32, |idx| idx.extent.1 as f32 / UNIT as f32);
+    let last_row = (rows - 1.0).max(0.0) * tile_h;
     let area = scroll
         .auto_shrink([false, false])
         .animated(!tab.reveal)
@@ -215,7 +219,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             ctrl_wheel_zoom(ui, tab, clip);
             background_interact(ui, sh, tab, clip, origin);
             scroll_to_cursor(ui, tab, &items, origin, &rect_of);
-            jump(ui, tab, ui.min_rect(), 1);
+            jump(ui, tab, ui.min_rect(), last_row, 1);
 
             let r0 = ((vp.min.y - PAD) / tile_h).floor().max(0.0) as usize;
             let r1 = (((vp.max.y - PAD) / tile_h).ceil().max(0.0) as usize).min(n_rows);
@@ -531,7 +535,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             band_update(ui, tab, &items, origin, clip, theme, &hit);
             drag_autoscroll(ui, env, clip);
         });
-    note_scroll(tab, &area, 1);
+    note_scroll(tab, &area, last_row, 1);
 }
 
 #[cfg(test)]

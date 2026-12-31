@@ -1659,35 +1659,47 @@ pub fn scroll_to_cursor(
 }
 
 /// Scroll to the top or the bottom if [`Tab::jump`] asks for it. `all` is the place of everything in the view, and `axis`
-/// the one it scrolls along: 0 is sideways, 1 up and down.
-pub fn jump(ui: &Ui, tab: &mut Tab, all: Rect, axis: usize) {
+/// the one it scrolls along: 0 is sideways, 1 up and down. The last line of files begins `last` after the first one. A
+/// small view stops there, because the room below that line could fill it.
+pub fn jump(ui: &Ui, tab: &mut Tab, all: Rect, last: f32, axis: usize) {
     let Some(edge) = tab.jump.take() else { return };
     // egui leaves as much room as between two items. What is in view already doesn't move along the other axis.
     let gap = ui.spacing().item_spacing;
-    let mut to = ui.clip_rect().shrink2(gap);
+    let view = ui.clip_rect();
+    let mut to = view.shrink2(gap);
     let align = match edge {
         Edge::Top => {
             to.min[axis] = all.min[axis] + gap[axis];
             Align::Min
         }
         Edge::Bottom => {
-            to.max[axis] = all.max[axis] - gap[axis];
+            let end = all.min[axis] + last + view.size()[axis];
+            to.max[axis] = all.max[axis].min(end) - gap[axis];
             Align::Max
         }
     };
     ui.scroll_to_rect_animation(to, Some(align), egui::style::ScrollAnimation::none());
-    // A turn of the wheel that isn't over yet would stop that, and its rest would go on from there.
-    ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
-    ui.data_mut(|d| d.insert_temp(jumped(), ()));
+    // A turn of the wheel over the files that isn't over yet would stop that, and its rest would go on from there.
+    let bar = Vec2::splat(ui.spacing().scroll.allocated_width());
+    let files = Rect::from_min_max(view.min, view.max + bar);
+    if ui.input(|i| i.smooth_scroll_delta != Vec2::ZERO)
+        && ui.ctx().rect_contains_pointer(ui.layer_id(), files)
+    {
+        ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+        ui.data_mut(|d| d.insert_temp(wheel_turn(), ()));
+    }
 }
 
-fn jumped() -> Id {
-    Id::new("jumped")
+fn wheel_turn() -> Id {
+    Id::new("end the turn of the wheel")
 }
 
-/// Call from `App::raw_input_hook`: ends the turn of the wheel that was going on at a [`jump`].
+/// Call from `App::raw_input_hook`: ends the turn of the wheel that a [`jump`] has stopped.
 pub fn end_wheel_turn(ctx: &egui::Context, input: &mut egui::RawInput) {
-    if ctx.data_mut(|d| d.remove_temp::<()>(jumped())).is_some() {
+    if ctx
+        .data_mut(|d| d.remove_temp::<()>(wheel_turn()))
+        .is_some()
+    {
         let end = egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::ZERO,
@@ -1698,13 +1710,18 @@ pub fn end_wheel_turn(ctx: &egui::Context, input: &mut egui::RawInput) {
     }
 }
 
-/// Remember for the bar below the files how far the view is scrolled along `axis`.
-pub fn note_scroll<R>(tab: &mut Tab, area: &egui::scroll_area::ScrollAreaOutput<R>, axis: usize) {
+/// Remember for the bar below the files how far the view is scrolled along `axis`. (`last` as for [`jump`])
+pub fn note_scroll<R>(
+    tab: &mut Tab,
+    area: &egui::scroll_area::ScrollAreaOutput<R>,
+    last: f32,
+    axis: usize,
+) {
     let (all, view) = (area.content_size[axis], area.inner_rect.size()[axis]);
     // (egui shows a scroll bar for the same)
     tab.scrolled = (view.ceil() < all).then(|| Scrolled {
         offset: area.state.offset[axis],
-        max: all - view,
+        max: last.min(all - view),
     });
 }
 

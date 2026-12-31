@@ -161,6 +161,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                             {
                                 scroll = scroll.vertical_scroll_offset((top - view.y / 2.).max(0.));
                             }
+                            let last_row = items.len().saturating_sub(1) as f32 * step;
                             let area = scroll
                                 .id_salt(("finder-column", tab.id, &column.path))
                                 .auto_shrink([false, false])
@@ -174,7 +175,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                         let min = ui.max_rect().min - vec2(0., above);
                                         let gap = ui.spacing().item_spacing.y;
                                         let all = vec2(width, items.len() as f32 * step - gap);
-                                        jump(ui, tab, Rect::from_min_size(min, all), 1);
+                                        jump(ui, tab, Rect::from_min_size(min, all), last_row, 1);
                                     }
                                     for k in range {
                                         let entry = items[k];
@@ -305,7 +306,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                     }
                                 });
                             if index == active {
-                                note_scroll(tab, &area, 1);
+                                note_scroll(tab, &area, last_row, 1);
                                 rename_housekeeping(ui, sh, tab, &items);
                             }
                         },

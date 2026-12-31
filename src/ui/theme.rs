@@ -819,6 +819,45 @@ pub fn scroll_style(wide: bool) -> egui::style::ScrollStyle {
     }
 }
 
+/// Presses beside the handle of a scroll bar at `x`, right after its list got short, at each height. `show` is told whether
+/// the list is long now, and a number for each time. egui panics if the handle is longer than the bar.
+#[cfg(test)]
+pub fn press_on_a_bar_that_just_got_short(
+    ctx: &egui::Context,
+    x: f32,
+    mut show: impl FnMut(&mut egui::Ui, bool, usize),
+) {
+    let mut time = 0.0;
+    for round in 0..60 {
+        let pos = egui::pos2(x, 1.0 + round as f32);
+        for (is_long, pressed) in [
+            (true, None),
+            (true, None),
+            (false, None),
+            (false, Some(true)),
+            (false, Some(false)),
+        ] {
+            time += 0.02;
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            events.extend(pressed.map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 400.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| show(ui, is_long, round));
+            out.textures_delta.clear();
+        }
+    }
+}
+
 fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme, fs: f32, mono: f32) {
     style.text_styles = [
         (TextStyle::Small, FontId::proportional((fs * 0.82).round())),

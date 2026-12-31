@@ -2497,6 +2497,116 @@ fn the_buttons_scroll_only_the_panel_they_are_in() {
     }
 }
 
+/// There is room below the last files, which could fill such a panel.
+#[test]
+fn a_jump_in_a_small_panel_still_shows_the_last_file() {
+    let Some(profile) = own_profile("a_jump_in_a_small_panel_still_shows_the_last_file") else {
+        return;
+    };
+    let (dir, files) = long_folder(&profile);
+    let mut screen = Screen::new(dir);
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    screen.app.cfg.show_sidebar = false;
+    screen.app.cfg.show_inspector = false;
+    let last = &files[files.len() - 1];
+    use crate::model::ViewMode::{Columns, Details, Grid, List, Tree};
+    for (mode, free) in [
+        (Details, false),
+        (List, false),
+        (Grid, false),
+        (Grid, true),
+        (Tree, false),
+        (Columns, false),
+    ] {
+        for (size, zoom) in [
+            (vec2(160., 600.), 120.),
+            (vec2(160., 600.), 256.),
+            (vec2(600., 245.), 96.),
+            (vec2(300., 260.), 256.),
+        ] {
+            let place = format!("{mode:?} {free} {size:?} {zoom}");
+            screen.size = size;
+            let tab = screen.app.ws.tab_mut();
+            tab.prefs.mode = mode;
+            tab.prefs.free_placement = free;
+            tab.prefs.zoom = zoom;
+            tab.visible_dirty = true;
+            for edge in [Edge::Top, Edge::Bottom] {
+                screen.app.ws.tab_mut().jump_to(edge);
+                for _ in 0..4 {
+                    screen.frame(vec![]);
+                }
+                let scrolled = screen.app.ws.tab().scrolled.unwrap();
+                assert!(scrolled.is_at(edge), "{place}: {scrolled:?}");
+            }
+            let row = screen.row(last).unwrap_or_else(|| panic!("{place}"));
+            let window = egui::Rect::from_min_size(Pos2::ZERO, size);
+            let seen = row.intersect(window);
+            // (the bar below is 38 points high)
+            let seen = seen.with_max_y(seen.max.y.min(size.y - 38.));
+            // (a column can be wider than the window)
+            let fits = row.width() < size.x;
+            assert!(!fits || row.left() >= 0., "{place}: {row:?}");
+            assert!(
+                seen.width() > 50. && seen.height() > 20.,
+                "{place}: {row:?}"
+            );
+        }
+    }
+}
+
+/// A turn of the wheel only ends if it is over the files that jump.
+#[test]
+fn a_jump_leaves_the_wheel_to_the_other_panel() {
+    let Some(profile) = own_profile("a_jump_leaves_the_wheel_to_the_other_panel") else {
+        return;
+    };
+    let (dir, files) = long_folder(&profile);
+    let mut screen = Screen::new(dir);
+    let all: Vec<_> = files.iter().collect();
+    screen.shows(&all);
+    screen.app.run(&screen.ctx.clone(), CommandId::SplitRight);
+    screen.shows(&all);
+    screen.app.cfg.show_inspector = false;
+    screen.step = 0.005;
+    for _ in 0..3 {
+        screen.frame(vec![]);
+    }
+    let ids: Vec<_> = screen.app.ws.panels.iter().map(|p| p.id).collect();
+    let offsets = |screen: &Screen| -> Vec<f32> {
+        let tabs = screen.app.ws.panels.iter().map(|p| p.tab());
+        tabs.map(|tab| tab.scrolled.unwrap().offset).collect()
+    };
+    let over = pos2(SIZE.x - 150., SIZE.y / 2.);
+    let mut moved = Vec::new();
+    for jumps in [false, true] {
+        screen.app.ws.focused = ids[0];
+        let before = offsets(&screen);
+        let turn = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., -5.),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        screen.frame(vec![Event::PointerMoved(over), turn.clone()]);
+        let mut events = vec![turn];
+        if jumps {
+            events.extend(key(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT));
+        }
+        screen.frame(events);
+        for _ in 0..200 {
+            screen.frame(vec![]);
+        }
+        let after = offsets(&screen);
+        assert_eq!(after[0] > before[0] + 100., jumps, "{before:?} {after:?}");
+        moved.push(after[1] - before[1]);
+    }
+    assert!(
+        moved[0] > 100. && (moved[0] - moved[1]).abs() < 1.,
+        "{moved:?}"
+    );
+}
+
 /// The number of files makes room for them, and so do the buttons of the filter.
 #[test]
 fn a_narrow_window_keeps_the_buttons_to_jump() {

@@ -84,6 +84,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         |k: usize, w: f32| Rect::from_min_size(egui::pos2(0.0, k as f32 * row_h), vec2(w, row_h));
     let alternating = sh.cfg.alternating_rows;
 
+    let last_row = n.saturating_sub(1) as f32 * row_h;
     let area = egui::ScrollArea::vertical()
         .id_salt(("tree", tab.id))
         .auto_shrink([false, false])
@@ -99,7 +100,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             ctrl_wheel_zoom(ui, tab, clip);
             background_interact(ui, sh, tab, clip, origin);
             scroll_to_cursor(ui, tab, &items, origin, &|k| rect_of(k, width));
-            jump(ui, tab, ui.min_rect(), 1);
+            jump(ui, tab, ui.min_rect(), last_row, 1);
 
             let first = ((vp.min.y / row_h).floor().max(0.0) as usize).min(n);
             let last = ((vp.max.y / row_h).ceil().max(0.0) as usize).min(n);
@@ -272,5 +273,5 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             band_update(ui, tab, &items, origin, clip, theme, &hit);
             drag_autoscroll(ui, env, clip);
         });
-    note_scroll(tab, &area, 1);
+    note_scroll(tab, &area, last_row, 1);
 }

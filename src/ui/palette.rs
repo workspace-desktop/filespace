@@ -1487,47 +1487,18 @@ pub(super) mod smoke {
         let _ = std::fs::remove_dir_all(d);
     }
 
-    /// egui panics at a press beside a handle that is longer than its bar.
     #[test]
     fn a_press_beside_the_scroll_bar_of_a_list_that_just_got_short() {
         let ctx = egui::Context::default();
         let theme = crate::ui::theme::apply(&ctx, &Default::default(), &Default::default());
-        let pos = egui::pos2(290.0, 5.0);
-        let mut time = 0.0;
-        for round in 0..3 {
-            for (rows, pressed) in [
-                (50, None),
-                (50, None),
-                (1, None),
-                (1, Some(true)),
-                (1, Some(false)),
-            ] {
-                time += 0.02;
-                let mut events = vec![egui::Event::PointerMoved(pos)];
-                events.extend(pressed.map(|pressed| egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Default::default(),
-                }));
-                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 400.0));
-                let input = egui::RawInput {
-                    screen_rect: Some(screen),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                };
-                let mut out = ctx.run_ui(input, |ui| {
-                    crate::ui::palette::list_area(ui, "list", 200.0, |ui| {
-                        for row in 0..rows {
-                            ui.push_id((round, row), |ui| {
-                                crate::ui::palette::list_row(ui, &theme, false, 24.0, false);
-                            });
-                        }
+        crate::ui::theme::press_on_a_bar_that_just_got_short(&ctx, 290.0, |ui, is_long, round| {
+            crate::ui::palette::list_area(ui, "list", 200.0, |ui| {
+                for row in 0..if is_long { 50 } else { 1 } {
+                    ui.push_id((round, row), |ui| {
+                        crate::ui::palette::list_row(ui, &theme, false, 24.0, false);
                     });
-                });
-                out.textures_delta.clear();
-            }
-        }
+                }
+            });
+        });
     }
 }
