@@ -189,6 +189,8 @@ struct StatsState {
     queued: HashSet<PathBuf>,
     /// Running calculations and their cancel flags.
     inflight: HashMap<PathBuf, Arc<AtomicBool>>,
+    /// Counts how often `cache` has changed.
+    version: u64,
     shutdown: bool,
 }
 
@@ -397,10 +399,23 @@ impl DirService {
         self.stats.st.lock().cache.get(dir).copied()
     }
 
+    /// How many bytes are in these folders, as far as that is known, and a number for that state of things.
+    /// `before` is what this has returned for them before.
+    pub fn bytes_in(&self, dirs: &[PathBuf], before: Option<(u64, u64)>) -> (u64, u64) {
+        let st = self.stats.st.lock();
+        before
+            .filter(|(_, version)| *version == st.version)
+            .unwrap_or_else(|| {
+                let counted = dirs.iter().filter_map(|dir| st.cache.get(dir));
+                (counted.map(|stats| stats.bytes).sum(), st.version)
+            })
+    }
+
     /// Drop cached stats for `dir` and its ancestors (after file operations / changes).
     /// Running calculations for them are cancelled.
     pub fn invalidate_stats(&self, dir: &Path) {
         let mut st = self.stats.st.lock();
+        st.version += 1;
         for p in dir.ancestors() {
             st.cache.remove(p);
             if let Some(f) = st.inflight.remove(p) {
@@ -413,6 +428,7 @@ impl DirService {
     pub fn invalidate_stats_tree(&self, dir: &Path) {
         self.invalidate_stats(dir);
         let mut st = self.stats.st.lock();
+        st.version += 1;
         st.cache.retain(|p, _| !p.starts_with(dir));
         st.inflight.retain(|p, f| {
             let keep = !p.starts_with(dir);
@@ -973,6 +989,7 @@ fn publish_stats(shared: &StatsShared, out: &Out, dir: &Path, flag: &AtomicBool,
             return;
         }
         st.cache.insert(dir.to_path_buf(), s);
+        st.version += 1;
         if s.done {
             st.inflight.remove(dir);
         }

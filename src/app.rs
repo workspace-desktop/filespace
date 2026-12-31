@@ -92,7 +92,9 @@ pub struct FilespaceApp {
     pub templates: Vec<TemplateNode>,
     pub templates_scanned: Option<Instant>,
     mounts_bg: Background<Vec<Mount>>,
-    templates_bg: Background<(Vec<TemplateNode>, bool)>,
+    templates_bg: Background<(PathBuf, Vec<TemplateNode>, bool)>,
+    /// Where they are, as of the last scan: finding out reads a file.
+    templates_dir: Option<PathBuf>,
     templates_dir_exists: bool,
     scripts_bg: Background<Vec<crate::fs::scripts::ScriptNode>>,
     scripts_scanned: Option<Instant>,
@@ -109,8 +111,8 @@ pub struct FilespaceApp {
     pub places: Vec<(String, PathBuf)>,
     pub undo_stack: Vec<UndoRecord>,
     pub bindings: Vec<(Chord, CommandId)>,
-    /// Config + desktop settings + egui system-dark the theme was last applied for.
-    applied_cfg: Option<(Config, crate::desktop::DesktopSettings, bool)>,
+    /// Config + desktop settings + egui system-dark + version of the user's schemes the theme was last applied for.
+    applied_cfg: Option<(Config, crate::desktop::DesktopSettings, bool, u64)>,
     /// Latest desktop appearance (fonts, icon theme, accent, dark mode, window buttons).
     pub desktop: crate::desktop::DesktopSettings,
     desktop_watcher: crate::desktop::DesktopWatcher,
@@ -261,6 +263,7 @@ impl FilespaceApp {
             templates_scanned: None,
             mounts_bg: Background::new(),
             templates_bg: Background::new(),
+            templates_dir: None,
             templates_dir_exists: false,
             scripts_bg: Background::new(),
             scripts_scanned: None,
@@ -361,7 +364,7 @@ impl FilespaceApp {
 
     #[allow(dead_code)] // consumed by the optional GPUI binary
     pub fn native_config_changed(&mut self) {
-        let reload = self.applied_cfg.as_ref().is_some_and(|(old, _, _)| {
+        let reload = self.applied_cfg.as_ref().is_some_and(|(old, ..)| {
             old.show_hidden != self.cfg.show_hidden || old.search_ignore != self.cfg.search_ignore
         });
         self.cfg_dirty = true;
@@ -2265,7 +2268,8 @@ impl FilespaceApp {
                 }
                 DirEvent::Changed(dir) => {
                     self.dirs.invalidate_stats(&dir);
-                    if dir.starts_with(mounts::templates_dir()) {
+                    let templates = self.templates_dir.as_ref();
+                    if templates.is_some_and(|t| dir.starts_with(t)) {
                         self.templates_scanned = None;
                     }
                     let ids: Vec<TabId> = self
@@ -2445,7 +2449,8 @@ impl FilespaceApp {
 
     /// Rescan ~/Templates in the background (on demand, on change, and every 30 s).
     fn refresh_templates(&mut self, force: bool) {
-        if let Some((nodes, exists)) = self.templates_bg.take() {
+        if let Some((dir, nodes, exists)) = self.templates_bg.take() {
+            self.templates_dir = Some(dir);
             self.templates = nodes;
             self.templates_dir_exists = exists;
         }
@@ -2456,8 +2461,8 @@ impl FilespaceApp {
             self.templates_scanned = Some(Instant::now());
             self.templates_bg.spawn(&self.egui_ctx, || {
                 let dir = mounts::templates_dir();
-                let exists = dir.is_dir();
-                (templates::scan(&dir), exists)
+                let (nodes, exists) = (templates::scan(&dir), dir.is_dir());
+                (dir, nodes, exists)
             });
         }
     }
@@ -2544,7 +2549,7 @@ impl FilespaceApp {
         }
         self.dirs.set_children_wanted(children);
         if self.templates_dir_exists {
-            want.insert(mounts::templates_dir());
+            want.extend(self.templates_dir.clone());
         }
         let alive: HashSet<TabId> = self.ws.all_tabs().map(|t| t.id).collect();
         for gone in self.known_tabs.difference(&alive) {
@@ -2821,7 +2826,8 @@ impl FilespaceApp {
         // panel sizes change while dragging; they don't affect styling or listings
         cfg.sidebar_width = 0.0;
         cfg.inspector_size = 0.0;
-        let key = (cfg, self.desktop.clone(), system_dark);
+        let schemes = ui::theme::schemes_version();
+        let key = (cfg, self.desktop.clone(), system_dark, schemes);
         if self.applied_cfg.as_ref() != Some(&key) {
             self.theme = ui::theme::apply(ctx, &self.cfg, &self.desktop);
             self.bindings = self.cfg.keymap.bindings();

@@ -11,7 +11,7 @@ use crate::shell_theme::Parts;
 use egui::{Color32, CornerRadius, FontId, Margin, Shadow, Stroke, TextStyle, vec2};
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -517,17 +517,64 @@ pub fn load_user_schemes() -> Vec<Theme> {
     out
 }
 
-static USER_SCHEMES: Mutex<Option<(Instant, Vec<Theme>)>> = Mutex::new(None);
+/// The user's schemes, as they were read last.
+struct UserSchemes {
+    list: Option<Vec<Theme>>,
+    read: Option<Instant>,
+    reading: bool,
+    /// Counts how often they have changed.
+    version: u64,
+}
 
-/// Built-in + user schemes. User files are re-read at most every 2 seconds.
-pub fn all_schemes() -> Vec<Theme> {
-    let mut guard = USER_SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
-    let fresh = matches!(&*guard, Some((t, _)) if t.elapsed() < Duration::from_secs(2));
-    if !fresh {
-        *guard = Some((Instant::now(), load_user_schemes()));
+static USER_SCHEMES: Mutex<UserSchemes> = Mutex::new(UserSchemes {
+    list: None,
+    read: None,
+    reading: false,
+    version: 0,
+});
+
+fn user_schemes() -> MutexGuard<'static, UserSchemes> {
+    USER_SCHEMES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Read the user's schemes again on a helper thread, at most every 2 seconds: a slow drive must
+/// not hold up the window. If they have changed, the window is drawn again.
+pub fn refresh_schemes(ctx: &egui::Context) {
+    let mut now = user_schemes();
+    let fresh = now
+        .read
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+    if fresh || now.reading {
+        return;
     }
-    let user = guard.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
-    drop(guard);
+    now.reading = true;
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let list = Some(load_user_schemes());
+        let mut now = user_schemes();
+        (now.reading, now.read) = (false, Some(Instant::now()));
+        if now.list != list {
+            now.list = list;
+            now.version += 1;
+            drop(now);
+            crate::ui::wake::request(&ctx);
+        }
+    });
+}
+
+/// Another number whenever the user's schemes have changed.
+pub fn schemes_version() -> u64 {
+    user_schemes().version
+}
+
+/// Built-in + user schemes. Only the first call reads the files; see [`refresh_schemes`].
+pub fn all_schemes() -> Vec<Theme> {
+    let mut now = user_schemes();
+    if now.list.is_none() {
+        (now.list, now.read) = (Some(load_user_schemes()), Some(Instant::now()));
+    }
+    let user = now.list.clone().unwrap_or_default();
+    drop(now);
     let mut all = Theme::builtin();
     for t in user {
         // a user scheme with a builtin's name replaces it
@@ -871,6 +918,7 @@ pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Th
         &cfg.light_scheme
     };
     let t = with_metrics(find_scheme(name, dark), cfg, desktop, fs);
+    refresh_schemes(ctx);
     let egui_theme = egui::Theme::from_dark_mode(t.dark);
     ctx.style_mut_of(egui_theme, |s| configure_style(s, cfg, &t, fs, mono));
     ctx.set_theme(egui_theme);
