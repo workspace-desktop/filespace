@@ -311,6 +311,12 @@ impl State {
                     if self.under_pointer == Some(key) {
                         self.under_pointer = None;
                     }
+                    // (the desktop may not say any more when they are lifted)
+                    let on_it = self.fingers.extract_if(.., |finger| finger.1 == key);
+                    for (id, key, at) in on_it {
+                        let event = Event::Touch(key, id as u64, TouchPhase::Cancel, at);
+                        self.events.push(event);
+                    }
                 }
             }
             Command::End => {}
