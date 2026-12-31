@@ -2399,7 +2399,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
 
     // selection
     if !tab.selection.is_empty() {
-        let (bytes, hidden) = selection_sums(ui, tab, sh);
+        let (bytes, hidden) = selection_sums(tab, sh);
         let n = tab.selection.len();
         let mut text = if bytes > 0 {
             format!("{n} selected · {}", crate::query::format_size(bytes))
@@ -2410,6 +2410,8 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
             text.push_str(&format!(" ({hidden} hidden by filter)"));
         }
         right_label(ui, &mut rx, left_end, cy, text, theme.text, font.clone());
+    } else {
+        tab.selection_sums.take();
     }
 
     // scan state
@@ -2537,26 +2539,28 @@ fn put_cursor_on_first(tab: &mut Tab) {
     tab.scroll_to_cursor = true;
 }
 
-#[derive(Clone)]
-struct SelCache {
+/// What [`selection_sums`] has found out, for one state of the files and the selection.
+#[derive(Debug, Default)]
+pub struct SelectionSums {
     key: (usize, u64, u64),
     files: u64,
-    dirs: std::sync::Arc<[PathBuf]>,
+    pub(crate) dirs: Vec<PathBuf>,
     in_dirs: (u64, u64),
     hidden: usize,
 }
 
 /// Total size of the selected items (files + known folder sizes), and how many of them are hidden by
 /// filters. For both, all files of the folder are looked at, so this is only done if something has changed.
-fn selection_sums(ui: &Ui, tab: &Tab, sh: &Shared) -> (u64, usize) {
+fn selection_sums(tab: &Tab, sh: &Shared) -> (u64, usize) {
     let key = (
         std::sync::Arc::as_ptr(&tab.listing.entries) as usize,
         tab.selection.version(),
+        // (this is another one for each change of `tree_rows`, too)
         tab.visible_gen,
     );
-    let id = Id::new(("selection_sums", tab.id));
-    let known = ui.ctx().data(|d| d.get_temp::<SelCache>(id));
-    let mut sums = known.filter(|known| known.key == key).unwrap_or_else(|| {
+    let mut sums = tab.selection_sums.borrow_mut();
+    let before = (sums.key == key).then_some(sums.in_dirs);
+    if before.is_none() {
         let (mut files, mut dirs) = (0, Vec::new());
         for e in tab.listing.entries.iter() {
             if !tab.selection.contains(&e.path) {
@@ -2567,18 +2571,17 @@ fn selection_sums(ui: &Ui, tab: &Tab, sh: &Shared) -> (u64, usize) {
                 false => files += e.size.unwrap_or(0),
             }
         }
-        SelCache {
+        let hidden = tab.hidden_selection_count();
+        *sums = SelectionSums {
             key,
             files,
-            in_dirs: sh.dirs.bytes_in(&dirs, None),
-            dirs: dirs.into(),
-            hidden: tab.hidden_selection_count(),
-        }
-    });
-    sums.in_dirs = sh.dirs.bytes_in(&sums.dirs, Some(sums.in_dirs));
-    let result = (sums.files + sums.in_dirs.0, sums.hidden);
-    ui.ctx().data_mut(|d| d.insert_temp(id, sums));
-    result
+            dirs,
+            in_dirs: (0, 0),
+            hidden,
+        };
+    }
+    sums.in_dirs = sh.dirs.bytes_in(&sums.dirs, before);
+    (sums.files + sums.in_dirs.0, sums.hidden)
 }
 
 pub fn type_search_id(tab: crate::workspace::TabId) -> Id {

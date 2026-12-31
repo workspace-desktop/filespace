@@ -2119,6 +2119,8 @@ fn the_folder_of_templates_is_not_looked_up_while_drawing() {
 
 #[test]
 fn color_schemes_on_a_slow_drive_do_not_hold_up_the_window() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let Some(profile) = own_profile("color_schemes_on_a_slow_drive_do_not_hold_up_the_window")
     else {
@@ -2151,7 +2153,22 @@ fn color_schemes_on_a_slow_drive_do_not_hold_up_the_window() {
         threads.spawn(move || {
             let _ = wait.recv_timeout(Duration::from_secs(10));
             answers.store(true, SeqCst);
-            fs::write(slow, scheme("Slow", "#000040")).unwrap();
+            // (without waiting for the one who reads it: maybe nobody does)
+            let start = Instant::now();
+            let mut file = loop {
+                let mut options = fs::File::options();
+                match options
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(slow)
+                {
+                    Ok(file) => break file,
+                    Err(e) => assert!(start.elapsed() < Duration::from_secs(60), "{e}"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            file.write_all(scheme("Slow", "#000040").as_bytes())
+                .unwrap();
         });
         app.cfg.scroll_speed += 0.5;
         app.apply_config(&ctx);

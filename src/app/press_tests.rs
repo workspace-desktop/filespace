@@ -199,7 +199,11 @@ fn the_number_of_hidden_selected_files_is_up_to_date() {
         (&files[..1], "", all, "1 selected · 5 B"),
     ] {
         let tab = screen.app.ws.tab_mut();
-        tab.selection = selected.iter().cloned().collect();
+        // (only what is different: each of the two alone changes the text)
+        let selected = selected.iter().cloned().collect();
+        if tab.selection != selected {
+            tab.selection = selected;
+        }
         if tab.query.text != filter {
             tab.query.text = filter.into();
             tab.visible_dirty = true;
@@ -232,6 +236,12 @@ fn the_size_of_a_selected_folder_is_up_to_date() {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    // the folders are only kept as long as they are selected
+    let kept = |screen: &Screen| screen.app.ws.tab().selection_sums.borrow().dirs.len();
+    assert_eq!(kept(&screen), 1);
+    screen.app.ws.tab_mut().selection.clear();
+    screen.frame(vec![]);
+    assert_eq!(kept(&screen), 0);
 }
 
 #[test]

@@ -235,6 +235,8 @@ pub struct Tab {
     /// Where the cursor is in `visible.order`, and which cursor and `visible_gen` that is for.
     cursor_at: RefCell<(Option<PathBuf>, u64, Option<usize>)>,
     pub selection: Selection,
+    /// For the bar below the files.
+    pub(crate) selection_sums: RefCell<crate::ui::panel::SelectionSums>,
     pub anchor: Option<PathBuf>,
     pub last_click: Option<LastClick>,
     /// Ask the view to scroll the cursor into view next frame.
@@ -329,6 +331,7 @@ impl Tab {
             cursor: None,
             cursor_at: Default::default(),
             selection: Default::default(),
+            selection_sums: Default::default(),
             anchor: None,
             last_click: None,
             scroll_to_cursor: false,
