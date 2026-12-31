@@ -699,31 +699,32 @@ fn compress_with(
         items.extend(found.0);
         special.extend(found.1);
     }
-    // 7-Zip 16 reads names that aren't UTF-8 in ways of its own. Two of them can be the same for it then, so that it
-    // would leave out a file with a pipe, or it doesn't know the pipe that it was told and waits for it.
     let is_odd = |name: &[u8]| std::str::from_utf8(name).is_err();
-    let other_tools;
-    let tools = match special.first() {
-        Some(first)
-            if items.iter().any(|name| is_odd(name))
-                || special.iter().any(|name| is_odd(name.as_bytes())) =>
-        {
-            other_tools = Tools {
-                sevenz: None,
-                ..tools.clone()
-            };
-            // (bsdtar gives all of them the same name in a .7z)
-            if format == ArchiveFormat::SevenZ || !other_tools.can_compress(format) {
-                return Err(format!(
+    let has_odd =
+        items.iter().any(|name| is_odd(name)) || special.iter().any(|name| is_odd(name.as_bytes()));
+    let mut safe = tools.clone();
+    if has_odd {
+        if format == ArchiveFormat::SevenZ {
+            // bsdtar gives two of them the same name in a .7z, so one would be lost when that is extracted.
+            safe.bsdtar = None;
+        }
+        if !special.is_empty() {
+            // 7-Zip 16 reads such names in ways of its own. Two of them can be the same for it then, so that it would
+            // leave out a file with a pipe, or it doesn't know the pipe that it was told and waits for it.
+            safe.sevenz = None;
+        }
+        if !safe.can_compress(format) {
+            return Err(match special.first() {
+                Some(first) => format!(
                     "“{}” is a pipe, a socket or a device, and 7-Zip can't leave it out safely here, because some \
                      names aren't UTF-8. Remove it, or make a .tar.gz archive.",
                     first.to_string_lossy()
-                ));
-            }
-            &other_tools
+                ),
+                None => NOT_IN_7Z.into(),
+            });
         }
-        _ => tools,
-    };
+    }
+    let tools = &safe;
     let items = Rc::new(items);
     // The archive is made in a folder of its own, which on most drives only the user can change, because 7-Zip
     // opens it by its name. Where the user can't make or use such a folder, the archive has the hidden name.
@@ -3484,6 +3485,10 @@ const NOT_AN_ARCHIVE: &[&str] = &[
 /// always miss the rest.
 const BEHIND: &str = "trailing garbage";
 
+/// The error if bsdtar would lose something in a .7z.
+const NOT_IN_7Z: &str = "Some names or links can't be in a .7z archive without 7-Zip. Install it and start Filespace \
+                         again, or make a .tar.gz archive.";
+
 /// What zstd says about a file for which it would need too much memory. That is no damage.
 const TOO_MUCH: &str = "too much memory";
 
@@ -3666,8 +3671,17 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     // What these only mention, as if nothing was missing: zip couldn't read a file to its end (or it was changed
     // meanwhile), unzip couldn't make a link, or couldn't unpack a file and made an empty one, or made a path shorter,
     // which another file can have then, bsdtar (which some systems call tar) couldn't read what the
-    // archive says about a file, and went on with the next one, and bzip2 has left out the rest.
+    // archive says about a file, and went on with the next one, and bzip2 has left out the rest. In a .7z, bsdtar
+    // leaves out a link to a name that isn't UTF-8, and if the locale isn't UTF-8, names can become the same.
+    let makes_7z = plan
+        .argv
+        .get(2..4)
+        .is_some_and(|args| args == ["--format", "7zip"]);
     let losses: &[&str] = match tool.as_str() {
+        _ if makes_7z => &[
+            "symlink path could not be converted",
+            "cannot be converted to UTF-16LE",
+        ],
         "zip" => &["file size changed while zipping"],
         "unzip" => &[
             "symlink error",
@@ -3749,6 +3763,7 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     };
     let text = match lost {
         None if status.success() || warning_ok => return Ok(()),
+        Some(_) if status.success() && makes_7z => return Err(ToolErr::Failed(NOT_IN_7Z.into())),
         Some(line) if status.success() => line,
         _ => String::from_utf8_lossy(&err).into_owned(),
     };
@@ -6789,17 +6804,101 @@ mod tests {
         // For 7-Zip 16, these two have the same name, so it would leave out both.
         fs::write(d.join("@at/é"), "").unwrap();
         pipe(&d.join("@at").join(OsStr::from_bytes(b"\xe9")));
+        let without_7zip = Tools {
+            bsdtar: tools.sevenz.clone(), // (it isn't started)
+            ..Default::default()
+        };
         for (format, tools) in [
             (ArchiveFormat::Zip, &tools),
             (ArchiveFormat::SevenZ, &tools),
             // (bsdtar can't write all names to such an archive)
             (ArchiveFormat::SevenZ, available_tools()),
+            (ArchiveFormat::SevenZ, &without_7zip),
         ] {
             let archive = d.join(format!("odd{}", format.extension()));
             let made = compress_with(tools, &chosen, &archive, format, &AtomicBool::new(false));
             let why = made.unwrap_err();
             assert!(why.contains("7-Zip can't leave it out safely"), "{why}");
             assert!(!archive.exists());
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// bsdtar writes each byte that isn't UTF-8 as the same character to a .7z, with exit code 0.
+    #[test]
+    fn no_file_is_lost_in_a_7z_for_its_name() {
+        let d = tmpdir("odd-names");
+        let folder = d.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let odd = [&b"\xe8"[..], b"\xe9"].map(OsStr::from_bytes);
+        for name in odd {
+            fs::write(folder.join(name), name.as_bytes()).unwrap();
+        }
+        let no = AtomicBool::new(false);
+        let make = |tools: &Tools| {
+            let (from, to) = ([folder.clone()], d.join("a.7z"));
+            compress_with(tools, &from, &to, ArchiveFormat::SevenZ, &no)
+        };
+        let Tools { bsdtar, sevenz, .. } = available_tools().clone();
+        // (if 7-Zip fails, bsdtar isn't asked, either)
+        let broken = program(&d, "7z", "exit 2");
+        for (sevenz, why) in [(None, NOT_IN_7Z), (broken, "7z failed")] {
+            let bsdtar = bsdtar.clone().or_else(|| program(&d, "bsdtar", ""));
+            let error = make(&Tools {
+                bsdtar,
+                sevenz,
+                ..Default::default()
+            });
+            let error = error.unwrap_err();
+            assert!(error.contains(why), "{error}");
+            assert!(!d.join("a.7z").exists());
+        }
+        if sevenz.is_some() {
+            let made = make(available_tools()).unwrap();
+            let all = extract_with(available_tools(), &made, &d, &no).unwrap();
+            fs::remove_file(made).unwrap();
+            // (bsdtar spells such names from 7-Zip in another way, but both are there)
+            let files = fs::read_dir(&all).unwrap();
+            let mut inside = Vec::from_iter(files.map(|e| fs::read(e.unwrap().path()).unwrap()));
+            inside.sort();
+            assert_eq!(inside, odd.map(|name| name.as_bytes().to_vec()));
+            fs::remove_dir_all(all).unwrap();
+        }
+        for name in odd {
+            fs::remove_file(folder.join(name)).unwrap();
+        }
+        fs::write(folder.join("é"), "").unwrap();
+        let make_by = |bsdtar| {
+            make(&Tools {
+                bsdtar,
+                ..Default::default()
+            })
+        };
+        if bsdtar.is_some() {
+            let made = make_by(bsdtar.clone()).unwrap();
+            assert!(made.exists());
+            fs::remove_file(made).unwrap();
+        }
+        // It leaves out a link, or writes names in a wrong way, and only mentions that.
+        for said in [
+            "folder/link: symlink path could not be converted to UTF-8",
+            "folder/é: A filename cannot be converted to UTF-16LE;You should disable making Joliet extension",
+        ] {
+            let bsdtar = program(&d, "bsdtar", &format!("echo 'bsdtar: {said}' >&2"));
+            assert_eq!(make_by(bsdtar).unwrap_err(), NOT_IN_7Z);
+            assert!(!d.join("a.7z").exists());
+        }
+        std::os::unix::fs::symlink(odd[0], folder.join("link")).unwrap();
+        if bsdtar.is_some() {
+            // (some versions can do it)
+            match make_by(bsdtar) {
+                Ok(made) => {
+                    let all = extract_with(available_tools(), &made, &d, &no).unwrap();
+                    assert!(all.join("link").is_symlink());
+                    fs::remove_dir_all(all).unwrap();
+                }
+                Err(error) => assert_eq!(error, NOT_IN_7Z),
+            }
         }
         fs::remove_dir_all(&d).unwrap();
     }
