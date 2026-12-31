@@ -19,8 +19,8 @@ All notable changes to this project are documented here. The format follows
   a frame took 25 ms, or 55 ms with the Inspector open, and now takes less than 8 ms.
 - The size of a selected folder at the bottom follows when it is counted later.
 - A slow or sleeping drive with your settings no longer makes the window stutter.
-- Making a ZIP or .7z with 7-Zip no longer waits forever if there is a named pipe in the folder.
-  Pipes, sockets and devices are left out, as with the other programs.
+- Making a ZIP with 7-Zip no longer waits forever if there is a named pipe in the folder. Pipes,
+  sockets and devices are left out, also of a .7z, as with the other programs.
 - A .7z that is made without 7-Zip no longer loses files whose names aren't UTF-8, or links to
   them. Filespace says so instead, and proposes another format.
 - The sidebar has plain icons again with icon themes that only change the color of the folders,
