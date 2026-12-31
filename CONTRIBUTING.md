@@ -49,8 +49,8 @@ weekly so new advisories are reported between code changes.
 - The **GPUI edition** (`src/gpui_ui`, `--features gpui-ui`) is an experimental
   comparison build. Changes to shared code must keep it compiling; feature parity is
   not required.
-- `vendor/xattr` and `vendor/pulldown-cmark` are patched upstream crates. Leave them
-  alone unless the change is about those patches.
+- `vendor/xattr`, `vendor/pulldown-cmark` and `vendor/accesskit_unix` are patched
+  upstream crates. Leave them alone unless the change is about those patches.
 
 ## Pull requests
 

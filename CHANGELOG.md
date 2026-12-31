@@ -11,6 +11,8 @@ All notable changes to this project are documented here. The format follows
   placement" to "Flowing" moved them to the side of their button if there was too little room below.
 - Screen readers say the names of what is in the sidebar, also of the button that ejects a drive.
 - After ejecting a drive, the message that it can be removed also shows while the sidebar is hidden.
+- Screen readers notice Filespace on current systems (with at-spi2-core 2.61 or newer, since autumn
+  2026). They said nothing at all there.
 
 ## 1 Alpha 3 (1-alpha.3) - 2026-12-31
 
