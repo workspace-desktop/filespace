@@ -71,7 +71,7 @@ pub fn remap(starred: &mut Vec<PathBuf>, moves: &[(PathBuf, PathBuf)]) -> bool {
             .filter(|(_, from)| path.starts_with(from))
             .max_by_key(|(_, from)| from.components().count())
         {
-            *path = to.join(path.strip_prefix(from).unwrap());
+            *path = super::ops::at(to, path.strip_prefix(from).unwrap());
             changed = true;
         }
     }
@@ -92,6 +92,14 @@ mod tests {
         );
         assert!(is_virtual(&location()));
         assert!(!is_virtual(Path::new("/home")));
+    }
+    #[test]
+    fn a_renamed_file_gets_no_slash_at_the_end() {
+        // (paths with and without a slash at the end are equal, but not for the system)
+        let mut stars = Stars::from(vec!["/a".into(), "/dir/b".into()]);
+        assert!(stars.remap(&[("/new".into(), "/a".into()), ("/c".into(), "/dir".into())]));
+        let texts: Vec<_> = stars.iter().map(|p| p.to_str().unwrap()).collect();
+        assert_eq!(texts, ["/new", "/c/b"]);
     }
     #[test]
     fn a_star_is_known_where_the_list_has_it() {
