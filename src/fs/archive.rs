@@ -4977,6 +4977,10 @@ mod tests {
         for (part, rar) in parts.iter().zip(RAR) {
             fs::write(part, rar).unwrap();
         }
+        // (whatever the umask is: others may change this folder, and everyone may read the first part)
+        for (path, mode) in [(&d, 0o775), (&parts[0], 0o644)] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
         for (mode, expected) in [
             (0o600, Err(NOT_PRIVATE.into())),
             (0o644, Ok(out.join("file"))),
