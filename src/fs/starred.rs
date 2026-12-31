@@ -1,5 +1,57 @@
 //! Durable path-based favourites, exposed as a virtual collection.
+use std::collections::HashSet;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+
+/// All files and folders with a star, in the order in which they got it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stars {
+    paths: Vec<PathBuf>,
+    /// The same ones. The views ask in every frame for each file that they draw.
+    known: HashSet<PathBuf>,
+}
+
+impl From<Vec<PathBuf>> for Stars {
+    fn from(paths: Vec<PathBuf>) -> Stars {
+        let known = paths.iter().cloned().collect();
+        Stars { paths, known }
+    }
+}
+
+impl Deref for Stars {
+    type Target = [PathBuf];
+    fn deref(&self) -> &[PathBuf] {
+        &self.paths
+    }
+}
+
+impl Stars {
+    pub fn contains(&self, path: &Path) -> bool {
+        self.known.contains(path)
+    }
+
+    pub fn add(&mut self, path: PathBuf) {
+        if self.known.insert(path.clone()) {
+            self.paths.push(path);
+        }
+    }
+
+    pub fn remove(&mut self, path: &Path) {
+        if self.known.remove(path) {
+            self.paths.retain(|p| p != path);
+        }
+    }
+
+    /// See [`remap`].
+    pub fn remap(&mut self, moves: &[(PathBuf, PathBuf)]) -> bool {
+        let changed = remap(&mut self.paths, moves);
+        if changed {
+            self.known = self.paths.iter().cloned().collect();
+        }
+        changed
+    }
+}
+
 pub fn location() -> PathBuf {
     PathBuf::from("starred://")
 }
@@ -40,5 +92,19 @@ mod tests {
         );
         assert!(is_virtual(&location()));
         assert!(!is_virtual(Path::new("/home")));
+    }
+    #[test]
+    fn a_star_is_known_where_the_list_has_it() {
+        let [a, b, moved] = ["/a", "/b", "/moved"].map(PathBuf::from);
+        let mut stars = Stars::from(vec![a.clone()]);
+        stars.add(b.clone());
+        stars.add(b.clone());
+        assert_eq!(stars[..], [a.clone(), b.clone()]);
+        assert!(stars.remap(&[(moved.clone(), a.clone())]));
+        assert_eq!(stars[..], [moved.clone(), b.clone()]);
+        assert!(stars.contains(&moved) && !stars.contains(&a));
+        stars.remove(&b);
+        assert!(!stars.contains(&b));
+        assert_eq!(stars, Stars::from(vec![moved]));
     }
 }

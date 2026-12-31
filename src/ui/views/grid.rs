@@ -4,7 +4,6 @@ use super::*;
 use crate::fs::canvas::{Canvas, MovePlan, Point, SpatialIndex, UNIT};
 use crate::ui::assets::Asset;
 use crate::ui::folder_preview::{MIN_PREVIEW_ICON, paint_folder_preview, picture_px};
-use crate::ui::icons;
 
 /// Margin around the grid.
 const PAD: f32 = 12.0;
@@ -308,6 +307,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 if cut {
                     ip.multiply_opacity(0.45);
                 }
+                let star = star_of(sh, e, &resp);
+                // (in a narrow panel, a large icon is wider than its tile, which takes the clicks)
+                let within = rect.shrink(4.0);
                 let mut drew = false;
                 if thumbs
                     && !e.is_dir()
@@ -325,9 +327,10 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         Color32::WHITE,
                     );
-                    if e.is_symlink {
-                        icons::paint_link_badge(&ip, r, zoom.min(32.0), theme);
-                    }
+                    let link = e.is_symlink.then_some(zoom.min(32.0));
+                    // (a tiny picture isn't enlarged that much)
+                    let star = star.map(|star| (star, zoom.min(r.size().max_elem())));
+                    icons::paint_badges(&ip, (r, within), link, star, theme);
                     drew = true;
                 }
                 if !drew {
@@ -342,7 +345,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         let preview = sh.assets.folder_preview(&e.path, e.modified, px);
                         paint_folder_preview(&ip, drawn, &preview, front, theme);
                     }
-                    icons::paint_entry_marks(&ip, drawn, front, e, sh, zoom);
+                    icons::paint_entry_marks(&ip, (drawn, front), e, (star, within), sh, zoom);
                 }
 
                 let name_rect = Rect::from_min_size(

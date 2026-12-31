@@ -616,6 +616,11 @@ impl Shared<'_> {
             self.act(action);
         }
     }
+    /// What the views show on the file `path` if it has a star.
+    pub fn star(&self, path: &std::path::Path) -> Option<icons::StarShape> {
+        let shown = self.cfg.show_stars && self.user.starred.contains(path);
+        shown.then_some(icons::StarShape::Star)
+    }
     /// The first keys that run a command ("" if there are none).
     pub fn shortcut(&self, id: CommandId) -> String {
         shortcut_text(self.cfg, id)

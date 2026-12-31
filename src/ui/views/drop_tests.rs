@@ -19,7 +19,9 @@ pub(super) const VIEWS: [ViewMode; 5] = [
 pub(super) struct DropView {
     pub(super) ctx: Context,
     pub(super) cfg: Config,
+    pub(super) user: UserData,
     pub(super) time: Option<f64>,
+    pub(super) width: f32,
     theme: Theme,
     assets: AssetCache,
     dirs: DirService,
@@ -65,7 +67,9 @@ impl DropView {
             theme: crate::ui::theme::apply(&ctx, &cfg, &Default::default()),
             ctx,
             cfg,
+            user: UserData::default(),
             time: None,
+            width: 900.,
             tab,
             folder,
             file,
@@ -88,7 +92,7 @@ impl DropView {
 
     pub(super) fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 620.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 620.))),
             events,
             hovered_files: if self.native_hover {
                 vec![Default::default()]
@@ -101,7 +105,7 @@ impl DropView {
         let mut out = self.ctx.run_ui(input, |ui| {
             let mut sh = Shared {
                 cfg: &self.cfg,
-                user: &UserData::default(),
+                user: &self.user,
                 theme: &self.theme,
                 dirs: &self.dirs,
                 clipboard: &Default::default(),

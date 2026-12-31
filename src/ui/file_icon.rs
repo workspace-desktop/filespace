@@ -41,6 +41,25 @@ file_icons! {
 }
 
 impl FileIcon {
+    /// Whether it is a sheet of paper, which is narrower than the other drawings.
+    pub fn is_page(self) -> bool {
+        use FileIcon::*;
+        !matches!(
+            self,
+            App | Archive
+                | Database
+                | Disk
+                | Ebook
+                | Image
+                | Mail
+                | Model
+                | Package
+                | Presentation
+                | Shell
+                | Video
+        )
+    }
+
     /// `None` for folders, broken links, and devices and the like.
     pub fn of(entry: &Entry) -> Option<Self> {
         if entry.kind != EntryKind::File {
@@ -365,6 +384,14 @@ mod tests {
             FileIcon::of(&crate::ui::goto::fake_entry("src.rs".as_ref(), true)),
             None
         );
+    }
+
+    #[test]
+    fn pages_are_the_drawings_with_a_sheet_of_paper() {
+        for (icon, file) in FileIcon::ALL {
+            let has_sheet = icon.svg().contains(r#"d="M22 18Q22 10 30 10L68 10"#);
+            assert_eq!(icon.is_page(), has_sheet, "{file}");
+        }
     }
 
     #[test]

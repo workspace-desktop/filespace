@@ -61,7 +61,8 @@ a release requirement.
   below the current folder. Type filter with counts, and independent file and folder
   toggles.
 - **Starred** files and folders: right-click → Add to Starred; open the Starred
-  collection below Recent in the sidebar. Stars persist between launches and follow
+  collection below Recent in the sidebar. Every view shows which files have a star
+  (Options → Files & Folders → Show stars on files). Stars persist between launches and follow
   renames/moves performed in Filespace. External renames are path-based and require starring the item again.
 - **Folder icons** in your accent color, or in a fixed color or your desktop theme's own
   folders (Options → Appearance → Folder icons).

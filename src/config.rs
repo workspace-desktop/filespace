@@ -135,9 +135,11 @@ pub mod path_text {
             to.collect_seq(paths.iter().map(|path| text(path)))
         }
 
-        pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<PathBuf>, D::Error> {
+        pub fn deserialize<'de, D: Deserializer<'de>, L: From<Vec<PathBuf>>>(
+            from: D,
+        ) -> Result<L, D::Error> {
             let texts = Vec::<String>::deserialize(from)?;
-            Ok(texts.into_iter().map(path).collect())
+            Ok(texts.into_iter().map(path).collect::<Vec<_>>().into())
         }
     }
 
@@ -217,6 +219,8 @@ pub struct Config {
     // files
     pub show_hidden: bool,
     pub show_extensions: bool,
+    /// Whether the views show which files have a star.
+    pub show_stars: bool,
     pub shorten_shared_beginnings: bool,
     pub long_names: LongNames,
     pub shared_beginning_min_files: usize,
@@ -321,6 +325,7 @@ impl Default for Config {
             show_diagnostics: false,
             show_hidden: false,
             show_extensions: true,
+            show_stars: true,
             shorten_shared_beginnings: true,
             long_names: LongNames::CutEnd,
             shared_beginning_min_files: 3,
@@ -434,7 +439,7 @@ pub struct UserData {
     pub schema_version: u32,
     pub bookmarks: Vec<Bookmark>,
     #[serde(with = "path_text::list")]
-    pub starred: Vec<PathBuf>,
+    pub starred: crate::fs::starred::Stars,
     /// Most recent first.
     #[serde(with = "path_text::list")]
     pub recents: Vec<PathBuf>,
@@ -453,7 +458,7 @@ impl Default for UserData {
         UserData {
             schema_version: SCHEMA_VERSION,
             bookmarks: vec![],
-            starred: vec![],
+            starred: Default::default(),
             recents: vec![],
             recent_changes: RecentChanges::default(),
             layouts: BTreeMap::new(),
@@ -543,7 +548,7 @@ impl Merge for UserData {
         UserData {
             schema_version: ours.schema_version,
             bookmarks,
-            starred: merge_list(&base.starred, &ours.starred, &theirs.starred),
+            starred: merge_list(&base.starred, &ours.starred, &theirs.starred).into(),
             recents: {
                 let mut recents = theirs.recents.clone();
                 for change in ours.recent_changes.since(&base.recent_changes) {
@@ -1184,7 +1189,7 @@ mod tests {
         };
         let user = UserData {
             bookmarks: paths.iter().map(bookmark).collect(),
-            starred: paths.to_vec(),
+            starred: paths.to_vec().into(),
             recents: paths.to_vec(),
             folder_rules: paths.clone().map(|p| (p, FolderRule::default())).into(),
             ..Default::default()
@@ -1213,7 +1218,7 @@ mod tests {
         sorted.sort();
         for (read, saved) in [
             (bookmarks, &paths[..]),
-            (read_user.starred, &paths),
+            (read_user.starred.to_vec(), &paths),
             (read_user.recents, &paths),
             (read_config.hidden_places, &paths),
             (rules, &sorted),
@@ -1514,7 +1519,7 @@ mod tests {
     fn two_windows_keep_each_others_changes() {
         let dir = temp_dir("windows");
         let seed = UserData {
-            starred: vec!["/old".into()],
+            starred: vec!["/old".into()].into(),
             ..Default::default()
         };
         save_json(&dir.join("userdata.json"), &seed).unwrap();
@@ -1524,13 +1529,13 @@ mod tests {
             (cfg_a.value, user_a.value, cfg_b.value, user_b.value);
 
         // B stars a file; A then unstars /old and navigates (recents) with its stale copy
-        user_b.starred.push("/new".into());
+        user_b.starred.add("/new".into());
         save_now(&mut b.user, &user_b);
-        user_a.starred.clear();
+        user_a.starred.remove(Path::new("/old"));
         user_a.push_recent(Path::new("/visited"));
         save_now(&mut a.user, &user_a);
         let disk: UserData = on_disk(&dir.join("userdata.json"));
-        assert_eq!(disk.starred, vec![PathBuf::from("/new")]);
+        assert_eq!(disk.starred[..], [PathBuf::from("/new")]);
         assert_eq!(disk.recents, vec![PathBuf::from("/visited")]);
         // A's next save still knows /new was not its own removal
         user_a.bookmarks.push(Bookmark {
@@ -1539,7 +1544,7 @@ mod tests {
         });
         save_now(&mut a.user, &user_a);
         let disk: UserData = on_disk(&dir.join("userdata.json"));
-        assert_eq!(disk.starred, vec![PathBuf::from("/new")]);
+        assert_eq!(disk.starred[..], [PathBuf::from("/new")]);
         assert_eq!(disk.bookmarks.len(), 1);
 
         // options: each window re-applies only what it changed
@@ -1592,7 +1597,7 @@ mod tests {
             r#"{"starred": ["/s"], "folder_rules": {"/a": {"prefs": {"mode": "Hologram"}}}}"#;
         let (u, lossy) = parse_lenient::<UserData>(text.as_bytes(), None).unwrap();
         assert!(lossy);
-        assert_eq!(u.starred, vec![PathBuf::from("/s")]);
+        assert_eq!(u.starred[..], [PathBuf::from("/s")]);
         assert!(u.folder_rules.is_empty());
     }
 
@@ -1601,7 +1606,7 @@ mod tests {
         let dir = temp_dir("bak");
         let p = dir.join("userdata.json");
         let u = UserData {
-            starred: vec!["/kept".into()],
+            starred: vec!["/kept".into()].into(),
             ..Default::default()
         };
         save_json(&p, &u).unwrap();
@@ -1612,7 +1617,7 @@ mod tests {
         let writer = Writer::spawn();
         let (mut store, loaded) = Store::<UserData>::open(p.clone(), &writer, true);
         assert!(!loaded.rewrite && loaded.message.is_some());
-        assert_eq!(loaded.value.starred, vec![PathBuf::from("/kept")]);
+        assert_eq!(loaded.value.starred[..], [PathBuf::from("/kept")]);
         // a copy was kept: the file itself stayed in its place until the restored one replaced
         // it, as with none there the next start would load defaults
         let aside = kept_aside(&dir);
@@ -1620,15 +1625,15 @@ mod tests {
         assert_ne!(inode(&aside[0]), damaged);
         // restored on disk right away, not only at the next save
         assert_eq!(
-            on_disk::<UserData>(&p).starred,
-            vec![PathBuf::from("/kept")]
+            on_disk::<UserData>(&p).starred[..],
+            [PathBuf::from("/kept")]
         );
         let mut u = loaded.value;
         u.push_recent(Path::new("/r"));
         save_now(&mut store, &u);
         assert_eq!(
-            on_disk::<UserData>(&p).starred,
-            vec![PathBuf::from("/kept")]
+            on_disk::<UserData>(&p).starred[..],
+            [PathBuf::from("/kept")]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1638,7 +1643,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("userdata.json");
         let starred = |path: &str| UserData {
-            starred: vec![path.into()],
+            starred: vec![path.into()].into(),
             ..Default::default()
         };
         save_json(&path, &starred("/kept")).unwrap();
@@ -1675,7 +1680,7 @@ mod tests {
         let dir = temp_dir("lossy-save");
         let p = dir.join("userdata.json");
         let u = UserData {
-            starred: vec!["/kept".into()],
+            starred: vec!["/kept".into()].into(),
             ..Default::default()
         };
         save_json(&p, &u).unwrap();
@@ -1686,7 +1691,7 @@ mod tests {
         ours.push_recent(Path::new("/ours"));
         save_now(&mut store, &ours);
         let disk: UserData = on_disk(&p);
-        assert_eq!(disk.starred, vec![PathBuf::from("/kept")]);
+        assert_eq!(disk.starred[..], [PathBuf::from("/kept")]);
         assert_eq!(
             disk.recents,
             vec![PathBuf::from("/ours"), PathBuf::from("/theirs")]
@@ -1720,7 +1725,7 @@ mod tests {
         save_json(
             &p,
             &UserData {
-                starred: vec!["/kept".into()],
+                starred: vec!["/kept".into()].into(),
                 ..Default::default()
             },
         )
@@ -1731,7 +1736,7 @@ mod tests {
         std::fs::create_dir_all(p.with_extension(format!("json.{}.tmp", std::process::id())))
             .unwrap();
         let (mut store, loaded) = Store::<UserData>::open(p.clone(), &Writer::spawn(), true);
-        assert_eq!(loaded.value.starred, vec![PathBuf::from("/kept")]);
+        assert_eq!(loaded.value.starred[..], [PathBuf::from("/kept")]);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{broken");
         assert!(!store.start(&loaded.value));
         let _ = std::fs::remove_dir_all(dir);
@@ -1763,12 +1768,14 @@ mod tests {
     }
 
     fn star(store: &mut Stores, user: &mut UserData, path: &str) {
-        user.starred.push(path.into());
+        user.starred.add(path.into());
         save_now(&mut store.user, user);
     }
 
     fn starred(dir: &Path) -> Vec<PathBuf> {
-        let mut starred = on_disk::<UserData>(&dir.join("userdata.json")).starred;
+        let mut starred = on_disk::<UserData>(&dir.join("userdata.json"))
+            .starred
+            .to_vec();
         starred.sort();
         starred
     }
@@ -1822,7 +1829,7 @@ mod tests {
 
             let (mut b, _, user_b, _) = Stores::open(dir);
             let mut user_b = user_b.value;
-            user_b.starred.retain(|p| p != Path::new("/a"));
+            user_b.starred.remove(Path::new("/a"));
             save_now(&mut b.user, &user_b);
             star(&mut b, &mut user_b, "/b");
             assert!(backup() == left);

@@ -19,6 +19,7 @@ use crate::config::{ClickMode, DropChoice};
 use crate::fs::search::Fuzzy;
 use crate::model::{Entry, ScanState};
 use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
+use crate::ui::icons::{self, StarShape};
 use crate::ui::{FileDrag, Shared, Theme, tips::Tip};
 use crate::workspace::{Destination, LastClick, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
@@ -615,6 +616,57 @@ fn paint_item(
         painter.multiply_opacity(effect.opacity);
     }
     painter
+}
+
+/// The star of an item that is drawn, if it has one. A screen reader says it after the name.
+fn star_of(sh: &Shared, e: &Entry, resp: &Response) -> Option<StarShape> {
+    let star = sh.star(&e.path)?;
+    let say = |node: &mut egui::accesskit::Node| node.set_description(star.spoken());
+    resp.ctx.accesskit_node_builder(resp.id, say);
+    Some(star)
+}
+
+/// Where the star goes in a row with this `room` for a name and its star: the first is after the name, and the second on
+/// the icon. That is for a narrow panel, where the name needs all of it.
+fn place_star(
+    star: Option<StarShape>,
+    room: f32,
+    font: &FontId,
+) -> (Option<StarShape>, Option<StarShape>) {
+    if room < 5.0 * font.size {
+        (None, star)
+    } else {
+        (star, None)
+    }
+}
+
+/// The room that the star takes after a name in a row.
+fn star_room(star: Option<StarShape>, font: &FontId) -> f32 {
+    star.map_or(0.0, |_| font.size + STAR_GAP)
+}
+
+/// Between a name in a row and its star.
+const STAR_GAP: f32 = 5.0;
+
+/// The star after a name in a row, which goes until `end`. On a selected row, the star has the
+/// color of the names there.
+fn paint_row_star(
+    painter: &egui::Painter,
+    star: Option<StarShape>,
+    end: Pos2,
+    font: &FontId,
+    selected: Option<Color32>,
+    theme: &Theme,
+) {
+    let Some(star) = star else { return };
+    let color = selected.unwrap_or_else(|| star.color(theme));
+    painter.text(
+        end + vec2(STAR_GAP, 0.0),
+        egui::Align2::LEFT_CENTER,
+        star.glyph(),
+        FontId::new(font.size, icons::fill_family()),
+        color,
+    );
 }
 
 /// Text color for an item.
@@ -1780,6 +1832,8 @@ pub fn rename_housekeeping(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, items: &
 mod click_tests;
 #[cfg(test)]
 mod drop_tests;
+#[cfg(test)]
+mod star_tests;
 
 #[cfg(test)]
 mod tests {
