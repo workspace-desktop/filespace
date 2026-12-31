@@ -61,6 +61,13 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1~alpha.3" type="development" date="2026-12-31">
+      <description>
+        <p>Menus open at their full height, also in a small window. Files with a star show it in
+          every view, two buttons jump to the top and the bottom of a long folder, and scroll bars
+          are easier to grab.</p>
+      </description>
+    </release>
     <release version="1~alpha.2" type="development" date="2026-12-31">
       <description>
         <p>Big folders scroll smoothly, "Free placement" says when a folder has too many files for
