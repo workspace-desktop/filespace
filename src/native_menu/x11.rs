@@ -363,7 +363,8 @@ impl State {
             From::XinputRawButtonPress(event) if !(4..=7).contains(&event.detail) => {
                 let pointer = self.conn.query_pointer(self.parent)?.reply()?;
                 let window = self.conn.get_geometry(self.parent)?.reply()?;
-                let on_screen = pos2(pointer.root_x.into(), pointer.root_y.into());
+                // (the middle of the pixel)
+                let on_screen = pos2(pointer.root_x.into(), pointer.root_y.into()) + vec2(0.5, 0.5);
                 let size = vec2(window.width.into(), window.height.into());
                 let in_window = pos2(pointer.win_x.into(), pointer.win_y.into());
                 let is_on = |menu: &Menu| used(menu.rect, menu.height).contains(on_screen);

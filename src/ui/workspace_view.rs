@@ -896,8 +896,13 @@ mod tests {
         let user = UserData::default();
         let sizes = [8.0, 10.0, 13.0, 16.0, 20.0, 26.0, 32.0].map(|size| (size, 1400.0, 1.0));
         let low = [(13.0, 740.0, 1.0), (24.0, 800.0, 1.0), (13.0, 640.0, 1.0)];
-        // (some fonts have higher lines)
-        let high = [(13.0, 1400.0, 1.4), (20.0, 1400.0, 1.4)];
+        // (some fonts have higher lines, and with wide ones, some headings have two)
+        let high = [
+            (13.0, 1400.0, 1.4),
+            (20.0, 1400.0, 1.4),
+            (32.0, 1400.0, 1.4),
+            (32.0, 900.0, 1.4),
+        ];
         for (font_size, window, line) in sizes.into_iter().chain(low).chain(high) {
             let cfg = Config {
                 ui_font_size: font_size,
