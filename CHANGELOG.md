@@ -8,15 +8,16 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - Files and folders with a star show it in every view: as a badge on the icon in the Icons view,
-  and after the name in the others. Options → Files & Folders → "Show stars on files" turns it
-  off.
+  and after the name in the others, or on the icon if there is little room. Options → Files &
+  Folders → "Show stars on files" turns it off.
 - Two buttons below the files jump to the top and the bottom of a long folder. `Alt+Shift+Up` and
   `Alt+Shift+Down` do the same, and what is selected stays. Options → Layout → "Jump buttons"
   turns the buttons off.
 - Options → Appearance → "Wide scroll bars": always show them, and wide.
 - A menu that is too high for the window opens at its full height and reaches past the edge of the
-  window, and so do the menus in it. It only scrolls if it is higher than the screen. Options →
-  Appearance → "Menus past the window" turns it off.
+  window, and so do the menus in it. It only scrolls if it is higher than the screen, or if the
+  desktop doesn't let it past the window. Options → Appearance → "Menus past the window" turns it
+  off.
 
 ### Changed
 
@@ -29,7 +30,8 @@ All notable changes to this project are documented here. The format follows
 - The ring in place of the eject button turns while a drive is being ejected. It stood still.
 - On X11, a key that is still held down from another window, such as Enter, no longer opens a file
   or answers a question when Filespace gets the keyboard.
-- A file with a star that is renamed in Filespace stays in the Starred list.
+- A file with a star that is renamed in Filespace stays in the Starred list. Files that were lost
+  from the list that way are in it again.
 
 ## 1 Alpha 2 (1-alpha.2) - 2026-12-31
 
