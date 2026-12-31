@@ -21,7 +21,7 @@ use crate::workspace::{Destination, Edge, Field, Panel, Tab};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
     Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Modifiers, Pos2, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+    RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 use std::collections::BTreeSet;
@@ -251,6 +251,7 @@ fn icon_btn(
             Sense::hover()
         },
     );
+    chrome::name_button(&resp, enabled, active);
     let p = ui.painter();
     let pressed = resp.is_pointer_button_down_on();
     if active {
@@ -280,6 +281,7 @@ fn icon_btn(
 }
 
 fn tip(resp: Response, sh: &Shared, text: &str, cmd: Option<CommandId>) -> Response {
+    let resp = resp.named(text);
     if !sh.cfg.show_tooltips {
         return resp;
     }
@@ -697,7 +699,7 @@ fn tab_strip(
                         );
                         // (the keys close the tab that the user is in)
                         let keys = (focused && is_active).then_some(CommandId::CloseTab);
-                        if tip(cr, sh, "Close tab", keys).clicked() {
+                        if tip(cr.described(&titles[i]), sh, "Close tab", keys).clicked() {
                             actions.push(Action::CloseTabAt {
                                 panel: pid,
                                 index: i,
@@ -1120,6 +1122,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
             .desired_width(area.width() - 20.)
             .min_size(area.size())
             .show(&mut ui.new_child(UiBuilder::new().max_rect(area)));
+        response.response.response.clone().named("Path");
         let enter = has_keys && ui.input(|i| i.key_pressed(Key::Enter));
         if enter {
             response.response.request_focus();
@@ -1177,6 +1180,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let font = body_font(ui);
     let inner = area.shrink2(vec2(3.0, 3.0));
     let mut segs = crumbs(&tab.location);
+    let first = segs[0].label.clone();
     let sep_w = 14.0;
     let mut widths: Vec<f32> = segs
         .iter()
@@ -1262,6 +1266,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
                 let er = Rect::from_min_size(pos2(x, inner.top()), vec2(30.0, inner.height()));
                 let there = er.intersect(area);
                 let resp = ui.interact(there, Id::new(("crumb_ell", tid)), Sense::click());
+                let resp = resp.named("More folders");
                 if resp.hovered() {
                     painter.rect_filled(er, theme.round(6.0), theme.text.gamma_multiply(0.10));
                 }
@@ -1377,8 +1382,13 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
                 dest: Destination::BackgroundTab,
             });
         }
+        let path = s.path.display().to_string();
+        // (only the first one can be without a label: without room for it, or as it is the root)
+        let names = [s.label.as_str(), first.as_str(), "Root folder"];
+        let name = names.into_iter().find(|name| !name.is_empty());
+        let resp = resp.named(name.unwrap_or_default());
         let resp = if sh.cfg.show_tooltips {
-            resp.on_hover_text(s.path.display().to_string())
+            resp.on_hover_text(path)
         } else {
             resp
         };
@@ -1626,6 +1636,7 @@ pub(crate) fn segmented(
 fn switch_row(ui: &mut Ui, theme: &Theme, id: Id, on: bool, label: &str) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
     let resp = ui.interact(r, id, Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, label));
     let p = ui.painter();
     if resp.hovered() {
         p.rect_filled(r, theme.round(6.0), theme.text.gamma_multiply(0.07));
@@ -1918,7 +1929,8 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
             },
         )
         .inner;
-    let r = r.tip(format!("Icon size {} px", tab.prefs.zoom.round()));
+    let size = format!("Icon size {} px", tab.prefs.zoom.round());
+    let r = r.named("Icon size").tip(size);
     if r.changed() {
         tab.prefs.zoom = z.round();
         tab.prefs_dirty = true;
@@ -1985,7 +1997,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
             &font,
             r.width() - 8.0,
         ));
-        let resp = resp.tip(with_cut(&g, tip));
+        let resp = resp.named(label).described(tip).tip(with_cut(&g, tip));
         ui.painter()
             .galley(r.center() - g.size() / 2.0, g, theme.text);
         if resp.clicked() {
@@ -2236,7 +2248,7 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
         theme,
     );
     if tip(
-        fb,
+        fb.named("Hide folders"), // (it is pressed while they are hidden)
         sh,
         if tab.query.show_folders {
             "Hide folders"
@@ -2261,7 +2273,7 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
         theme,
     );
     if tip(
-        fb,
+        fb.named("Hide files"), // (it is pressed while they are hidden)
         sh,
         if tab.query.show_files {
             "Hide files"
@@ -2316,14 +2328,15 @@ fn jump_buttons(ui: &Ui, tab: &mut Tab, sh: &Shared, rect: Rect) -> f32 {
             keys if keys.is_empty() => keys,
             keys => format!("  ({keys})"),
         };
-        let text = format!("Jump to the {end}{of}{keys}\n{key} also selects the {item} item");
+        let name = format!("Jump to the {end}{of}");
+        let text = format!("{name}{keys}\n{key} also selects the {item} item");
         let r = Rect::from_min_max(
             pos2(right - 28.0, rect.center().y - 13.5),
             pos2(right, rect.center().y + 14.5),
         );
         let id = Id::new(("f_jump", tab.id, cmd));
         let button = icon_btn(ui, r, id, glyph, !scrolled.is_at(edge), false, sh.theme);
-        if tip(button, sh, &text, None).clicked() {
+        if tip(button.named(&name), sh, &text, None).clicked() {
             tab.jump_to(edge);
             ui.ctx().request_repaint();
         }
@@ -2413,7 +2426,10 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
             },
         )
         .inner;
-    let resp = out.response.response;
+    let resp = out.response.response.named(match tab.query.flatten {
+        true => "Search subfolders",
+        false => "Filter",
+    });
     if tab.query.text != before {
         tab.visible_dirty = true;
         tab.scroll_to_cursor = true;
@@ -2443,7 +2459,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
             false,
             theme,
         );
-        if c.clicked() {
+        if c.named("Clear the filter").clicked() {
             tab.query.text.clear();
             tab.visible_dirty = true;
         }
@@ -2549,8 +2565,9 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
                 font.clone(),
             );
             if is_cut && r.left() > left_end {
-                ui.interact(r, Id::new(("f_error", tid)), Sense::hover())
-                    .tip(m);
+                let cut = ui.interact(r, Id::new(("f_error", tid)), Sense::hover());
+                cut.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, m));
+                cut.tip(m);
             }
         }
         _ => {}
@@ -2696,6 +2713,7 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
             .hint_text(format!("{}  Filter {n_types} types…", ph::MAGNIFYING_GLASS))
             .desired_width(f32::INFINITY),
     );
+    let r = r.named("Filter types");
     if !r.has_focus() && search.is_empty() && !ui.ctx().memory(|m| m.focused().is_some()) {
         r.request_focus();
     }

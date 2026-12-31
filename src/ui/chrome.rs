@@ -13,11 +13,11 @@
 //! guaranteed).
 
 use crate::commands::CommandId;
-use crate::ui::{Shared, Theme, menu, presses};
+use crate::ui::{Shared, Theme, menu, presses, tips::Tip};
 use egui::viewport::ResizeDirection;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, PanelState, Pos2, Rect, Response, Sense,
-    Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2,
+    Stroke, StrokeKind, Ui, Vec2, ViewportCommand, WidgetInfo, WidgetType, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 use std::sync::OnceLock;
@@ -373,7 +373,7 @@ pub fn window_controls(ui: &Ui, theme: &Theme, names: &[String], x: f32, cy: f32
             Control::Maximize if is_max => "Restore",
             Control::Maximize => "Maximize",
         };
-        resp.on_hover_text(tip);
+        resp.tip(tip);
     }
     x
 }
@@ -397,6 +397,15 @@ impl BlendOver for Color32 {
 
 // ================================================================================== header buttons
 
+/// What a screen reader says for a button that is only an icon, apart from the name: see [`Tip`].
+pub fn name_button(button: &Response, enabled: bool, active: bool) {
+    button.widget_info(|| WidgetInfo {
+        enabled,
+        selected: active.then_some(true),
+        ..WidgetInfo::new(WidgetType::Button)
+    });
+}
+
 /// Flat rounded header button with a Phosphor glyph.
 pub fn header_button(
     ui: &Ui,
@@ -416,6 +425,7 @@ pub fn header_button(
             Sense::hover()
         },
     );
+    name_button(&resp, enabled, active);
     let p = ui.painter();
     let pressed = resp.is_pointer_button_down_on();
     if active {
@@ -460,10 +470,11 @@ pub fn app_buttons(ui: &Ui, sh: &mut Shared, x: f32, cy: f32, with_toggle: bool)
         } else {
             "Show sidebar"
         };
+        let b = b.named(tip);
         let b = if sc.is_empty() {
-            b.on_hover_text(tip)
+            b.tip(tip)
         } else {
-            b.on_hover_text(format!("{tip}  ({sc})"))
+            b.tip(format!("{tip}  ({sc})"))
         };
         if b.clicked() {
             sh.run(CommandId::ToggleSidebar);
@@ -483,7 +494,7 @@ pub fn main_menu_button(ui: &Ui, sh: &mut Shared, rect: Rect) {
         false,
         sh.theme,
     );
-    let b = b.on_hover_text("Main menu");
+    let b = b.tip("Main menu");
     menu::popup(egui::Popup::menu(&b), |ui| {
         ui.set_min_width(240.0);
         menu::command(ui, sh, None, "New Window", CommandId::OpenInNewWindow);
@@ -552,10 +563,11 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
                 theme,
             );
             let sc = sh.shortcut(CommandId::ToggleSidebar);
+            let b = b.named("Hide sidebar");
             let b = if sc.is_empty() {
-                b.on_hover_text("Hide sidebar")
+                b.tip("Hide sidebar")
             } else {
-                b.on_hover_text(format!("Hide sidebar  ({sc})"))
+                b.tip(format!("Hide sidebar  ({sc})"))
             };
             if b.clicked() {
                 sh.run(CommandId::ToggleSidebar);

@@ -167,7 +167,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         Id::new(("tree_caret", tab.id, &e.path)),
                         Sense::click(),
                     );
-                    if cr.clicked() {
+                    let cr = cr.named(if expanded { "Collapse" } else { "Expand" });
+                    if cr.described(name.full).clicked() {
                         toggle = Some((e.path.clone(), !expanded));
                     }
                 }

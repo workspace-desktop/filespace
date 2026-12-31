@@ -7,7 +7,7 @@ use crate::commands::Action;
 use crate::fs::search::Fuzzy;
 use crate::model::{Entry, EntryKind};
 use crate::ui::palette::{self, row_colors};
-use crate::ui::{Shared, Theme, icons};
+use crate::ui::{Shared, Theme, icons, tips::Tip};
 use crate::workspace::{Destination, Workspace};
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, Id, Modifiers, vec2};
@@ -453,7 +453,8 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
                     egui::Button::new(egui::RichText::new(ph::ARROW_UP).color(theme.text_dim))
                         .frame(false),
                 )
-                .on_hover_text("Parent folder (Alt+Up)")
+                .named("Parent folder")
+                .tip("Parent folder (Alt+Up)")
                 .clicked()
             {
                 up_clicked = true;
@@ -496,8 +497,10 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
                 }
                 let sel = i == state.selected;
                 // (a click is for the row that was on the screen, see `crate::ui::presses`)
-                let row = |ui: &mut egui::Ui| palette::list_row(ui, &theme, sel, 24.0, scroll);
+                let row =
+                    |ui: &mut egui::Ui| palette::list_row(ui, &theme, &it.label, sel, 24.0, scroll);
                 let (resp, rect) = ui.push_id(it.id(), row).inner;
+                let resp = resp.described(&it.detail);
                 if ui.is_rect_visible(rect) {
                     let (text, dim) = row_colors(&theme, sel);
                     let (glyph, color) = item_icon(it, &theme);

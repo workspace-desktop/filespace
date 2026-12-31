@@ -2246,9 +2246,23 @@ fn tool_button(
     selected: bool,
     tip: &str,
 ) -> egui::Response {
+    named_tool_button(ui, t, glyph, selected, tip, tip)
+}
+
+/// One with another name for screen readers than its tooltip: without its keys, or one that fits while it is pressed.
+fn named_tool_button(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    glyph: &str,
+    selected: bool,
+    name: &str,
+    tip: &str,
+) -> egui::Response {
     let (rect, _) =
         ui.allocate_exact_size(vec2(TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE), Sense::hover());
-    chrome::header_button(ui, rect, ui.id().with(tip), glyph, true, selected, t).on_hover_text(tip)
+    let id = ui.id().with(tip);
+    let button = chrome::header_button(ui, rect, id, glyph, true, selected, t);
+    button.named(name).tip(tip)
 }
 
 fn tool_text_button(
@@ -2278,7 +2292,8 @@ fn tool_text_button(
     };
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, color);
-    resp.on_hover_text(tip)
+    chrome::name_button(&resp, true, selected);
+    resp.tip(tip).described(text)
 }
 
 /// Where the content goes. Without the properties below it, a list in there ends above the round
@@ -2349,11 +2364,12 @@ fn toolbar(
     let ui = &mut bar;
     ui.spacing_mut().item_spacing.x = gap;
 
-    if tool_button(
+    if named_tool_button(
         ui,
         t,
         ph::X,
         false,
+        "Close Inspector",
         &tip_with_key(sh, "Close Inspector", CommandId::ToggleInspector),
     )
     .clicked()
@@ -2378,7 +2394,7 @@ fn toolbar(
         "Pin this item"
     };
     if !collection
-        && tool_button(
+        && named_tool_button(
             ui,
             t,
             if pinned {
@@ -2387,8 +2403,10 @@ fn toolbar(
                 ph::PUSH_PIN
             },
             pinned,
+            "Pin this item",
             pin_tip,
         )
+        .described(if pinned { pin_tip } else { "" })
         .clicked()
     {
         if web.is_some() {
@@ -2484,7 +2502,16 @@ fn toolbar(
         } else {
             "Show formatted"
         };
-        if tool_button(ui, t, ph::MARKDOWN_LOGO, formatted, tip).clicked() {
+        if named_tool_button(
+            ui,
+            t,
+            ph::MARKDOWN_LOGO,
+            formatted,
+            "Formatted Markdown",
+            tip,
+        )
+        .clicked()
+        {
             sh.run(CommandId::ToggleInspectorMarkdown);
         }
     }
@@ -2502,11 +2529,14 @@ fn toolbar(
             enabled && state.show_properties,
             t,
         )
-        .on_hover_text(if enabled {
-            "Properties"
-        } else {
-            "Close the trim editor to show properties"
-        });
+        .named("Properties");
+        let info = match enabled {
+            true => info.tip("Properties"),
+            false => {
+                let why = "Close the trim editor to show properties";
+                info.described(why).tip(why)
+            }
+        };
         if info.clicked() {
             info.surrender_focus();
             state.show_properties = !state.show_properties;
@@ -2525,10 +2555,14 @@ fn toolbar(
             state.trimming(),
             t,
         )
-        .on_hover_text(missing.map_or_else(
-            || "Trim or convert".into(),
-            |tool| format!("Install {tool} to trim or convert"),
-        ));
+        .named("Trim or convert");
+        let edit = match missing {
+            None => edit.tip("Trim or convert"),
+            Some(tool) => {
+                let why = format!("Install {tool} to trim or convert");
+                edit.described(&why).tip(why)
+            }
+        };
         if edit.clicked() {
             edit.surrender_focus();
             sh.run(CommandId::ToggleInspectorTrim);
@@ -2778,6 +2812,10 @@ fn text_view(ui: &mut egui::Ui, sh: &Shared, doc: &TextDoc) {
         });
     let area = out.inner_rect;
     let resp = ui.interact(area, Id::new("inspector-text-menu"), Sense::click());
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_role(egui::accesskit::Role::Document);
+        node.set_label("Text");
+    });
     menu::context(&resp, |ui| {
         if ui.add(Row::new(ph::COPY, "Copy Text")).clicked() {
             ui.ctx().copy_text(doc.text.clone());
@@ -2909,6 +2947,7 @@ fn folder_view(
                 let e = visible[i];
                 let (rect, resp) =
                     ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                let resp = resp.named(&e.name);
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, 0.0, t.hover);
                 } else if sh.cfg.alternating_rows && i % 2 == 1 {
@@ -3138,7 +3177,7 @@ fn player_view(
                 ui.spacing_mut().slider_width = 55.0;
                 let slider = ui
                     .add(egui::Slider::new(&mut volume, 0.0..=100.0).show_value(false))
-                    .on_hover_text("Volume");
+                    .tip("Volume");
                 if slider.drag_stopped() || slider.clicked() {
                     slider.surrender_focus();
                 }
@@ -3302,6 +3341,7 @@ fn player_view(
                             .frame(false)
                             .min_size(vec2(button_width, row_h)),
                     )
+                    .named("Show the whole track")
                     .tip("Show the whole track (double-click)");
                 let zin = ui
                     .add_enabled(
@@ -3310,6 +3350,7 @@ fn player_view(
                             .frame(false)
                             .min_size(vec2(button_width, row_h)),
                     )
+                    .named("Zoom in")
                     .tip("Zoom in (scroll over the picture)");
                 let zout = ui
                     .add_enabled(
@@ -3617,8 +3658,11 @@ fn player_view(
                 playback.picture.waiting = None;
             }
             Some(Ok(texture)) => {
-                let hit = ui.allocate_rect(plot, Sense::click_and_drag())
-                        .on_hover_text("Click to seek · Scroll to zoom · Shift+scroll to pan · Double-click for the whole track");
+                let hit = ui.allocate_rect(plot, Sense::click_and_drag());
+                hit.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Image, true, mode.label())
+                });
+                let hit = hit.tip("Click to seek · Scroll to zoom · Shift+scroll to pan · Double-click for the whole track");
                 let before = playback.zoom;
                 if dur > 0.0 && hit.hovered() {
                     let (scroll, pinch, pointer) = ui
@@ -3762,6 +3806,10 @@ fn player_view(
                         ui.id().with("audio_scrollbar"),
                         Sense::click_and_drag(),
                     );
+                    bar.widget_info(|| {
+                        let name = "Visible part of the track";
+                        egui::WidgetInfo::labeled(egui::WidgetType::ScrollBar, true, name)
+                    });
                     let thumb_w = (strip.width() * z.len() as f32)
                         .max(24.0)
                         .min(strip.width());
@@ -4191,6 +4239,8 @@ fn image_view(
     // ---- interaction
     let id = Id::new("inspector-image");
     let resp = ui.interact(view, id, Sense::click_and_drag());
+    let picture = |name| move || egui::WidgetInfo::labeled(egui::WidgetType::Image, true, name);
+    resp.widget_info(picture("Preview"));
     let pointer = resp.hover_pos();
     if let Some(p) = pointer {
         let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
@@ -4282,6 +4332,7 @@ fn image_view(
         );
         // drag / click on the overview moves the view
         let mresp = ui.interact(mrect, id.with("overview"), Sense::click_and_drag());
+        mresp.widget_info(picture("Overview"));
         if let Some(p) = mresp
             .interact_pointer_pos()
             .filter(|_| mresp.dragged() || mresp.clicked())

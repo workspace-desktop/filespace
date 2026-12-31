@@ -4,19 +4,24 @@
 //! `show_tooltip_when_elided(false)`, or both of them appear.
 
 use crate::ui::outside;
-use egui::{Galley, Rect, Response, Tooltip, WidgetText};
+use egui::accesskit::{Node, Role};
+use egui::{Galley, Rect, Response, Tooltip, Ui, WidgetText};
 
 pub trait Tip {
     /// Whether the pointer is on something else in the place of this item: a button inside of it, or what hides a part of
     /// it, such as the header of a list. egui would keep the tooltip of the item open there, and not show the other one.
     fn is_covered(&self) -> bool;
     /// A tooltip that leaves room for those of buttons inside, and also says what a button does while it is switched off.
-    /// None without a text.
+    /// None without a text. It is also the name for screen readers, if there is no other.
     fn tip(self, text: impl Into<WidgetText>) -> Response;
     /// The same for the row of a menu whose own menu is open beside it. (egui shows no tooltips behind a menu.)
     fn tip_beside_menu(self, text: impl Into<WidgetText>) -> Response;
     /// All of the text that is painted at `rect` in this item if it is cut off, while the pointer is there.
     fn tip_if_cut(&self, rect: Rect, text: &Galley);
+    /// What a screen reader says for a button that is only an icon, or for a field, if there is no name yet.
+    fn named(self, name: &str) -> Response;
+    /// What a screen reader says after the name.
+    fn described(self, text: &str) -> Response;
 }
 
 /// Whether there is a tooltip already: the pointer can be on the edge of two items, and two lines of one can overlap with
@@ -27,6 +32,57 @@ fn is_second(item: &Response) -> bool {
         layer.is_some_and(|layer| layer.widget_with_tooltip.is_some())
     });
     has_one && !item.ctx.memory(|memory| memory.everything_is_visible())
+}
+
+/// Whether a screen reader has something to say: the icons are letters without a meaning.
+fn says_something(name: &str) -> bool {
+    name.contains(|c: char| !c.is_whitespace() && !('\u{e000}'..='\u{f8ff}').contains(&c))
+}
+
+/// Give a button or a field this name, if it has none.
+fn give_name(node: &mut Node, name: &str) {
+    // (the name of a text is what it says)
+    let needs_one = !matches!(
+        node.role(),
+        Role::Unknown | Role::Label | Role::GenericContainer
+    );
+    if needs_one && !node.label().is_some_and(says_something) && !name.is_empty() {
+        node.set_label(name);
+    }
+}
+
+/// Everything in `add` that has no name for screen readers gets this one: the fields of a setting.
+pub fn name_all<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
+    let drawn = |from| {
+        ctx.viewport(|now| {
+            let is_on = now.this_pass.accesskit_state.is_some();
+            let all = is_on.then(|| now.this_pass.widgets.get_layer(layer).skip(from));
+            let all = all.into_iter().flatten();
+            all.map(|item| (item.id, item.sense)).collect::<Vec<_>>()
+        })
+    };
+    let before = ctx.viewport(|now| now.this_pass.widgets.get_layer(layer).count());
+    let result = add(ui);
+    for (id, sense) in drawn(before) {
+        if sense.interactive() {
+            ctx.accesskit_node_builder(id, |node| give_name(node, name));
+        }
+    }
+    result
+}
+
+fn show(item: &Response, text: WidgetText) {
+    if text.is_empty() || item.is_covered() || is_second(item) {
+        return;
+    }
+    outside::tooltip(item, |item| {
+        let item = item.clone();
+        match item.enabled() {
+            true => item.on_hover_text(text),
+            false => item.on_disabled_hover_text(text),
+        };
+    });
 }
 
 impl Tip for Response {
@@ -41,17 +97,9 @@ impl Tip for Response {
 
     fn tip(self, text: impl Into<WidgetText>) -> Response {
         let text = text.into();
-        if text.is_empty() || self.is_covered() || is_second(&self) {
-            return self;
-        }
-        outside::tooltip(&self, |item| {
-            let item = item.clone();
-            match item.enabled() {
-                true => item.on_hover_text(text),
-                false => item.on_disabled_hover_text(text),
-            };
-        });
-        self
+        let item = self.named(text.text());
+        show(&item, text);
+        item
     }
 
     fn tip_beside_menu(self, text: impl Into<WidgetText>) -> Response {
@@ -79,8 +127,26 @@ impl Tip for Response {
 
     fn tip_if_cut(&self, rect: Rect, text: &Galley) {
         if text.elided && self.ctx.rect_contains_pointer(self.layer_id, rect) {
-            self.clone().tip(text.text());
+            show(self, text.text().into());
         }
+    }
+
+    fn named(self, name: &str) -> Response {
+        self.ctx.accesskit_node_builder(self.id, |node| {
+            if node.role() == Role::Unknown && self.sense.senses_click() {
+                node.set_role(Role::Button);
+            }
+            give_name(node, name);
+        });
+        self
+    }
+
+    fn described(self, text: &str) -> Response {
+        if !text.is_empty() {
+            let say = |node: &mut Node| node.set_description(text);
+            self.ctx.accesskit_node_builder(self.id, say);
+        }
+        self
     }
 }
 

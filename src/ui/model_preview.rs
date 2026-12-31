@@ -103,6 +103,7 @@ fn navigate(
     show_gizmo: bool,
 ) -> Option<(Gizmo, Option<Hit>)> {
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, "3D preview"));
     let now = ui.input(|i| i.time);
     let snap_duration = if ui.style().animation_time > 0. {
         0.18

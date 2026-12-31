@@ -5,6 +5,7 @@
 use crate::fs::tracker::{CELL_CHARS, Cell, Part, Pattern};
 use crate::ui::Theme;
 use crate::ui::media::TrackerStatus;
+use crate::ui::tips::Tip;
 use egui::{Align2, Color32, FontId, Id, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 /// What the user asked for in a module view this frame.
@@ -500,7 +501,7 @@ pub fn pattern(
                     if hit.is_positive() {
                         let response = ui
                             .interact(hit, Id::new(("module-channel", channel)), Sense::click())
-                            .on_hover_text(if muted {
+                            .tip(if muted {
                                 format!("Unmute channel {}", channel + 1)
                             } else {
                                 format!("Mute channel {}", channel + 1)
@@ -584,7 +585,7 @@ pub fn pattern(
         if let Some(target) = target {
             let response = ui
                 .interact(rect, Id::new(("module-order", order)), Sense::click())
-                .on_hover_text(format!("Go to position {order}"));
+                .tip(format!("Go to position {order}"));
             if response.hovered() && !playing {
                 fill = t.hover;
             }

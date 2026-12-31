@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::model::SortKey;
-use egui::{Align2, CursorIcon};
+use egui::{Align2, CursorIcon, WidgetInfo, WidgetType};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +251,12 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             resp
         };
         let active = c.sort().is_some_and(|(k, _)| k == tab.prefs.sort.key);
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, sortable, c.label()));
+        let resp = resp.described(match (active, tab.prefs.sort.ascending) {
+            (false, _) => "",
+            (true, true) => "Sorted, ascending",
+            (true, false) => "Sorted, descending",
+        });
         let color = if active || resp.hovered() {
             theme.text
         } else {
@@ -688,6 +694,8 @@ fn group_header(ui: &Ui, tab: &mut Tab, theme: &Theme, env: &ViewEnv, g: usize, 
     };
     let collapsed = tab.collapsed_groups.contains(&label);
     let resp = ui.interact(rect, Id::new(("group_hdr", tab.id, g)), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, &label));
+    let resp = resp.described(if collapsed { "Collapsed" } else { "Expanded" });
     let painter = ui.painter();
     if resp.hovered() {
         painter.rect_filled(rect.shrink2(vec2(4.0, 1.0)), theme.round(6.0), theme.hover);

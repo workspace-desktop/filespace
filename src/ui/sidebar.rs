@@ -254,7 +254,7 @@ fn section(
     }
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, title));
     // (as text: AccessKit doesn't tell screen readers on Linux what is expanded)
-    describe(&resp, if collapsed { "Collapsed" } else { "Expanded" });
+    let resp = resp.described(if collapsed { "Collapsed" } else { "Expanded" });
     resp.on_hover_cursor(CursorIcon::PointingHand);
     if !collapsed {
         body(ui, sh);
@@ -277,12 +277,6 @@ struct RowSpec {
     tip: String,
 }
 
-/// What a screen reader says after the name.
-fn describe(item: &egui::Response, text: &str) {
-    let say = |node: &mut egui::accesskit::Node| node.set_description(text);
-    item.ctx.accesskit_node_builder(item.id, say);
-}
-
 /// What a screen reader says for a row.
 fn name_row(row: &egui::Response, name: &str, active: bool) {
     row.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, active, name));
@@ -294,9 +288,10 @@ fn row(ui: &mut egui::Ui, sh: &mut Shared, spec: &RowSpec, id: Id) -> egui::Resp
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let resp = ui.interact(rect, id, Sense::click());
     name_row(&resp, &spec.label, spec.active);
-    if spec.dim {
-        describe(&resp, "Offline or missing");
-    }
+    let resp = match spec.dim {
+        true => resp.described("Offline or missing"),
+        false => resp,
+    };
     let drag_over = resp.dnd_hover_payload::<FileDrag>().is_some();
     paint_row_bg(ui, t, rect, resp.hovered(), spec.active, drag_over);
     let fg = if spec.active {
@@ -685,8 +680,7 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         }
         let name = if ejecting { "Ejecting…" } else { "Eject" };
         br.widget_info(|| WidgetInfo::labeled(WidgetType::Button, !ejecting, name));
-        describe(&br, &label);
-        let br = br.on_hover_text(name);
+        let br = br.described(&label).on_hover_text(name);
         if br.clicked() && !ejecting {
             start_eject(ui.ctx().clone(), m.clone());
         }

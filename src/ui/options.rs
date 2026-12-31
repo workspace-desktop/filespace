@@ -8,8 +8,9 @@ use crate::fs::search::Fuzzy;
 use crate::fs::web::WebAccess;
 use crate::model::{GroupBy, SortKey};
 use crate::ui::folder_icon::FolderIcons;
+use crate::ui::tips::{Tip, name_all};
 use crate::ui::{Shared, Theme, chrome, glass, menu, palette};
-use egui::{Id, Key, RichText, Ui, vec2};
+use egui::{Id, Key, RichText, Ui, WidgetInfo, WidgetType, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -958,7 +959,8 @@ fn favorites_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
                 ui.label(id.label());
                 if ui
                     .small_button(ph::X)
-                    .on_hover_text("Remove from favorites")
+                    .tip("Remove from favorites")
+                    .described(id.label())
                     .clicked()
                 {
                     remove = Some(i);
@@ -1401,9 +1403,8 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
                     ui.label(RichText::new(d.description).small().color(theme.text_dim));
                 },
             );
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| match &d.kind {
+            let control = |ui: &mut Ui| {
+                match &d.kind {
                     Kind::Bool(get, set) => {
                         let mut v = get(cfg);
                         if toggle(ui, theme, &mut v).changed() {
@@ -1463,8 +1464,11 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
                             f(ui, cfg, theme)
                         });
                     }
-                },
-            );
+                }
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                name_all(ui, d.label, control);
+            });
         });
         ui.add_space(6.0);
     });
@@ -1478,6 +1482,7 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool) -> egui::Response {
         *on = !*on;
         resp.mark_changed();
     }
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *on, ""));
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
     chrome::paint_switch(ui, theme, rect, (*on, t), theme.separator, 2.0);
     resp
@@ -1620,7 +1625,8 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                                 let x = RichText::new(ph::X).small().color(theme.text_dim);
                                 let x = ui
                                     .add(egui::Button::new(x).frame(false))
-                                    .on_hover_text("Remove binding");
+                                    .tip("Remove binding")
+                                    .described(&format!("{k}, {}", id.label()));
                                 if x.clicked() {
                                     remove = Some(i);
                                 }
@@ -1646,7 +1652,8 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                         );
                     } else if ui
                         .small_button(ph::PLUS)
-                        .on_hover_text("Add a key binding")
+                        .tip("Add a key binding")
+                        .described(id.label())
                         .clicked()
                     {
                         state.capturing = Some(id);
@@ -1655,7 +1662,8 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                     if state.draft.keymap.overrides.contains_key(&id)
                         && ui
                             .small_button(ph::ARROW_COUNTER_CLOCKWISE)
-                            .on_hover_text("Reset to default bindings")
+                            .tip("Reset to default bindings")
+                            .described(id.label())
                             .clicked()
                     {
                         state.draft.keymap.overrides.remove(&id);

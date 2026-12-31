@@ -13,7 +13,8 @@ use crate::ui::{Shared, Theme, tips::Tip};
 use crate::workspace::Workspace;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align2, Color32, Event, FontId, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, vec2,
+    Align2, Color32, Event, FontId, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui,
+    WidgetInfo, WidgetType, vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -290,6 +291,7 @@ pub fn search_field_with_icon(
                 .show(ui)
                 .response
                 .response
+                .named(hint.split('…').next().unwrap_or_default())
         })
         .inner
     };
@@ -328,16 +330,19 @@ pub fn row_colors(theme: &Theme, selected: bool) -> (Color32, Color32) {
 }
 
 /// Allocate one full-width list row, paint its highlight (selected / hovered) and scroll it into
-/// view when `scroll` is set. The caller paints the contents inside the returned rect.
+/// view when `scroll` is set. The caller paints the contents inside the returned rect. The `name`
+/// is for screen readers.
 pub fn list_row(
     ui: &mut Ui,
     theme: &Theme,
+    name: &str,
     selected: bool,
     height: f32,
     scroll: bool,
 ) -> (Response, Rect) {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, name));
     if ui.is_rect_visible(rect) {
         let bg = if selected {
             theme.selection
@@ -795,10 +800,12 @@ pub fn show(
                     }
                 }
                 let sel = i == state.selected;
-                let (resp, rect) = list_row(ui, &theme, sel, 36.0, scroll);
+                let (resp, rect) = list_row(ui, &theme, row.id.label(), sel, 36.0, scroll);
                 let reason = (row.id == CommandId::ConvertMedia)
                     .then_some(media_reason.as_deref())
                     .flatten();
+                let about = reason.unwrap_or(row.id.description());
+                let resp = resp.described(about);
                 let (mut text, dim) = row_colors(&theme, sel);
                 if reason.is_some() {
                     text = dim;
@@ -828,12 +835,12 @@ pub fn show(
                 if star.clicked() {
                     toggle_fav = Some(row.id);
                 }
-                let star = star.on_hover_text(if row.fav {
-                    "Remove from favorites (Ctrl+D)"
+                let (name, tip) = if row.fav {
+                    ("Remove from favorites", "Remove from favorites (Ctrl+D)")
                 } else {
-                    "Add to favorites (Ctrl+D)"
-                });
-                let _ = star;
+                    ("Add to favorites", "Add to favorites (Ctrl+D)")
+                };
+                star.named(name).described(row.id.label()).tip(tip);
                 right -= 24.0;
                 // shortcut chips
                 let keys = sh.cfg.keymap.working_keys(row.id);
@@ -863,7 +870,7 @@ pub fn show(
                     ui,
                     &resp,
                     egui::pos2(x1, rect.top() + 19.0),
-                    plain_job(reason.unwrap_or(row.id.description()), small.clone(), dim),
+                    plain_job(about, small.clone(), dim),
                     w,
                 );
                 if resp.clicked() && reason.is_none() {
