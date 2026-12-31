@@ -76,6 +76,8 @@ struct Menu {
     parent: Option<LayerId>,
     /// In points of egui.
     place: Place,
+    /// The room can be higher than the menu is now.
+    height: f32,
     state: State,
     since: f64,
     /// Its room is new.
@@ -163,12 +165,14 @@ pub fn close(ctx: &Context) {
 
 /// Show a menu, or one that belongs to the menu in the layer `parent`. `show` returns the size that
 /// it has if nothing is in its way, or None if it is closed. `place` says where it goes with that.
+/// One that can get as high as `highest` while it is open has room for that from the start.
 pub fn show(
     ctx: &Context,
     layer: LayerId,
     parent: Option<LayerId>,
+    highest: Option<f32>,
     show: impl FnOnce() -> Option<Vec2>,
-    place: impl FnOnce(Vec2) -> Option<Place>,
+    place: impl Fn(Vec2) -> Option<Place>,
 ) {
     let room = ctx.with_plugin(|outside: &mut Outside| outside.room(layer));
     let size = match room.flatten() {
@@ -178,14 +182,23 @@ pub fn show(
     let Some(size) = size else {
         return;
     };
-    let is_too_high = size.y > ctx.content_rect().height();
+    let window = ctx.content_rect();
+    let is_too_high = match (highest, place(size)) {
+        (Some(highest), Some(place)) => {
+            let top = place.beside.bottom() + place.gap;
+            top + size.y.max(highest) > window.bottom()
+        }
+        _ => size.y > window.height(),
+    };
     // (one pixel more than it needs, as in `menu::measure_width`)
-    let size = (size + Vec2::splat(1.0 / ctx.pixels_per_point())).ceil();
+    let mut size = (size + Vec2::splat(1.0 / ctx.pixels_per_point())).ceil();
+    let height = size.y;
+    size.y = height.max(highest.unwrap_or(0.0));
     let now = ctx.input(|i| i.time);
     ctx.with_plugin(|outside: &mut Outside| {
         let parent = parent.filter(|parent| outside.is_outside(*parent));
         if let Some(menu) = outside.menus.iter_mut().find(|menu| menu.layer == layer) {
-            menu.is_shown = true;
+            (menu.is_shown, menu.height) = (true, height);
             if menu.state == State::New
                 && let Some(place) = place(size)
             {
@@ -215,6 +228,7 @@ pub fn show(
                 layer,
                 parent,
                 place,
+                height,
                 state: State::New,
                 since: now,
                 has_moved: false,
@@ -251,6 +265,7 @@ pub fn tooltip(item: &Response, show_it: impl FnOnce(&Response)) {
         ctx,
         LayerId::new(Order::Tooltip, id),
         Some(parent),
+        None,
         size,
         place,
     );
@@ -759,6 +774,7 @@ impl Outside {
                 jobs.push(Job {
                     key: menu.key,
                     room,
+                    height: menu.height,
                     shapes: Arc::new(shapes),
                 });
             }
@@ -839,6 +855,7 @@ impl egui::Plugin for Outside {
 struct Job {
     key: Key,
     room: Rect,
+    height: f32,
     shapes: Arc<Vec<ClippedShape>>,
 }
 
@@ -856,6 +873,11 @@ fn margin(shapes: &[ClippedShape], room: Rect, zoom: f32) -> f32 {
         .fold(room, Rect::union);
     let (before, after) = (room.min - drawn.min, drawn.max - room.max);
     (before.max(after).max_elem().min(MAX_MARGIN) * zoom).ceil()
+}
+
+/// How much of a room with this height the menu uses. Both are in points of the desktop.
+fn used(menu: f32, room: f32, zoom: f32) -> f32 {
+    (menu * zoom).round().min(room)
 }
 
 impl Job {
@@ -892,6 +914,7 @@ impl Job {
         bgra.chunks_exact_mut(4).for_each(|pixel| pixel.swap(0, 2));
         Ok(Picture {
             menu,
+            height: used(self.height, menu.y, zoom),
             margin,
             pixels,
             bgra,
@@ -935,6 +958,7 @@ mod tests {
         /// A button in the menu that is no row.
         small: Rect,
         is_popover: bool,
+        highest: f32,
     }
 
     impl Test {
@@ -965,6 +989,7 @@ mod tests {
                 overwritten: false,
                 small: Rect::NOTHING,
                 is_popover: false,
+                highest: 0.0,
             }
         }
 
@@ -1054,7 +1079,7 @@ mod tests {
                     self.small = ui.button("Small").tip("About the button").rect;
                 };
                 match is_popover {
-                    true => menu::popover(Popup::context_menu(&folder), add),
+                    true => menu::popover(Popup::context_menu(&folder), self.highest, add),
                     false => menu::context(&folder, add),
                 }
             });
@@ -1295,6 +1320,56 @@ mod tests {
         let (_, _, place) = test.opened();
         assert_eq!((place.side, place.gap), (Side::BelowEnd, 6.0));
         assert_eq!(place.beside, Rect::from_pos(POINTER));
+    }
+
+    #[test]
+    fn a_popover_that_changes_stays_where_it_is() {
+        let popover = |highest| {
+            let mut test = Test::new();
+            (test.is_popover, test.highest, test.rows) = (true, highest, 1);
+            test.open_menu();
+            test
+        };
+        // There is room for what it has, but only the first time for what it can get.
+        let below = WINDOW.y - POINTER.y - 6.0;
+        assert!(popover(below).asked.lock().unwrap().is_none());
+        let test = popover(below + 1.0);
+        assert_eq!(test.opened().2.size.y, below + 1.0);
+
+        // The desktop has moved it up, or not, or has less room.
+        for (top, less) in [(170.0, 0.0), (206.0, 0.0), (0.0, 50.0)] {
+            let mut test = popover(400.0);
+            let (key, _, place) = test.opened();
+            assert_eq!((place.side, place.size.y), (Side::BelowEnd, 400.0));
+            let size = place.size - vec2(0.0, less);
+            let room = Rect::from_min_size(pos2(50.0, top), size);
+            test.says([Event::Placed(key, room)]);
+            let mut heights = vec![];
+            for rows in [1, 6, 1] {
+                test.rows = rows;
+                test.frame(vec![]);
+                test.frame(vec![]);
+                let first = test.ctx.read_response(test.first).unwrap().rect;
+                assert!((0.0..16.0).contains(&(first.top() - top)), "{first} {top}");
+                let height = |outside: &mut Outside| outside.menus[0].height;
+                heights.push(test.ctx.with_plugin(height).unwrap());
+                let bottom = test.small.bottom() - top;
+                assert!((0.0..16.0).contains(&(heights.last().unwrap() - bottom)));
+            }
+            assert!(heights[1] > heights[0] + 100.0 && heights[2] == heights[0]);
+            // (it is painted, but not moved)
+            let asked = test.asked();
+            let is_move = |command: &Command| matches!(command, Command::Move(..));
+            assert!(!asked.iter().any(is_move));
+        }
+    }
+
+    #[test]
+    fn only_what_can_be_seen_takes_clicks() {
+        assert_eq!(used(550.0, 700.0, 1.0), 550.0);
+        assert_eq!(used(550.0, 875.0, 1.25), 688.0);
+        // (the screen has less room than it needs)
+        assert_eq!(used(550.0, 500.0, 1.0), 500.0);
     }
 
     #[test]

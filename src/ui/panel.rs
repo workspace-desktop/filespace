@@ -1044,6 +1044,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         egui::Popup::from_toggle_button_response(&vb)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .width(304.0),
+        highest_view_popover(ui),
         |ui| view_popover(ui, tab, sh),
     );
 
@@ -1483,11 +1484,14 @@ fn panel_menu(ui: &mut Ui, tab: &Tab, sh: &mut Shared) {
 
 // ================================================================================== View & Sort popover
 
+/// How large a heading in the view options is, compared with the other text.
+const HEADING: f32 = 0.86;
+
 fn section_label(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.add_space(4.0);
     ui.label(
         RichText::new(text)
-            .size(body_font(ui).size * 0.86)
+            .size(body_font(ui).size * HEADING)
             .strong()
             .color(theme.text_dim),
     );
@@ -1668,8 +1672,36 @@ fn view_changed(tab: &mut Tab) {
     tab.scroll_to_cursor = true;
 }
 
+const VIEW_POPOVER_WIDTH: f32 = 290.0;
+
+/// Nothing that is chosen in there makes it higher than this: with all of its headings and the four
+/// rows of "Sort by".
+pub(super) fn highest_view_popover(ui: &Ui) -> f32 {
+    let headings = [
+        "Icon layout",
+        "Sort by",
+        "Group by",
+        "Open new folders in",
+        "Remember this view",
+    ];
+    let font = body_font(ui);
+    let small = FontId::new(font.size * HEADING, font.family.clone());
+    // (with a wide font, some of them have two lines)
+    let height = |text: &str| {
+        let color = Color32::PLACEHOLDER;
+        let text = ui
+            .painter()
+            .layout(text.into(), small.clone(), color, VIEW_POPOVER_WIDTH);
+        text.size().y.ceil()
+    };
+    let headings: f32 = headings.map(height).iter().sum();
+    let line = ui.fonts_mut(|fonts| fonts.row_height(&font)).ceil();
+    // (the slider for the icon size is as high as a line, too)
+    490.0 + headings + 4.0 * (line + 8.0).max(32.0) + (line - 34.0).max(0.0)
+}
+
 fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
-    ui.set_width(290.0);
+    ui.set_width(VIEW_POPOVER_WIDTH);
     let theme = sh.theme;
     let tid = tab.id;
     ui.spacing_mut().item_spacing.y = 4.0;

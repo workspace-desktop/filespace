@@ -91,19 +91,32 @@ pub fn combo(ui: &mut Ui, combo: egui::ComboBox, add: impl FnOnce(&mut Ui)) {
 }
 
 pub fn popup(popup: Popup<'_>, add: impl FnOnce(&mut Ui)) {
-    show(popup, Side::Below, 0.0, add);
+    show(popup, Side::Below, 0.0, None, add);
 }
 
-/// One with more in it than rows, below the right end of its button.
-pub fn popover(popup: Popup<'_>, add: impl FnOnce(&mut Ui)) {
+/// One with more in it than rows, below the right end of its button. What is in it can change while
+/// it is open. It never moves then, as it has room for `highest` from the start.
+pub fn popover(popup: Popup<'_>, highest: f32, add: impl FnOnce(&mut Ui)) {
     const GAP: f32 = 6.0;
     let popup = popup.align(egui::RectAlign::BOTTOM_END).gap(GAP);
-    show(popup, Side::BelowEnd, GAP, add);
+    show(popup, Side::BelowEnd, GAP, Some(highest.ceil()), add);
 }
 
-fn show(popup: Popup<'_>, side: Side, gap: f32, add: impl FnOnce(&mut Ui)) {
+fn show(
+    mut popup: Popup<'_>,
+    side: Side,
+    gap: f32,
+    highest: Option<f32>,
+    add: impl FnOnce(&mut Ui),
+) {
     let (ctx, id, anchor) = (popup.ctx().clone(), popup.get_id(), popup.get_anchor());
     let show = || {
+        // It is up as far as it ever has to be, in the window or in the room that it has outside.
+        // (Else egui looks for another side each time that it gets too high.)
+        if let (Some(highest), Some(button)) = (highest, anchor.rect(id, &ctx)) {
+            let past = button.bottom() + gap + highest - ctx.content_rect().bottom();
+            popup = popup.anchor(button.translate(vec2(0.0, -past.max(0.0))));
+        }
         let shown = popup.style(style).show(|ui| contents(ui, add));
         shown.map(|menu| menu.inner)
     };
@@ -117,7 +130,7 @@ fn show(popup: Popup<'_>, side: Side, gap: f32, add: impl FnOnce(&mut Ui)) {
         })
     };
     let layer = LayerId::new(Order::Foreground, id);
-    outside::show(&ctx, layer, None, show, place);
+    outside::show(&ctx, layer, None, highest, show, place);
 }
 
 pub fn context(response: &Response, add: impl FnOnce(&mut Ui)) {
@@ -203,7 +216,7 @@ impl<'a> Row<'a> {
             shown.map(|menu| menu.inner)
         };
         let layer = LayerId::new(Order::Foreground, id);
-        outside::show(ui.ctx(), layer, Some(ui.layer_id()), show, place);
+        outside::show(ui.ctx(), layer, Some(ui.layer_id()), None, show, place);
     }
 
     fn show(self, ui: &mut Ui, open: bool) -> Response {

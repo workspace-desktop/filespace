@@ -885,6 +885,117 @@ mod tests {
         assert!(whole_from[1] < whole_from[0], "{whole_from:?}");
     }
 
+    /// Whatever is chosen in the view options, they stay below their button, or as far above that as
+    /// they ever have to be.
+    #[test]
+    fn the_view_options_stay_where_they_are() {
+        use crate::config::{Config, UserData};
+        use crate::model::{SortKey, ViewMode};
+        use crate::ui::panel::highest_view_popover;
+
+        let user = UserData::default();
+        let sizes = [8.0, 10.0, 13.0, 16.0, 20.0, 26.0, 32.0].map(|size| (size, 1400.0, 1.0));
+        let low = [(13.0, 740.0, 1.0), (24.0, 800.0, 1.0), (13.0, 640.0, 1.0)];
+        // (some fonts have higher lines, and with wide ones, some headings have two)
+        let high = [
+            (13.0, 1400.0, 1.4),
+            (20.0, 1400.0, 1.4),
+            (32.0, 1400.0, 1.4),
+            (32.0, 900.0, 1.4),
+        ];
+        for (font_size, window, line) in sizes.into_iter().chain(low).chain(high) {
+            let cfg = Config {
+                ui_font_size: font_size,
+                ui_font_follow_system: false,
+                show_sidebar: false,
+                show_inspector: false,
+                ..Config::default()
+            };
+            let ctx = egui::Context::default();
+            let mut fonts = crate::ui::compose_fonts();
+            for font in fonts.font_data.values_mut() {
+                std::sync::Arc::make_mut(font).tweak.scale *= line;
+            }
+            ctx.set_fonts(fonts);
+            let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+            let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+            let clipboard = crate::fs::clipboard::FileClipboard::default();
+            let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 16);
+            let mut ws = crate::workspace::Workspace::new("/tmp".into(), Default::default());
+            let mut highest = 0.0;
+            let mut frame = |ws: &mut crate::workspace::Workspace| {
+                let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, window));
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let (mut popup, mut actions) = (None, Vec::new());
+                    let mut sh = Shared {
+                        cfg: &cfg,
+                        user: &user,
+                        theme: &theme,
+                        dirs: &dirs,
+                        clipboard: &clipboard,
+                        templates: &[],
+                        mounts: &[],
+                        places: &[],
+                        assets: &mut assets,
+                        actions: &mut actions,
+                        open_popup: &mut popup,
+                        focused_panel: ws.focused,
+                    };
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            highest = highest_view_popover(ui);
+                            show(ui, ws, &mut sh)
+                        });
+                });
+                out.textures_delta.clear();
+            };
+            frame(&mut ws);
+            let button = egui::Id::new(("hdr_view", ws.tab().id));
+            let button = ctx.read_response(button).unwrap();
+            let popover = egui::Popup::default_response_id(&button);
+            egui::Popup::open_id(&ctx, popover);
+            let (mut heights, mut corners) = (Vec::new(), Vec::new());
+            for mode in [ViewMode::Grid, ViewMode::Details] {
+                for (free, key) in [
+                    (false, SortKey::Name),
+                    (true, SortKey::Name),
+                    (false, SortKey::Manual),
+                ] {
+                    ws.tab_mut().listing = Default::default();
+                    ws.tab_mut().listing.state = crate::model::ScanState::Done;
+                    ws.tab_mut().prefs.mode = mode;
+                    ws.tab_mut().prefs.free_placement = free;
+                    ws.tab_mut().prefs.sort.key = key;
+                    assert_eq!(ws.tab().free_active(), free && mode == ViewMode::Grid);
+                    for _ in 0..5 {
+                        frame(&mut ws);
+                    }
+                    let shown = ctx.read_response(popover).expect("it is open").rect;
+                    heights.push(shown.height());
+                    corners.push(shown.right_top());
+                }
+            }
+            let most = heights.iter().copied().fold(0.0, f32::max);
+            let left = highest.min(window) - most;
+            assert!(
+                (0.0..40.0).contains(&left),
+                "{left} at {font_size} * {line}: {heights:?}"
+            );
+            assert!(heights[1] < heights[0] - 50.0, "{heights:?}");
+            let mut at = button.rect.right_bottom() + egui::vec2(0.0, 6.0);
+            at.y = at.y.min(window - highest).max(0.0);
+            // (its width is rounded)
+            let moved = |corner: &&Pos2| corner.distance(at) > 1.5;
+            let moved: Vec<_> = corners.iter().filter(moved).collect();
+            assert!(moved.is_empty(), "{moved:?}, not {at:?} at {font_size}");
+        }
+    }
+
     /// The top tab strip is the window header: dragging empty space starts a window move,
     /// double-clicking toggles maximize, the window controls send their viewport commands, and
     /// a bottom split's strip is not part of the header.

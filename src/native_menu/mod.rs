@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 pub type Key = u32;
 
 /// Where a surface goes, in points of the desktop. If there is no room on the screen, it goes to
-/// the other side of `beside`, or else it is moved, or else made less high.
+/// the other side of `beside` (but not above for `BelowEnd`), or else it is moved, or else made
+/// less high.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
     /// What it belongs to, such as the row of a menu, seen from the corner of the window.
@@ -32,7 +33,8 @@ pub struct Place {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side {
     Below,
-    /// With the same right edge, not the left one.
+    /// With the same right edge, not the left one. It never goes above: its lower edge can change
+    /// while it is open.
     BelowEnd,
     Right,
 }
@@ -55,8 +57,10 @@ pub enum Command {
 
 /// What a surface shows: the menu, and its shadow around it.
 pub struct Picture {
-    /// In points.
+    /// The room that the menu has, in points.
     pub menu: Vec2,
+    /// How much of that it uses, from the top. The rest isn't for clicks.
+    pub height: f32,
     pub margin: f32,
     pub pixels: [u32; 2],
     /// Rows from the top, each pixel as blue, green, red and alpha. The alpha is in the colors.
