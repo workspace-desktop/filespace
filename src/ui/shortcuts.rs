@@ -242,18 +242,22 @@ pub fn show(ctx: &egui::Context, state: &mut State, sh: &mut Shared) -> bool {
             ctx.memory_mut(|m| m.move_focus(way));
         }
     }
-    let all = sections(sh.cfg, &state.search);
     let mut close = false;
     let mut chosen = None;
     let (_, outside) = super::palette::dialog_shell(ctx, id, &theme, width, |ui| {
         dialogs::title_row(ui, &theme, ph::KEYBOARD, "Keyboard Shortcuts", theme.accent);
         let first = !std::mem::replace(&mut state.opened, true);
         let hint = "Search shortcuts…";
-        search_field(ui, &theme, field, &mut state.search, hint, first);
+        let typed = search_field(ui, &theme, field, &mut state.search, hint, first).changed();
+        let all = sections(sh.cfg, &state.search);
         ui.add_space(6.0);
         let width = ui.available_width();
-        egui::ScrollArea::vertical()
-            .id_salt("shortcuts")
+        let mut list = egui::ScrollArea::vertical();
+        if typed {
+            // (what was found could be above what is shown)
+            list = list.vertical_scroll_offset(0.0);
+        }
+        list.id_salt("shortcuts")
             .max_height(list_height)
             .min_scrolled_height(list_height)
             // (or the window would jump while something is typed)
@@ -347,7 +351,9 @@ fn show_line(ui: &mut Ui, theme: &Theme, line: &Line) -> Response {
         false => Sense::hover(),
     };
     let size = vec2(ui.available_width(), line_height(ui.ctx()));
-    let (rect, row) = ui.allocate_exact_size(size, sense);
+    let (_, rect) = ui.allocate_space(size);
+    // (a click that comes right after something was typed isn't for another command that is there by then)
+    let row = ui.interact(rect, Id::new(("shortcut", line.id, line.label)), sense);
     follow_keyboard(&row);
     if can_change && (row.hovered() || row.has_focus()) {
         let round = theme.round(5.0);

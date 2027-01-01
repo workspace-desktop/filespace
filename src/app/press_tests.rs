@@ -728,6 +728,47 @@ fn quick_keys_work_one_after_the_other_in_the_list_of_shortcuts() {
     }
 }
 
+/// Another one is there by then, and the files behind the window have nothing to do with it.
+#[test]
+fn a_late_click_in_the_list_of_shortcuts_does_nothing() {
+    let Some(profile) = own_profile("a_late_click_in_the_list_of_shortcuts_does_nothing") else {
+        return;
+    };
+    let dir = profile.join("files");
+    let file = &dir.join("file");
+    fs::create_dir(&dir).unwrap();
+    fs::write(file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    screen.shows(&[file]);
+    screen.app.ws.tab_mut().selection = [file.clone()].into();
+    screen.app.ws.tab_mut().cursor = Some(file.clone());
+    let [typed, more] = ["copy", " as"].map(|t| vec![Event::Text(t.into())]);
+    let page = key(Key::PageDown, Modifiers::NONE);
+    for (before, late, on, opens) in [
+        (&typed, &more, CommandId::Copy, None),
+        (&vec![], &page, CommandId::GoBack, None),
+        // (the list is still scrolled, but what was found can be seen at once)
+        (&typed, &vec![], CommandId::Copy, Some(CommandId::Copy)),
+    ] {
+        let ctx = screen.ctx.clone();
+        screen.app.run(&ctx, CommandId::KeyboardShortcuts);
+        (0..3).for_each(|_| drop(screen.frame(vec![])));
+        let texts = screen.frame(before.clone());
+        let (_, at) = texts.iter().rfind(|(text, _)| text == on.label()).unwrap();
+        screen.frame([late.clone(), click(*at).concat()].concat());
+        (0..3).for_each(|_| drop(screen.frame(vec![])));
+        let opened = match screen.app.popup.take() {
+            Some(Popup::Options(options)) => options.reveal,
+            Some(Popup::Dialog(Dialog::Shortcuts(_))) => None,
+            _ => panic!("closed: {late:?}"),
+        };
+        assert_eq!(opened, opens, "{late:?}");
+        let tab = screen.app.ws.tab();
+        assert!(tab.selection.contains(file) && tab.cursor.as_ref() == Some(file));
+        screen.frame(vec![]);
+    }
+}
+
 /// The button that jumps to the bottom is still there then, but it does nothing any more.
 #[test]
 fn files_stay_selected_when_a_key_does_what_the_held_button_would() {
@@ -1275,11 +1316,40 @@ fn the_question_of_a_job_is_not_answered_unseen() {
         screen.take(&[&keys, &by[..]].concat(), 0);
         std::thread::sleep(Duration::from_millis(100));
         assert!(asks_now(&screen), "answered: {over:?}, {by:?}");
+        // (Enter was for the list, where it has opened the options, and they are over the question)
+        if let Some(Popup::Options(_)) = screen.app.popup {
+            screen.app.popup = None;
+            screen.frame(vec![]);
+        }
         // now it has been on the screen
         screen.frame(vec![]);
         screen.take(&overwrite, 0);
         asks(&screen, false);
         screen.app.popup = None;
+    }
+
+    // In the list of shortcuts, the keyboard can be at one of them, or Tab leads there, and then on to the buttons of the
+    // question. It is there from the first key on, or from just before it.
+    let [tab, _, enter] = &more;
+    for (before, tabs) in (0..3).flat_map(|before| (1..6).map(move |tabs| (before, tabs))) {
+        screen
+            .app
+            .run(&screen.ctx.clone(), CommandId::KeyboardShortcuts);
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        for keys in [tab.clone(), vec![]].into_iter().take(before) {
+            screen.frame(keys);
+        }
+        ask(&mut screen);
+        let keys = std::iter::repeat_n(tab, tabs).chain([enter]).cloned();
+        screen.take(&keys.collect::<Vec<_>>(), 0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(asks_now(&screen), "answered: {before}, {tabs}");
+        screen.app.popup = None;
+        (0..2).for_each(|_| drop(screen.frame(vec![])));
+        screen.take(&overwrite, 0);
+        asks(&screen, false);
     }
 
     // The next question comes right after an answer. What was pressed for this one isn't an answer to that.

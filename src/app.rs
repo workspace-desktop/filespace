@@ -1864,11 +1864,7 @@ impl FilespaceApp {
         if self.prompts.is_empty() || self.popup.is_some() || self.drop_menu.is_some() {
             return;
         }
-        let jobs = self.ops.jobs();
-        if !jobs
-            .iter()
-            .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
-        {
+        if !self.is_asking() {
             self.popup = self.prompts.pop_front().map(Popup::Dialog);
         }
     }
@@ -2834,6 +2830,13 @@ impl FilespaceApp {
             || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
     }
 
+    /// Does a job wait for an answer, such as about a name conflict?
+    fn is_asking(&self) -> bool {
+        let jobs = self.ops.jobs();
+        jobs.iter()
+            .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
+    }
+
     /// Is "Go to" or the list of shortcuts open? There, one press comes after the other as it does in a folder: what is
     /// typed, or where the keyboard goes, changes what Enter is for. (But not in the menu for a drop, which can be over it:
     /// the next one can come right after an answer.)
@@ -3649,7 +3652,7 @@ impl eframe::App for FilespaceApp {
         }
         self.apply_config(&ctx);
         let was_in_list = self.in_list();
-        if ui::presses::lost(&ctx) {
+        if ui::presses::lost(&ctx) && !was_in_list {
             // (what is pressed next is for what this click was meant for, and not for these)
             let tab = self.ws.tab_mut();
             tab.selection.clear();
@@ -3872,9 +3875,11 @@ impl eframe::App for FilespaceApp {
         self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
-        // (what comes after the keys for the list of file types is typed into its search; a list that was open goes on)
+        // (what comes after the keys for the list of file types is typed into its search; a list that was open goes on, but not
+        // under the question of a job, which could be answered before anybody has seen it)
         let types = ui::panel::type_search_id(self.ws.tab().id);
-        let goes_on = was_in_list && self.in_list() || ctx.memory(|m| m.has_focus(types));
+        let in_list = was_in_list && self.in_list() && !self.is_asking();
+        let goes_on = in_list || ctx.memory(|m| m.has_focus(types));
         // (nothing that comes after the key that has just closed a dialog is for the files)
         if (was_in_list || self.dialog_open(&ctx)) && !goes_on {
             ui::presses::forget(&ctx);
