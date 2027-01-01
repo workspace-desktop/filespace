@@ -3829,9 +3829,20 @@ mod tests {
             rough: true,
         };
         let mut edit = Edit::new(sample_video_info(), Path::new("clip.mp4")).unwrap();
-        for (exact, estimate) in [(false, None), (true, None), (true, Some(&rough))] {
+        let small = (1.0, 150..420);
+        let large = (2.4, 210..420);
+        for (exact, estimate, (scale, widths)) in [
+            (false, None, small.clone()),
+            (true, None, small.clone()),
+            (true, Some(&rough), small),
+            (true, Some(&rough), large),
+        ] {
             edit.exact = exact;
-            for width in 150..420 {
+            ctx.all_styles_mut(|style| {
+                let fonts = style.text_styles.values_mut();
+                fonts.for_each(|font| font.size *= scale);
+            });
+            for width in widths {
                 let mut output = ctx.run_ui(Default::default(), |ui| {
                     ui.set_max_width(width as f32);
                     edit.options_body(ui, &theme, false, estimate);

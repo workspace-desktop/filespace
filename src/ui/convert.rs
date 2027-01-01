@@ -614,10 +614,8 @@ pub(super) fn segmented_row(
         let mut clicked = None;
         for (i, (_, text)) in items.iter().enumerate() {
             let reason = disabled.get(i).and_then(Option::as_ref);
-            let response = ui.add_enabled(
-                reason.is_none(),
-                egui::Button::selectable(selected == i, *text),
-            );
+            let button = egui::Button::selectable(selected == i, dialogs::on_button(ui, text));
+            let response = ui.add_enabled(reason.is_none(), button).called(text);
             if let Some(reason) = reason {
                 response.disabled_hover_text(reason);
             } else if response.clicked() {
