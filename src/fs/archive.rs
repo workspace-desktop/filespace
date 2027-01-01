@@ -332,7 +332,7 @@ fn extract_with(
         for file in files.iter().filter(|_| is_volumes) {
             open.push((file, file.metadata().map_err(failed)?));
         }
-        let (mut files_in_zip, mut has_same) = (0, false);
+        let (mut files_inside, mut has_same) = (0, false);
         // Only the list at the end of a zip has all of its files, and says which ones are links or programs.
         if kind == Kind::Zip && !is_volumes {
             let is_zip =
@@ -351,7 +351,7 @@ fn extract_with(
                 None => {}
                 Some(_) => {
                     let ([bsdtar, unzip, sevenz], count, same) = find_all()?;
-                    (files_in_zip, has_same) = (count, same);
+                    (files_inside, has_same) = (count, same);
                     // (7-Zip only gets a zip if there is no bsdtar, see below)
                     tools.sevenz = tools.sevenz.filter(|_| sevenz && tools.bsdtar.is_none());
                     tools.bsdtar = tools.bsdtar.filter(|_| bsdtar);
@@ -372,11 +372,12 @@ fn extract_with(
         // (it can also be called ".tar.gz")
         let is_tar = kind == Kind::Tar(Comp::None)
             || matches!(kind, Kind::Tar(_)) && is_tar_header(&start_of(file).map_err(failed)?);
-        if is_tar
-            && compressed.is_none()
-            && tar_is_cut(file, split.is_some(), cancel).map_err(failed)?
-        {
-            return Err(incomplete(archive));
+        if is_tar && compressed.is_none() {
+            let look = look_at_tar(file, split.is_some(), cancel).map_err(failed)?;
+            if look.is_cut {
+                return Err(incomplete(archive));
+            }
+            files_inside = look.files;
         }
         // The checksum of a compressed tar is behind the end of the tar. The programs that extract one stop there, and
         // only see that something is wrong if it isn't far away. bsdtar never compares the checksum of gzip.
@@ -389,17 +390,20 @@ fn extract_with(
             let test = Plan::new(program, &args).stdin(&inside(file));
             // (It can consist of several, one behind the other. Then each of them is fine if the last ones are missing.)
             let is_split = split.is_some();
-            let (tested, is_cut) = std::thread::scope(|scope| {
+            let (tested, look) = std::thread::scope(|scope| {
                 let (out, to) = io::pipe().map_err(failed)?;
-                let is_cut = scope.spawn(move || {
+                let look = scope.spawn(move || {
                     let mut out = io::BufReader::with_capacity(64 << 10, out);
-                    let is_cut = tar_stream_is_cut(&mut out, is_split, cancel);
-                    io::copy(&mut out, &mut io::sink()).and(is_cut)
+                    let look = look_at_tar_stream(&mut out, is_split, cancel);
+                    io::copy(&mut out, &mut io::sink()).and(look)
                 });
                 // (closed here again, or the other end would never see the end)
                 let tested = run_with(&test, Some(&File::from(OwnedFd::from(to))), cancel);
-                let is_cut = is_cut.join().unwrap_or(Ok(true));
-                Ok::<_, String>((tested, is_cut))
+                let cut = TarLook {
+                    is_cut: true,
+                    files: 0,
+                };
+                Ok::<_, String>((tested, look.join().unwrap_or(Ok(cut))))
             })?;
             tested.map_err(|e| match e {
                 ToolErr::Canceled => CANCELED.into(),
@@ -416,9 +420,11 @@ fn extract_with(
                     format!("“{display}” is damaged{or} ({e})")
                 }
             })?;
-            if is_cut.map_err(failed)? {
+            let look = look.map_err(failed)?;
+            if look.is_cut {
                 return Err(incomplete(archive));
             }
+            files_inside = look.files;
         }
         // What the programs open by its name, and how it was when it was looked at.
         let mut by_name = vec![(archive.to_path_buf(), checked.clone())];
@@ -492,7 +498,7 @@ fn extract_with(
             let listed = match kind {
                 Kind::Disc(image) => iso_files(file, image, cancel).map_err(failed)?,
                 _ => Listed {
-                    files: files_in_zip,
+                    files: files_inside,
                     ..Default::default()
                 },
             };
@@ -2473,7 +2479,8 @@ fn zip_list(zip: &File) -> io::Result<Option<ZipList>> {
         }
         // (OneDrive says that there are 0 of them)
         let disk = number(&place[4..8]);
-        for_bsdtar &= number(&place[16..20]) == 1;
+        // (without its mark, bsdtar 3.8.12 goes on without the list)
+        for_bsdtar &= number(&place[16..20]) == 1 && large.starts_with(b"PK\x06\x06");
         let len = number(&large[4..12]);
         let is_whole = len <= 16372 && list_end + 12 + len == large_end;
         if disk != 0 || !is_whole {
@@ -2811,9 +2818,17 @@ fn extra_field(mut extra: &[u8], number: u64) -> Option<&[u8]> {
     None
 }
 
-/// Whether a tar stops in the middle of something, or (`needs_end`) before the empty block that ends it, which some
-/// programs don't write. `false` too if it can't be told, because the file isn't understood.
-fn tar_is_cut(tar: &File, needs_end: bool, cancel: &AtomicBool) -> io::Result<bool> {
+#[derive(Debug, Default, PartialEq)]
+struct TarLook {
+    /// It stops in the middle of something, or before its end. `false` too if it can't be told, because the file isn't
+    /// understood.
+    is_cut: bool,
+    /// How many files and links have to come out of it, or 0 if that can't be told.
+    files: usize,
+}
+
+/// `needs_end`: it is also cut without the empty block that ends it, which some programs don't write.
+fn look_at_tar(tar: &File, needs_end: bool, cancel: &AtomicBool) -> io::Result<TarLook> {
     let len = tar.metadata()?.len();
     let mut from = (tar, 0);
     let read = |(tar, at): &mut (&File, u64), size: u64| {
@@ -2826,15 +2841,15 @@ fn tar_is_cut(tar: &File, needs_end: bool, cancel: &AtomicBool) -> io::Result<bo
         *at = at.saturating_add(size);
         Ok(*at <= len)
     };
-    is_cut(&mut from, read, skip, needs_end, cancel)
+    look_through_tar(&mut from, read, skip, needs_end, cancel)
 }
 
 /// The same for what a program extracts meanwhile.
-fn tar_stream_is_cut(
+fn look_at_tar_stream(
     tar: &mut impl Read,
     needs_end: bool,
     cancel: &AtomicBool,
-) -> io::Result<bool> {
+) -> io::Result<TarLook> {
     let read = |tar: &mut _, size| {
         let mut bytes = Vec::new();
         Read::take(tar, size).read_to_end(&mut bytes)?;
@@ -2842,35 +2857,48 @@ fn tar_stream_is_cut(
     };
     let skip =
         |tar: &mut _, size| Ok(io::copy(&mut Read::take(tar, size), &mut io::sink())? == size);
-    is_cut(tar, read, skip, needs_end, cancel)
+    look_through_tar(tar, read, skip, needs_end, cancel)
 }
 
-/// See [`tar_is_cut`]. `read` returns fewer bytes only at the end, and `skip` whether there were so many.
-fn is_cut<T: ?Sized>(
+/// See [`look_at_tar`]. `read` returns fewer bytes only at the end, and `skip` whether there were so many.
+fn look_through_tar<T: ?Sized>(
     tar: &mut T,
     read: impl Fn(&mut T, u64) -> io::Result<Vec<u8>>,
     skip: impl Fn(&mut T, u64) -> io::Result<bool>,
     needs_end: bool,
     cancel: &AtomicBool,
-) -> io::Result<bool> {
+) -> io::Result<TarLook> {
     const BLOCK: u64 = 512;
+    /// (A longer one isn't read: nothing in it is about the size or the name of a file.)
+    const LONGEST: u64 = 1 << 20;
+    let cut = || TarLook {
+        is_cut: true,
+        files: 0,
+    };
+    let mut names = TarNames::default();
     let mut is_first = true;
     // from an extended header, for the next file
-    let mut long_size = None;
+    let (mut long_size, mut long_name) = (None, None::<(u8, Vec<u8>)>);
     // what such headers are about is still to come
     let mut is_pending = false;
     while !cancel.load(Ordering::Relaxed) {
         let header = read(tar, BLOCK)?;
         let Ok(header) = <[u8; BLOCK as usize]>::try_from(&header[..]) else {
             // (nothing says that something so short is a tar)
-            return Ok(needs_end || is_pending || !is_first && !header.is_empty());
+            return Ok(TarLook {
+                is_cut: needs_end || is_pending || !is_first && !header.is_empty(),
+                files: names.files(),
+            });
         };
         is_first = false;
         if header.iter().all(|b| *b == 0) {
-            return Ok(is_pending);
+            return Ok(TarLook {
+                is_cut: is_pending,
+                files: names.files(),
+            });
         }
         if !is_tar_header(&header) {
-            return Ok(false);
+            return Ok(TarLook::default());
         }
         is_pending = match header[156] {
             b'x' | b'L' | b'K' => true,
@@ -2886,18 +2914,34 @@ fn is_cut<T: ?Sized>(
             digits => octal(digits),
         };
         let Some(mut size) = size else {
-            return Ok(false);
+            return Ok(TarLook::default());
         };
         let mut had = 0;
         match header[156] {
-            b'x' if size <= 1 << 20 => {
+            kind @ (b'x' | b'g' | b'L') if size <= LONGEST => {
                 // (if it is cut in there, that shows below)
                 let text = read(tar, size)?;
                 had = text.len() as u64;
-                long_size = extended_size(&text);
+                // (the other name of a file with holes is a made up one)
+                let name = extended(&text, b"GNU.sparse.name");
+                let name = name.or_else(|| extended(&text, b"path"));
+                let name = match kind {
+                    b'L' => Some(until_zero(&text)),
+                    _ => name,
+                };
+                // (one name for all files: GNU tar goes by it, and others don't. Nor do they agree which of two counts. And
+                // if an extended header comes after another one, GNU tar forgets the first, with the name in it.)
+                let before = long_name.as_ref().map(|(kind, _)| *kind);
+                names.are_unsure |= name.is_some() && (kind == b'g' || before.is_some())
+                    || kind == b'x' && before == Some(b'x');
+                long_name = name.map(|name| (kind, name.to_vec())).or(long_name);
+                if kind == b'x' {
+                    let number = |value| std::str::from_utf8(value).ok()?.parse().ok();
+                    long_size = extended(&text, b"size").and_then(number);
+                }
             }
             // other extra headers: the size of a file may still be to come
-            b'x' | b'g' | b'L' | b'K' => {}
+            kind @ (b'x' | b'g' | b'L' | b'K') => names.are_unsure |= kind != b'K',
             // links, devices and folders have no content
             b'1'..=b'6' => (size, long_size) = (0, None),
             kind => {
@@ -2907,39 +2951,106 @@ fn is_cut<T: ?Sized>(
                 while more && !cancel.load(Ordering::Relaxed) {
                     let map = read(tar, BLOCK)?;
                     if map.len() < BLOCK as usize {
-                        return Ok(true);
+                        return Ok(cut());
                     }
                     more = map[504] != 0;
                 }
             }
         }
+        if !matches!(header[156], b'x' | b'g' | b'L' | b'K') {
+            names.add(&header, long_name.take().map(|(_, name)| name));
+        }
         match size.checked_next_multiple_of(BLOCK) {
             Some(size) if skip(tar, size - had)? => {}
-            _ => return Ok(true),
+            _ => return Ok(cut()),
         }
     }
-    Ok(false)
+    Ok(TarLook::default())
 }
 
-/// The size in an extended header, which has lines like "20 size=9663676416".
-fn extended_size(mut text: &[u8]) -> Option<u64> {
-    let mut size = None;
+/// The value of `key` in an extended header, which has lines like "20 size=9663676416".
+fn extended<'a>(mut text: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut last = None;
     while let Some(space) = text.iter().position(|b| *b == b' ') {
         let len: usize = std::str::from_utf8(&text[..space]).ok()?.parse().ok()?;
         let line = text.get(space + 1..len)?.strip_suffix(b"\n")?;
-        if let Some(value) = line.strip_prefix(b"size=") {
-            size = Some(std::str::from_utf8(value).ok()?.parse().ok()?);
-        }
+        let value = line.strip_prefix(key).and_then(|v| v.strip_prefix(b"="));
+        last = value.or(last);
         text = &text[len..];
     }
-    size
+    last
+}
+
+fn until_zero(text: &[u8]) -> &[u8] {
+    text.split(|b| *b == 0).next().unwrap_or_default()
+}
+
+/// The files in a tar. Programs can make one file of two: bsdtar takes "A: x" and "B: x" for " x", and some drives "a"
+/// and "A" for the same. None of them mentions that.
+#[derive(Default)]
+struct TarNames {
+    paths: ZipNames,
+    /// How many files there are can't be told from the names.
+    are_unsure: bool,
+}
+
+impl TarNames {
+    /// Add what this `header` is for. `long`: its name, if that was in another one before.
+    fn add(&mut self, header: &[u8; 512], long: Option<Vec<u8>>) {
+        if self.are_unsure {
+            return;
+        }
+        let is_folder = match header[156] {
+            b'\0' | b'0'..=b'4' | b'6' | b'7' | b'S' => false,
+            b'5' | b'D' => true,
+            // the name of the tar
+            b'V' => return,
+            // (the rest of a file from another tar, or something unknown)
+            _ => return self.are_unsure = true,
+        };
+        let name = long.unwrap_or_else(|| {
+            let (name, before) = (until_zero(&header[..100]), until_zero(&header[345..500]));
+            // (the old format of GNU tar has something else there)
+            match &header[257..263] == b"ustar\0" && !before.is_empty() {
+                true => [before, b"/", name].concat(),
+                false => name.to_vec(),
+            }
+        });
+        let parts = name.split(|b| *b == b'/').map(<[u8]>::to_vec);
+        let parts: Vec<_> = parts.filter(|p| !matches!(&p[..], b"" | b".")).collect();
+        // (In old tars, only the slash makes a folder of a file. Of a sparse one, GNU tar makes a file, and bsdtar a
+        // folder.)
+        let has_slash = name.ends_with(b"/");
+        let is_folder = is_folder || has_slash && matches!(header[156], b'\0' | b'0' | b'7');
+        // (A file that comes again replaces the first one. But if a link or a file gets the place of a folder, what was in
+        // there is gone, or somewhere else.)
+        let fits = self.paths.add(&parts, is_folder, Some(b""));
+        let is_odd = parts.is_empty() && !is_folder
+            || parts.iter().any(|part| part == b"..")
+            || has_slash && header[156] == b'S';
+        self.are_unsure |= !fits || is_odd || self.paths.paths.len() > MOST_PATHS;
+        if self.are_unsure {
+            self.paths = ZipNames::default();
+        }
+    }
+
+    fn files(&self) -> usize {
+        match self.are_unsure {
+            true => 0,
+            false => self.paths.files(),
+        }
+    }
 }
 
 impl Drop for Whole {
     fn drop(&mut self) {
-        if self.joined.is_some() {
+        if self.joined.is_some()
+            && let [file] = &self.files[..]
+            // (sshfs can do that by the name, and another file could have that by now)
+            && !super::ops_ident::can_be_fuse(&inside(file))
+        {
             // (nothing of it stays if someone else moved the folder)
-            let _ = self.files.first().map(|file| file.set_len(0));
+            let _ = file.set_len(0);
         }
         // A network drive keeps a file that is still open under another name, and so the folder.
         self.files.clear();
@@ -4508,12 +4619,18 @@ mod tests {
             let end = bytes.iter().rposition(|b| *b != 0).unwrap() / 512 + 1;
             assert!(end > 20 && bytes.len() >= (end + 2) * 512, "{format}");
             let file = File::options().write(true).read(true).open(&whole).unwrap();
+            let all = look_at_tar(&file, true, &no).unwrap().files;
+            assert_eq!(
+                all,
+                names(&from).len(),
+                "{format}: all but the folder, and the last"
+            );
             for blocks in (0..=end + 2).rev() {
                 file.set_len(blocks as u64 * 512).unwrap();
-                let cut = tar_is_cut(&file, true, &no).unwrap();
+                let cut = look_at_tar(&file, true, &no).unwrap().is_cut;
                 assert_eq!(cut, blocks <= end, "{format}: {blocks} of {end}");
                 file.set_len(blocks as u64 * 512 + 1).unwrap();
-                let cut = tar_is_cut(&file, false, &no).unwrap();
+                let cut = look_at_tar(&file, false, &no).unwrap().is_cut;
                 let is_right = cut == (1..=end).contains(&blocks);
                 assert!(is_right, "{format}: 1 byte behind {blocks} of {end}");
             }
@@ -4559,14 +4676,223 @@ mod tests {
             ] {
                 file.set_len(len).unwrap();
                 let file = File::open(d.join(n.to_string())).unwrap();
-                assert_eq!(tar_is_cut(&file, true, &no).unwrap(), cut, "{n}: {len}");
+                let look = look_at_tar(&file, true, &no).unwrap();
+                assert_eq!(look.is_cut, cut, "{n}: {len}");
             }
         }
         // something else is left to the programs
         fs::write(d.join("other"), [7; 4096]).unwrap();
         let other = File::open(d.join("other")).unwrap();
-        assert!(!tar_is_cut(&other, true, &no).unwrap());
+        assert_eq!(look_at_tar(&other, true, &no).unwrap(), TarLook::default());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Two files with other names in the tar get the same one: from bsdtar, or on a drive that takes "A" for "a".
+    #[test]
+    fn a_tar_that_comes_out_with_fewer_files_is_an_error() {
+        let (d, no) = (tmpdir("tar-fewer"), AtomicBool::new(false));
+        let [out, x] = ["out", "x.tar"].map(|name| d.join(name));
+        fs::create_dir(&out).unwrap();
+        let pax = |name: &str| {
+            let line = format!(" path={name}\n");
+            let about = format!("{}{line}", line.len() + 2);
+            [
+                tar_entry("about", "x", 0o644, about.as_bytes()),
+                tar_member("x", b"x"),
+            ]
+            .concat()
+        };
+        let all = available_tools();
+        let bsdtar = all.bsdtar.as_ref().and_then(|tool| in_utf8(&d, tool));
+        let with_bsdtar = |tools: Tools| Tools {
+            bsdtar: tools.bsdtar.and(bsdtar.clone()),
+            ..tools
+        };
+        let without_7zip = Tools {
+            sevenz: None,
+            ..all.clone()
+        };
+        for (two, by_bsdtar) in [
+            (
+                ["A: x.txt", "B: x.txt"].map(|name| (name, tar_member(name, b"x"))),
+                1,
+            ),
+            (
+                ["\u{e4}.txt", "a\u{308}.txt"].map(|name| (name, pax(name))),
+                1,
+            ),
+            (
+                ["a.txt", "b.txt"].map(|name| (name, tar_member(name, b"x"))),
+                2,
+            ),
+        ] {
+            let mut both = two.clone().map(|(name, _)| name.to_owned());
+            both.sort();
+            let tar = [&two.map(|(_, tar)| tar).concat(), &[0; 1024][..]].concat();
+            for (tools, is_packed) in [
+                (only("bsdtar"), false),
+                (only("tar"), false),
+                (all.clone(), false),
+                (without_7zip.clone(), true),
+            ] {
+                let tools = with_bsdtar(tools);
+                fs::write(&x, &tar).unwrap();
+                let mut from = x.clone();
+                if is_packed {
+                    let Some(gzip) = &all.gzip else { continue };
+                    let _ = fs::remove_file(d.join("x.tar.gz"));
+                    assert!(Command::new(gzip).arg(&x).status().unwrap().success());
+                    from = d.join("x.tar.gz");
+                }
+                if !tools.can_extract(&from) {
+                    continue;
+                }
+                match extract_with(&tools, &from, &out, &no) {
+                    Ok(got) => {
+                        let mut names = names(&got);
+                        names.sort();
+                        assert_eq!(names, both);
+                        fs::remove_dir_all(got).unwrap();
+                    }
+                    Err(e) => {
+                        assert!(e.ends_with("only 1 of its 2 files came out"), "{e}");
+                        // (on some systems, `tar` is bsdtar)
+                        let tar = tools.tar.as_ref();
+                        let has_gnu_tar = tar.is_some_and(|tar| is_gnu_tar(tar.as_os_str()));
+                        assert!(!has_gnu_tar && by_bsdtar == 1, "{both:?}: {e}");
+                    }
+                }
+                assert!(names(&out).is_empty());
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// As many as come out, or 0 if that can't be told from the names.
+    #[test]
+    fn the_files_in_a_tar_are_counted() {
+        let long = "n".repeat(120);
+        let pax = format!("130 path={long}\n");
+        let (file, folder, link) = ("0", "5", "2");
+        let sparse = |n: u32| format!("26 path=GNUSparseFile.{n}/x\n21 GNU.sparse.name=x\n");
+        let sparse = [1, 2].map(sparse);
+        for (entries, files) in [
+            (&[("a", file, ""), ("b", link, ""), ("c", "1", "")][..], 3),
+            (
+                &[
+                    ("./", folder, ""),
+                    ("./f/", folder, ""),
+                    ("./f/a", file, ""),
+                ],
+                1,
+            ),
+            // the same file again
+            (&[("a", file, ""), ("./a", file, ""), (".//a", link, "")], 1),
+            (
+                &[
+                    ("f", folder, ""),
+                    ("f/", folder, ""),
+                    ("f/", file, ""),
+                    ("a", file, ""),
+                ],
+                1,
+            ),
+            // only files are folders with such a name
+            (
+                &[
+                    ("a", file, ""),
+                    ("b/", link, ""),
+                    ("c/", "1", ""),
+                    ("d/", "6", ""),
+                    ("e/", "7", ""),
+                    ("f/", "\0", ""),
+                ],
+                4,
+            ),
+            (&[("a", file, ""), ("b/", "S", "")], 0),
+            (&[("a", file, ""), ("b", "S", "")], 2),
+            // what was in there is gone, or comes out somewhere else
+            (&[("a/b", file, ""), ("a", link, ""), ("c", file, "")], 0),
+            (&[("a", link, ""), ("a/b", file, ""), ("c", file, "")], 0),
+            (&[("c", file, ""), ("../a", file, "")], 0),
+            // a part of a file from another tar, and a kind that nobody knows
+            (&[("a", file, ""), ("b", "M", "")], 0),
+            (&[("a", file, ""), ("b", "?", "")], 0),
+            (&[("name of the tar", "V", ""), ("a", file, "")], 1),
+            (
+                &[
+                    ("l", "L", &long),
+                    ("n", file, ""),
+                    ("x", "x", &pax),
+                    ("m", file, ""),
+                ],
+                1,
+            ),
+            (&[("l", "K", &long), ("n", link, ""), ("m", file, "")], 2),
+            (
+                &[
+                    ("g", "g", "13 comment=a\n"),
+                    ("n", file, ""),
+                    ("m", file, ""),
+                ],
+                2,
+            ),
+            (
+                &[("g", "g", "10 path=a\n"), ("n", file, ""), ("m", file, "")],
+                0,
+            ),
+            // two names for a file
+            (
+                &[("x", "x", "10 path=a\n"), ("l", "L", "b"), ("n", file, "")],
+                0,
+            ),
+            (
+                &[("l", "L", "b"), ("x", "x", "10 path=a\n"), ("n", file, "")],
+                0,
+            ),
+            // (GNU tar forgets the first of them, and with it the name)
+            (
+                &[
+                    ("x", "x", "10 path=a\n"),
+                    ("x", "x", "13 comment=a\n"),
+                    ("n", file, ""),
+                ],
+                0,
+            ),
+            (
+                &[
+                    ("l", "L", "b"),
+                    ("x", "x", "13 comment=a\n"),
+                    ("n", file, ""),
+                    ("m", file, ""),
+                ],
+                2,
+            ),
+            (
+                &[
+                    ("x", "x", "10 path=a\n"),
+                    ("g", "g", "13 comment=a\n"),
+                    ("n", file, ""),
+                    ("m", file, ""),
+                ],
+                2,
+            ),
+            (
+                &[
+                    ("x", "x", &sparse[0]),
+                    ("a", file, ""),
+                    ("x", "x", &sparse[1]),
+                    ("b", file, ""),
+                ],
+                1,
+            ),
+        ] {
+            let all = entries.iter();
+            let tar = all.map(|(name, kind, data)| tar_entry(name, kind, 0o644, data.as_bytes()));
+            let tar = [tar.collect::<Vec<_>>().concat(), vec![0; 1024]].concat();
+            let look = look_at_tar_stream(&mut &tar[..], true, &AtomicBool::new(false)).unwrap();
+            assert_eq!((look.files, look.is_cut), (files, false), "{entries:?}");
+        }
     }
 
     /// GNU tar takes it for the end.
@@ -4624,11 +4950,11 @@ mod tests {
             for (behind, is_whole) in [(end, is_whole), (more, is_whole), (&files[1], true)] {
                 let tar = [&files[0], &about, behind].concat();
                 fs::write(&x, &tar).unwrap();
-                let is_cut = tar_is_cut(&File::open(&x).unwrap(), false, &no).unwrap();
-                assert_eq!(is_cut, !is_whole, "{kind} {}", behind.len());
+                let look = look_at_tar(&File::open(&x).unwrap(), false, &no).unwrap();
+                assert_eq!(look.is_cut, !is_whole, "{kind} {}", behind.len());
                 let mut tar = &tar[..];
-                let is_cut = tar_stream_is_cut(&mut tar, false, &no).unwrap();
-                assert_eq!(is_cut, !is_whole, "{kind} {}", behind.len());
+                let same = look_at_tar_stream(&mut tar, false, &no).unwrap();
+                assert_eq!(same, look, "{kind} {}", behind.len());
             }
         }
         // The same if it is compressed in several parts and the last one is missing: the others are fine.
@@ -5765,6 +6091,25 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// On sshfs, that can hit another file, which has its name by now.
+    #[test]
+    fn the_joined_file_is_only_emptied_where_it_is_meant_for_sure() {
+        for (kind, left) in [("", 0), ("fuse.sshfs", 1)] {
+            let d = tmpdir(&format!("emptied-{left}"));
+            if !kind.is_empty() {
+                super::super::ops_ident::tests::stand_in(d.clone(), kind);
+            }
+            fs::write(d.join("a.tar.001"), "x").unwrap();
+            let (from, parts) = (File::open(&d).unwrap(), ["a.tar.001".into()]);
+            let whole = Whole::joined(&from, &parts, &d, &AtomicBool::new(false)).unwrap();
+            let file = whole.files[0].try_clone().unwrap();
+            drop(whole);
+            assert_eq!(file.metadata().unwrap().len(), left, "{kind}");
+            assert_eq!(names(&d), ["a.tar.001"]);
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
     #[test]
     fn volumes_are_read_as_they_were_found() {
         let d = tmpdir("rar-volumes");
@@ -6824,6 +7169,13 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The same bsdtar, whatever the locale of the test is.
+    fn in_utf8(d: &Path, bsdtar: &Path) -> Option<PathBuf> {
+        let script = format!("LC_ALL=C.UTF-8 exec '{}' \"$@\"", bsdtar.display());
+        fs::create_dir(d.join("utf8")).unwrap();
+        program(&d.join("utf8"), "bsdtar", &script)
+    }
+
     /// bsdtar writes each byte that isn't UTF-8 as the same character to a .7z, with exit code 0.
     #[test]
     fn no_file_is_lost_in_a_7z_for_its_name() {
@@ -6840,13 +7192,7 @@ mod tests {
             compress_with(tools, &from, &to, ArchiveFormat::SevenZ, &no)
         };
         let Tools { bsdtar, sevenz, .. } = available_tools().clone();
-        // (whatever the locale of the test is)
-        fs::create_dir(d.join("utf8")).unwrap();
-        let in_utf8 = |tool: PathBuf| {
-            let script = format!("LC_ALL=C.UTF-8 exec '{}' \"$@\"", tool.display());
-            program(&d.join("utf8"), "bsdtar", &script)
-        };
-        let bsdtar = bsdtar.and_then(in_utf8);
+        let bsdtar = bsdtar.and_then(|tool| in_utf8(&d, &tool));
         let all_tools = Tools {
             bsdtar: bsdtar.clone(),
             ..available_tools().clone()
