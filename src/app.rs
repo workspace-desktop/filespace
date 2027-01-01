@@ -906,7 +906,9 @@ impl FilespaceApp {
             GoUp => {
                 let loc = self.current_dir();
                 if crate::fs::starred::is_virtual(&loc) {
-                    if let Some(home) = dirs::home_dir() { self.navigate(None, home, Destination::CurrentTab); }
+                    if let Some(home) = dirs::home_dir() {
+                        self.navigate(None, home, Destination::CurrentTab);
+                    }
                 } else if let Some(p) = loc.parent() {
                     self.navigate(None, p.to_path_buf(), Destination::CurrentTab);
                 }
@@ -919,15 +921,23 @@ impl FilespaceApp {
             GoTo => {
                 if self.egui_fonts && !self.cfg.breadcrumb_popup {
                     self.ws.tab_mut().type_in(Field::Path);
-                } else { self.popup = Some(Popup::GoTo(ui::goto::GoToState::new(self.current_dir()))); }
-            },
+                } else {
+                    self.popup = Some(Popup::GoTo(ui::goto::GoToState::new(self.current_dir())));
+                }
+            }
             JumpToTop => self.ws.tab_mut().jump_to(Edge::Top),
             JumpToBottom => self.ws.tab_mut().jump_to(Edge::Bottom),
             OpenItem => {
                 let targets = self.targets();
                 let alone = targets.len() == 1;
-                let dest = if alone { Destination::CurrentTab } else { Destination::BackgroundTab };
-                let Some(dirs) = self.are_dirs(&targets) else { return };
+                let dest = if alone {
+                    Destination::CurrentTab
+                } else {
+                    Destination::BackgroundTab
+                };
+                let Some(dirs) = self.are_dirs(&targets) else {
+                    return;
+                };
                 for (p, is_dir) in targets.into_iter().zip(dirs) {
                     if is_dir {
                         self.navigate(None, p, dest);
@@ -943,8 +953,15 @@ impl FilespaceApp {
                     OpenInSplitBottom => Destination::SplitBottom,
                     _ => Destination::NewWindow,
                 };
-                let mut target = self.ws.tab().cursor.clone().unwrap_or_else(|| self.current_dir());
-                let Some(is_dir) = self.are_dirs(std::slice::from_ref(&target)) else { return };
+                let mut target = self
+                    .ws
+                    .tab()
+                    .cursor
+                    .clone()
+                    .unwrap_or_else(|| self.current_dir());
+                let Some(is_dir) = self.are_dirs(std::slice::from_ref(&target)) else {
+                    return;
+                };
                 if is_dir == [false] {
                     target = target.parent().map(Path::to_path_buf).unwrap_or(target);
                 }
@@ -952,7 +969,10 @@ impl FilespaceApp {
             }
             OpenContainingFolder => {
                 if let Some(c) = self.ws.tab().cursor.clone() {
-                    self.actions.push(Action::Reveal { path: c, dest: Destination::CurrentTab });
+                    self.actions.push(Action::Reveal {
+                        path: c,
+                        dest: Destination::CurrentTab,
+                    });
                 }
             }
             Refresh => {
@@ -986,12 +1006,20 @@ impl FilespaceApp {
             NextTab | PrevTab => {
                 let p = self.ws.focused_panel_mut();
                 let n = p.tabs.len();
-                p.active = if id == NextTab { (p.active + 1) % n } else { (p.active + n - 1) % n };
+                p.active = if id == NextTab {
+                    (p.active + 1) % n
+                } else {
+                    (p.active + n - 1) % n
+                };
             }
             MoveTabLeft | MoveTabRight => {
                 let p = self.ws.focused_panel_mut();
                 let i = p.active;
-                let j = if id == MoveTabLeft { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < p.tabs.len()) };
+                let j = if id == MoveTabLeft {
+                    i.checked_sub(1)
+                } else {
+                    Some(i + 1).filter(|j| *j < p.tabs.len())
+                };
                 if let Some(j) = j {
                     p.tabs.swap(i, j);
                     p.active = j;
@@ -1009,7 +1037,11 @@ impl FilespaceApp {
                         CloseTabsLeft => i < active,
                         _ => i > active,
                     };
-                    if close && !t.locked { closed.push(t.snapshot()) } else { kept.push(t) }
+                    if close && !t.locked {
+                        closed.push(t.snapshot())
+                    } else {
+                        kept.push(t)
+                    }
                 }
                 p.tabs = kept;
                 p.active = p.tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
@@ -1031,11 +1063,19 @@ impl FilespaceApp {
                 t.locked = !t.locked;
             }
             SearchTabs => {
-                self.popup = Some(Popup::Dialog(Dialog::SearchTabs { text: String::new(), selected: 0, just_opened: true }))
+                self.popup = Some(Popup::Dialog(Dialog::SearchTabs {
+                    text: String::new(),
+                    selected: 0,
+                    just_opened: true,
+                }))
             }
             SplitRight | SplitBottom => {
                 let loc = self.current_dir();
-                let d = if id == SplitRight { Destination::SplitRight } else { Destination::SplitBottom };
+                let d = if id == SplitRight {
+                    Destination::SplitRight
+                } else {
+                    Destination::SplitBottom
+                };
                 self.navigate(None, loc, d);
             }
             ClosePanel => {
@@ -1044,9 +1084,16 @@ impl FilespaceApp {
             }
             FocusNextPanel | FocusPrevPanel => {
                 let order = self.ws.panel_order();
-                let i = order.iter().position(|p| *p == self.ws.focused).unwrap_or(0);
+                let i = order
+                    .iter()
+                    .position(|p| *p == self.ws.focused)
+                    .unwrap_or(0);
                 let n = order.len();
-                self.ws.focused = order[if id == FocusNextPanel { (i + 1) % n } else { (i + n - 1) % n }];
+                self.ws.focused = order[if id == FocusNextPanel {
+                    (i + 1) % n
+                } else {
+                    (i + n - 1) % n
+                }];
             }
             SaveLayout => {
                 self.popup = Some(Popup::Dialog(Dialog::Prompt {
@@ -1061,7 +1108,10 @@ impl FilespaceApp {
             ViewList => self.set_view(|p| p.mode = ViewMode::List),
             ViewGrid => self.set_view(|p| p.mode = ViewMode::Grid),
             ViewColumns => self.set_view(|p| p.mode = ViewMode::Columns),
-            ToggleDiagnostics => { self.cfg.show_diagnostics = !self.cfg.show_diagnostics; self.cfg_dirty = true; }
+            ToggleDiagnostics => {
+                self.cfg.show_diagnostics = !self.cfg.show_diagnostics;
+                self.cfg_dirty = true;
+            }
             ViewTree => self.set_view(|p| p.mode = ViewMode::Tree),
             ZoomIn => self.set_view(|p| p.zoom = (p.zoom * 1.25).min(256.0)),
             ZoomOut => self.set_view(|p| p.zoom = (p.zoom / 1.25).max(16.0)),
@@ -1071,14 +1121,33 @@ impl FilespaceApp {
             }
             FreePlacement => {
                 let t = self.ws.tab();
-                if t.prefs.mode != ViewMode::Grid { self.toast("Choose Icons to use free placement."); }
-                else if let Some(reason) = arrangements::unavailable(t) { self.toast(reason); }
-                else { self.set_view(|p| {p.free_placement = !p.free_placement; if p.free_placement {p.group = GroupBy::None} }); }
+                if t.prefs.mode != ViewMode::Grid {
+                    self.toast("Choose Icons to use free placement.");
+                } else if let Some(reason) = arrangements::unavailable(t) {
+                    self.toast(reason);
+                } else {
+                    self.set_view(|p| {
+                        p.free_placement = !p.free_placement;
+                        if p.free_placement {
+                            p.group = GroupBy::None
+                        }
+                    });
+                }
             }
             SnapIcons | CleanIcons | CleanIconsByName => self.clean_canvas(id),
             SortManual => {
-                if let Some(reason) = arrangements::unavailable(self.ws.tab()) { self.toast(reason); }
-                else { self.set_view(|p| { p.free_placement=false; p.group = GroupBy::None; p.sort = crate::model::SortSpec { key: SortKey::Manual, ascending: true }; }); }
+                if let Some(reason) = arrangements::unavailable(self.ws.tab()) {
+                    self.toast(reason);
+                } else {
+                    self.set_view(|p| {
+                        p.free_placement = false;
+                        p.group = GroupBy::None;
+                        p.sort = crate::model::SortSpec {
+                            key: SortKey::Manual,
+                            ascending: true,
+                        };
+                    });
+                }
             }
             MoveEarlier | MoveLater => self.move_selection(id == MoveEarlier),
             SortByName => self.toggle_sort(SortKey::Name),
@@ -1093,7 +1162,11 @@ impl FilespaceApp {
                 self.cfg.show_hidden = !self.cfg.show_hidden;
                 self.cfg_dirty = true;
                 self.reload_all();
-                let s = if self.cfg.show_hidden { "Showing hidden files" } else { "Hiding hidden files" };
+                let s = if self.cfg.show_hidden {
+                    "Showing hidden files"
+                } else {
+                    "Hiding hidden files"
+                };
                 self.toast(s);
             }
             ToggleHighlightNewFiles => {
@@ -1114,7 +1187,10 @@ impl FilespaceApp {
             }
             ToggleLongNames => {
                 use crate::config::LongNames::*;
-                self.cfg.long_names = match self.cfg.long_names { CutEnd => CutMiddle, CutMiddle => CutEnd };
+                self.cfg.long_names = match self.cfg.long_names {
+                    CutEnd => CutMiddle,
+                    CutMiddle => CutEnd,
+                };
                 self.cfg_dirty = true;
             }
             SharedBeginningThresholds => {
@@ -1134,7 +1210,9 @@ impl FilespaceApp {
             }
             ToggleInspector => {
                 self.cfg.show_inspector = !self.cfg.show_inspector;
-                if !self.cfg.show_inspector { self.inspector.stop_playback(); }
+                if !self.cfg.show_inspector {
+                    self.inspector.stop_playback();
+                }
                 self.cfg_dirty = true;
             }
             AudioViewNone | AudioViewWaveform | AudioViewSpectrogram => {
@@ -1202,7 +1280,11 @@ impl FilespaceApp {
                 self.cfg.preload_folder_previews = !self.cfg.preload_folder_previews;
                 self.cfg_dirty = true;
             }
-            ToggleInspectorTrim => { if self.cfg.show_inspector {self.inspector.toggle_trim(ctx);} }
+            ToggleInspectorTrim => {
+                if self.cfg.show_inspector {
+                    self.inspector.toggle_trim(ctx);
+                }
+            }
             ToggleInspectorDock => {
                 self.cfg.inspector_dock = match self.cfg.inspector_dock {
                     config::InspectorDock::Right => config::InspectorDock::Bottom,
@@ -1219,7 +1301,13 @@ impl FilespaceApp {
                 let t = self.ws.tab_mut();
                 t.prefs_dirty = false;
                 let (loc, prefs) = (t.location.clone(), t.prefs.clone());
-                self.user.folder_rules.insert(loc, FolderRule { prefs, recursive: id == SaveFolderViewTree });
+                self.user.folder_rules.insert(
+                    loc,
+                    FolderRule {
+                        prefs,
+                        recursive: id == SaveFolderViewTree,
+                    },
+                );
                 self.user_dirty = true;
                 self.toast("View saved for this folder");
             }
@@ -1230,10 +1318,10 @@ impl FilespaceApp {
                 let prefs = self.user.prefs_for(&loc, &self.cfg.default_view);
                 let t = self.ws.tab_mut();
                 t.type_prefix = None;
-    t.canvas = None;
-    t.canvas_index = None;
-    t.canvas_geometry = None;
-    t.prefs = prefs;
+                t.canvas = None;
+                t.canvas_index = None;
+                t.canvas_geometry = None;
+                t.prefs = prefs;
                 t.prefs_dirty = false;
                 t.visible_dirty = true;
             }
@@ -1262,13 +1350,23 @@ impl FilespaceApp {
             }
             SelectAll => {
                 let t = self.ws.tab_mut();
-                let paths: Vec<PathBuf> = t.visible.order.iter().map(|&i| t.listing.entries[i].path.clone()).collect();
+                let paths: Vec<PathBuf> = t
+                    .visible
+                    .order
+                    .iter()
+                    .map(|&i| t.listing.entries[i].path.clone())
+                    .collect();
                 t.selection = paths.into_iter().collect();
             }
             SelectNone => self.ws.tab_mut().selection.clear(),
             InvertSelection => {
                 let t = self.ws.tab_mut();
-                let all: HashSet<PathBuf> = t.visible.order.iter().map(|&i| t.listing.entries[i].path.clone()).collect();
+                let all: HashSet<PathBuf> = t
+                    .visible
+                    .order
+                    .iter()
+                    .map(|&i| t.listing.entries[i].path.clone())
+                    .collect();
                 t.selection = all.difference(&t.selection).cloned().collect();
             }
             ToggleCursorSelection => {
@@ -1285,7 +1383,11 @@ impl FilespaceApp {
                 if !targets.is_empty() {
                     let n = targets.len();
                     self.clipboard.set(targets, id == Cut);
-                    self.toast(format!("{} {n} item{}", if id == Cut { "Cut" } else { "Copied" }, plural(n)));
+                    self.toast(format!(
+                        "{} {n} item{}",
+                        if id == Cut { "Cut" } else { "Copied" },
+                        plural(n)
+                    ));
                 }
             }
             Paste => {
@@ -1293,10 +1395,16 @@ impl FilespaceApp {
                     let dest_dir = self.current_dir();
                     if c.cut {
                         let clip_gen = self.clipboard.generation();
-                        let job = self.ops.submit(OpRequest::Move { sources: c.paths, dest_dir });
+                        let job = self.ops.submit(OpRequest::Move {
+                            sources: c.paths,
+                            dest_dir,
+                        });
                         self.cut_jobs.insert(job, clip_gen);
                     } else {
-                        self.ops.submit(OpRequest::Copy { sources: c.paths, dest_dir });
+                        self.ops.submit(OpRequest::Copy {
+                            sources: c.paths,
+                            dest_dir,
+                        });
                     }
                 }
             }
@@ -1308,7 +1416,10 @@ impl FilespaceApp {
                 let lines: Vec<String> = targets
                     .iter()
                     .map(|p| match id {
-                        CopyName => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                        CopyName => p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
                         CopyPathQuoted => shell_quote(&p.to_string_lossy()),
                         _ => p.to_string_lossy().into_owned(),
                     })
@@ -1320,7 +1431,11 @@ impl FilespaceApp {
                     self.toast("Split the workspace first to copy between panels");
                     return;
                 };
-                let dest_dir = self.ws.panel(other).map(|p| p.tab().location.clone()).unwrap_or_default();
+                let dest_dir = self
+                    .ws
+                    .panel(other)
+                    .map(|p| p.tab().location.clone())
+                    .unwrap_or_default();
                 let sources = self.targets();
                 if sources.is_empty() {
                     return;
@@ -1340,10 +1455,17 @@ impl FilespaceApp {
                         self.toast_err("This name is not valid UTF-8 and cannot be edited here");
                         return;
                     }
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     let t = self.ws.tab_mut();
                     t.cursor = Some(p.clone());
-                    t.rename = Some(crate::workspace::InlineRename { path: p, text: name, just_started: true });
+                    t.rename = Some(crate::workspace::InlineRename {
+                        path: p,
+                        text: name,
+                        just_started: true,
+                    });
                     t.scroll_to_cursor = true;
                 }
             }
@@ -1352,7 +1474,12 @@ impl FilespaceApp {
                 if targets.len() <= 1 {
                     // batch-rename everything visible when nothing (or one) is selected
                     let t = self.ws.tab();
-                    targets = t.visible.order.iter().map(|&i| t.listing.entries[i].path.clone()).collect();
+                    targets = t
+                        .visible
+                        .order
+                        .iter()
+                        .map(|&i| t.listing.entries[i].path.clone())
+                        .collect();
                 }
                 if !targets.is_empty() {
                     self.batch_rename(targets);
@@ -1371,7 +1498,8 @@ impl FilespaceApp {
                         then: Box::new(Action::TrashPaths(SelectedSources::capture(targets))),
                     });
                 } else {
-                    self.actions.push(Action::TrashPaths(SelectedSources::capture(targets)));
+                    self.actions
+                        .push(Action::TrashPaths(SelectedSources::capture(targets)));
                 }
             }
             DeletePermanently => {
@@ -1380,12 +1508,16 @@ impl FilespaceApp {
                     return;
                 }
                 if !self.cfg.confirm_delete {
-                    self.actions.push(Action::DeletePaths(SelectedSources::capture(targets)));
+                    self.actions
+                        .push(Action::DeletePaths(SelectedSources::capture(targets)));
                     return;
                 }
                 let n = targets.len();
                 let what = if n == 1 {
-                    format!("\"{}\"", targets[0].file_name().unwrap_or_default().to_string_lossy())
+                    format!(
+                        "\"{}\"",
+                        targets[0].file_name().unwrap_or_default().to_string_lossy()
+                    )
                 } else {
                     format!("{n} items")
                 };
@@ -1402,11 +1534,18 @@ impl FilespaceApp {
                 } else {
                     ("New Empty File", PromptKind::NewFile { dir }, "New File")
                 };
-                self.popup = Some(Popup::Dialog(Dialog::Prompt { title: title.into(), text: text.into(), kind, just_opened: true }));
+                self.popup = Some(Popup::Dialog(Dialog::Prompt {
+                    title: title.into(),
+                    text: text.into(),
+                    kind,
+                    just_opened: true,
+                }));
             }
             NewFromTemplate => {
                 self.refresh_templates(true);
-                self.popup = Some(Popup::Dialog(Dialog::NewDocument { dir: self.current_dir() }));
+                self.popup = Some(Popup::Dialog(Dialog::NewDocument {
+                    dir: self.current_dir(),
+                }));
             }
             OpenTemplatesFolder => {
                 let dir = mounts::templates_dir();
@@ -1434,7 +1573,10 @@ impl FilespaceApp {
                 let archives: Vec<PathBuf> = t
                     .targets()
                     .into_iter()
-                    .filter(|p| archive::is_archive(p) && !t.entry(p).map_or_else(|| p.is_dir(), |e| e.is_dir()))
+                    .filter(|p| {
+                        archive::is_archive(p)
+                            && !t.entry(p).map_or_else(|| p.is_dir(), |e| e.is_dir())
+                    })
                     .collect();
                 if archives.is_empty() {
                     self.toast("Select an archive to extract");
@@ -1443,7 +1585,11 @@ impl FilespaceApp {
                 let dest_dir = if id == ExtractHere {
                     self.current_dir()
                 } else {
-                    match self.other_panel().and_then(|o| self.ws.panel(o)).map(|p| p.tab().location.clone()) {
+                    match self
+                        .other_panel()
+                        .and_then(|o| self.ws.panel(o))
+                        .map(|p| p.tab().location.clone())
+                    {
                         Some(d) => d,
                         None => {
                             self.toast("Split the workspace first to extract into the other panel");
@@ -1457,23 +1603,42 @@ impl FilespaceApp {
                 if let Some(reason) = ui::convert::disabled(self.ws.tab()) {
                     self.toast(reason);
                 } else {
-                    self.popup = Some(Popup::Convert(ui::convert::Dialog::new(self.targets(), self.cfg.media_convert, ctx.clone())));
+                    self.popup = Some(Popup::Convert(ui::convert::Dialog::new(
+                        self.targets(),
+                        self.cfg.media_convert,
+                        ctx.clone(),
+                    )));
                 }
             }
             Compress => {
                 let sources = self.targets();
-                let Some(dir) = sources.first().and_then(|p| p.parent()).map(Path::to_path_buf) else { return };
+                let Some(dir) = sources
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+                else {
+                    return;
+                };
                 if sources.iter().any(|p| p.parent() != Some(dir.as_path())) {
                     self.toast("Items to compress must be in the same folder");
                     return;
                 }
                 let tools = archive::available_tools();
-                let Some(format) = ArchiveFormat::ALL.into_iter().find(|&f| tools.can_compress(f)) else {
+                let Some(format) = ArchiveFormat::ALL
+                    .into_iter()
+                    .find(|&f| tools.can_compress(f))
+                else {
                     self.toast_err("No archive program found (install zip, tar or 7-Zip)");
                     return;
                 };
                 let name = archive::default_archive_stem(&sources);
-                self.popup = Some(Popup::Dialog(Dialog::Compress { sources, dir, name, format, just_opened: true }));
+                self.popup = Some(Popup::Dialog(Dialog::Compress {
+                    sources,
+                    dir,
+                    name,
+                    format,
+                    just_opened: true,
+                }));
             }
             Properties => {
                 let mut paths = self.targets();
@@ -1500,11 +1665,17 @@ impl FilespaceApp {
             }
             OpenWith => {
                 let targets = self.targets();
-                let Some(dirs) = self.are_dirs(&targets) else { return };
+                let Some(dirs) = self.are_dirs(&targets) else {
+                    return;
+                };
                 let files = targets.into_iter().zip(dirs).filter(|(_, is_dir)| !is_dir);
                 let paths: Vec<PathBuf> = files.map(|(p, _)| p).collect();
                 if !paths.is_empty() {
-                    self.popup = Some(Popup::Dialog(Dialog::OpenWith { paths, show_all: false, filter: String::new() }));
+                    self.popup = Some(Popup::Dialog(Dialog::OpenWith {
+                        paths,
+                        show_all: false,
+                        filter: String::new(),
+                    }));
                 }
             }
             OpenInSystemFileManager => {
@@ -1536,7 +1707,10 @@ impl FilespaceApp {
                 }
             }
             OpenScriptsFolder => {
-                let dir = crate::fs::scripts::scripts_dirs().into_iter().next().unwrap_or_default();
+                let dir = crate::fs::scripts::scripts_dirs()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
                 if let Err(e) = std::fs::create_dir_all(&dir) {
                     self.toast_err(format!("Cannot create {}: {e}", dir.display()));
                     return;
@@ -1545,24 +1719,37 @@ impl FilespaceApp {
                 self.navigate(None, dir, Destination::NewTab);
             }
             RestoreFromTrash => {
-                let items: Vec<_> = self.targets().iter().filter_map(|p| crate::fs::trash::item_for_trashed_path(p)).collect();
+                let items: Vec<_> = self
+                    .targets()
+                    .iter()
+                    .filter_map(|p| crate::fs::trash::item_for_trashed_path(p))
+                    .collect();
                 if items.is_empty() {
                     self.toast("Select items inside the trash to restore them");
                     return;
                 }
-                let mut reload: Vec<PathBuf> = items.iter().filter_map(|i| i.original_path.parent().map(Path::to_path_buf)).collect();
+                let mut reload: Vec<PathBuf> = items
+                    .iter()
+                    .filter_map(|i| i.original_path.parent().map(Path::to_path_buf))
+                    .collect();
                 reload.push(self.current_dir());
                 let n = items.len();
                 self.trash_task(
-                    move || crate::fs::trash::restore(&items).map(|_| format!("Restored {n} item{}", plural(n))),
+                    move || {
+                        crate::fs::trash::restore(&items)
+                            .map(|_| format!("Restored {n} item{}", plural(n)))
+                    },
                     reload,
                 );
             }
             EmptyTrash => {
                 self.actions.push(Action::Confirm {
                     title: "Empty Trash".into(),
-                    message: "Permanently delete all items in the trash? This cannot be undone.".into(),
-                    then: Box::new(Action::EmptyTrashNow(crate::fs::ops::InTrash::read(crate::fs::trash::contents))),
+                    message: "Permanently delete all items in the trash? This cannot be undone."
+                        .into(),
+                    then: Box::new(Action::EmptyTrashNow(crate::fs::ops::InTrash::read(
+                        crate::fs::trash::contents,
+                    ))),
                 });
             }
             ClearRecents => {
@@ -1571,11 +1758,21 @@ impl FilespaceApp {
                 self.toast("Recent locations cleared");
             }
             About => self.popup = Some(Popup::Dialog(Dialog::About { copied: false })),
-            KeyboardShortcuts => self.popup = Some(Popup::Dialog(Dialog::Shortcuts(Default::default()))),
-            Options => self.popup = Some(Popup::Options(Box::new(ui::options::OptionsState::new(&self.cfg)))),
+            KeyboardShortcuts => {
+                self.popup = Some(Popup::Dialog(Dialog::Shortcuts(Default::default())))
+            }
+            Options => {
+                self.popup = Some(Popup::Options(Box::new(ui::options::OptionsState::new(
+                    &self.cfg,
+                ))))
+            }
             ToggleTheme => {
                 let dark = self.theme.dark;
-                self.cfg.theme = if dark { config::ThemeChoice::Light } else { config::ThemeChoice::Dark };
+                self.cfg.theme = if dark {
+                    config::ThemeChoice::Light
+                } else {
+                    config::ThemeChoice::Dark
+                };
                 self.cfg_dirty = true;
             }
             Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
