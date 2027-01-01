@@ -245,7 +245,9 @@ GPUI is pinned to 0.2.2 and gpui-component to the compatible 0.5.1 release.
 `ENOATTR` alias replaced by `ENODATA`, for compatibility with current libc.
 Its upstream licenses are included. `vendor/pulldown-cmark` contains upstream
 pulldown-cmark 0.13.6 without its tests and examples. A fix of two lines keeps the
-title of a link with very many lines from taking minutes.
+title of a link with very many lines from taking minutes. `vendor/accesskit_unix`
+contains upstream accesskit_unix 0.21.1 with two fixes of its version 0.22, so that
+screen readers work with at-spi2-core 2.61 and newer.
 
 ## Install
 
@@ -618,8 +620,9 @@ This does not delete folders or change bookmarks.
 
 ## License
 
-Filespace is released under the [Apache License 2.0](LICENSE). `vendor/xattr` keeps its
-upstream MIT/Apache-2.0 licenses, and `vendor/pulldown-cmark` its MIT license.
+Filespace is released under the [Apache License 2.0](LICENSE). `vendor/xattr` and
+`vendor/accesskit_unix` keep their upstream MIT/Apache-2.0 licenses, and
+`vendor/pulldown-cmark` its MIT license.
 
 ## Questions, bugs and ideas
 

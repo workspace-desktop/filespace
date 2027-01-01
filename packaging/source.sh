@@ -17,7 +17,7 @@ TIME="$(git -C "$ROOT" show -s --format=%ct HEAD)"
 git -C "$ROOT" archive --prefix="$NAME/" HEAD | tar -C "$WORK" -xf -
 cd "$WORK/$NAME"
 packaging/version.sh "$1"
-# (`vendor` has the two crates with our own fixes)
+# (`vendor` has the crates with our own fixes)
 mkdir .cargo
 cargo vendor --locked --versioned-dirs crates > .cargo/config.toml 2> "$WORK/vendor.log" || { cat "$WORK/vendor.log" >&2; exit 1; }
 CARGO_NET_OFFLINE=true scripts/third-party-licenses.py > THIRD-PARTY-LICENSES.txt
