@@ -397,11 +397,12 @@ impl BlendOver for Color32 {
 
 // ================================================================================== header buttons
 
-/// What a screen reader says for a button that is only an icon, apart from the name: see [`Tip`].
-pub fn name_button(button: &Response, enabled: bool, active: bool) {
+/// What a screen reader says for a button that is only an icon, apart from the name: see [`Tip`]. With `None`, it isn't
+/// one that stays pressed.
+pub fn name_button(button: &Response, enabled: bool, pressed: Option<bool>) {
     button.widget_info(|| WidgetInfo {
         enabled,
-        selected: active.then_some(true),
+        selected: pressed,
         ..WidgetInfo::new(WidgetType::Button)
     });
 }
@@ -413,9 +414,10 @@ pub fn header_button(
     id: Id,
     glyph: &str,
     enabled: bool,
-    active: bool,
+    active: impl Into<Option<bool>>,
     theme: &Theme,
 ) -> Response {
+    let active = active.into();
     let resp = ui.interact(
         rect,
         id,
@@ -428,7 +430,7 @@ pub fn header_button(
     name_button(&resp, enabled, active);
     let p = ui.painter();
     let pressed = resp.is_pointer_button_down_on();
-    if active {
+    if active == Some(true) {
         p.rect_filled(rect, theme.round(8.0), theme.text.gamma_multiply(0.12));
     } else if let Some(c) = button_fill(theme, enabled && resp.hovered(), enabled && pressed) {
         p.rect_filled(rect, theme.round(8.0), c);
@@ -461,7 +463,7 @@ pub fn app_buttons(ui: &Ui, sh: &mut Shared, x: f32, cy: f32, with_toggle: bool)
             Id::new("filespace-sidebar-toggle"),
             ph::SIDEBAR_SIMPLE,
             true,
-            false,
+            None,
             theme,
         );
         let sc = sh.shortcut(CommandId::ToggleSidebar);
@@ -491,7 +493,7 @@ pub fn main_menu_button(ui: &Ui, sh: &mut Shared, rect: Rect) {
         Id::new(("filespace-main-menu", rect.min.x as i32)),
         ph::LIST,
         true,
-        false,
+        None,
         sh.theme,
     );
     let b = b.tip("Main menu");
@@ -559,7 +561,7 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
                 Id::new("filespace-sidebar-toggle"),
                 ph::SIDEBAR_SIMPLE,
                 true,
-                false,
+                None,
                 theme,
             );
             let sc = sh.shortcut(CommandId::ToggleSidebar);

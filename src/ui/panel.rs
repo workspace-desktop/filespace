@@ -239,9 +239,10 @@ fn icon_btn(
     id: Id,
     glyph: &str,
     enabled: bool,
-    active: bool,
+    active: impl Into<Option<bool>>,
     theme: &Theme,
 ) -> Response {
+    let active = active.into();
     let resp = ui.interact(
         rect,
         id,
@@ -254,7 +255,7 @@ fn icon_btn(
     chrome::name_button(&resp, enabled, active);
     let p = ui.painter();
     let pressed = resp.is_pointer_button_down_on();
-    if active {
+    if active == Some(true) {
         p.rect_filled(rect, theme.round(6.0), theme.accent.gamma_multiply(0.18));
     } else if let Some(c) =
         chrome::button_fill(theme, enabled && resp.hovered(), enabled && pressed)
@@ -263,7 +264,7 @@ fn icon_btn(
     }
     let color = if !enabled {
         theme.text_dim.gamma_multiply(0.45)
-    } else if active {
+    } else if active == Some(true) {
         theme.accent
     } else if resp.hovered() {
         theme.text
@@ -381,7 +382,7 @@ fn tab_strip(
                 Id::new(("pane_close", pid)),
                 ph::X,
                 true,
-                false,
+                None,
                 theme,
             ),
             sh,
@@ -421,7 +422,7 @@ fn tab_strip(
         Id::new(("tab_plus", pid)),
         ph::PLUS,
         true,
-        false,
+        None,
         theme,
     );
     if tip(pr, sh, "New tab", Some(CommandId::NewTab)).clicked() {
@@ -875,7 +876,7 @@ fn recent_locations(ui: &mut Ui, tab: &Tab, sh: &mut Shared, r: Rect) {
         Id::new(("hdr_hist", tab.id)),
         ph::CARET_DOWN,
         tab.history.len() > 1,
-        false,
+        None,
         sh.theme,
     );
     let hist = tip(hist, sh, "Recent locations in this tab", None);
@@ -987,7 +988,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         };
         if is_shown {
             let id = Id::new((id, tid));
-            let b = icon_btn(ui, next(BUTTON), id, glyph, is_enabled, false, theme);
+            let b = icon_btn(ui, next(BUTTON), id, glyph, is_enabled, None, theme);
             if tip(b, sh, name, Some(command)).clicked() {
                 sh.run(command);
             }
@@ -1059,7 +1060,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         Id::new(("hdr_menu", tid)),
         ph::DOTS_THREE_VERTICAL,
         true,
-        false,
+        None,
         theme,
     );
     let mb = tip(mb, sh, "Panel options", None);
@@ -1382,13 +1383,12 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
                 dest: Destination::BackgroundTab,
             });
         }
-        let path = s.path.display().to_string();
         // (only the first one can be without a label: without room for it, or as it is the root)
         let names = [s.label.as_str(), first.as_str(), "Root folder"];
         let name = names.into_iter().find(|name| !name.is_empty());
         let resp = resp.named(name.unwrap_or_default());
         let resp = if sh.cfg.show_tooltips {
-            resp.on_hover_text(path)
+            resp.on_hover_text(s.path.display().to_string())
         } else {
             resp
         };
@@ -2335,7 +2335,7 @@ fn jump_buttons(ui: &Ui, tab: &mut Tab, sh: &Shared, rect: Rect) -> f32 {
             pos2(right, rect.center().y + 14.5),
         );
         let id = Id::new(("f_jump", tab.id, cmd));
-        let button = icon_btn(ui, r, id, glyph, !scrolled.is_at(edge), false, sh.theme);
+        let button = icon_btn(ui, r, id, glyph, !scrolled.is_at(edge), None, sh.theme);
         if tip(button.named(&name), sh, &text, None).clicked() {
             tab.jump_to(edge);
             ui.ctx().request_repaint();
@@ -2456,7 +2456,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
             Id::new(("filter_clear", tid)),
             ph::X,
             true,
-            false,
+            None,
             theme,
         );
         if c.named("Clear the filter").clicked() {

@@ -809,6 +809,10 @@ pub fn show(
                 let (mut text, dim) = row_colors(&theme, sel);
                 if reason.is_some() {
                     text = dim;
+                    ui.ctx().accesskit_node_builder(resp.id, |node| {
+                        node.set_disabled();
+                        node.remove_action(egui::accesskit::Action::Click);
+                    });
                 }
                 let hl = if sel {
                     theme.selection_text

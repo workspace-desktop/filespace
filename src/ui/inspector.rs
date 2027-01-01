@@ -2243,7 +2243,7 @@ fn tool_button(
     ui: &mut egui::Ui,
     t: &Theme,
     glyph: &str,
-    selected: bool,
+    selected: impl Into<Option<bool>>,
     tip: &str,
 ) -> egui::Response {
     named_tool_button(ui, t, glyph, selected, tip, tip)
@@ -2254,7 +2254,7 @@ fn named_tool_button(
     ui: &mut egui::Ui,
     t: &Theme,
     glyph: &str,
-    selected: bool,
+    selected: impl Into<Option<bool>>,
     name: &str,
     tip: &str,
 ) -> egui::Response {
@@ -2269,21 +2269,22 @@ fn tool_text_button(
     ui: &mut egui::Ui,
     t: &Theme,
     text: &str,
-    selected: bool,
+    selected: impl Into<Option<bool>>,
     tip: &str,
 ) -> egui::Response {
+    let selected = selected.into();
     let s = TOOL_BUTTON_SIZE;
     let font = FontId::proportional((s * 0.5).round());
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, t.text);
     let (rect, resp) =
         ui.allocate_exact_size(vec2((galley.size().x + 10.0).max(s), s), Sense::click());
-    if selected {
+    if selected == Some(true) {
         ui.painter()
             .rect_filled(rect, t.corner_radius, t.accent.gamma_multiply(0.25));
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, t.corner_radius, t.hover);
     }
-    let color = if selected {
+    let color = if selected == Some(true) {
         t.accent
     } else if resp.hovered() {
         t.text
@@ -2368,7 +2369,7 @@ fn toolbar(
         ui,
         t,
         ph::X,
-        false,
+        None,
         "Close Inspector",
         &tip_with_key(sh, "Close Inspector", CommandId::ToggleInspector),
     )
@@ -2380,7 +2381,7 @@ fn toolbar(
         InspectorDock::Right => (ph::ROWS, "Dock at bottom"),
         InspectorDock::Bottom => (ph::COLUMNS, "Dock at side"),
     };
-    if tool_button(ui, t, dock_glyph, false, dock_tip).clicked() {
+    if tool_button(ui, t, dock_glyph, None, dock_tip).clicked() {
         sh.run(CommandId::ToggleInspectorDock);
     }
     let collection = crate::fs::starred::is_virtual(path);
@@ -2421,13 +2422,7 @@ fn toolbar(
     separator(ui, t);
     // Keep image tools and file actions reachable in narrow inspectors.
     if image && rect.width() < 540.0 {
-        let response = tool_button(
-            ui,
-            t,
-            ph::MAGNIFYING_GLASS_PLUS,
-            false,
-            "Image view options",
-        );
+        let response = tool_button(ui, t, ph::MAGNIFYING_GLASS_PLUS, None, "Image view options");
         menu::popup(egui::Popup::menu(&response), |ui| {
             if ui.add(Row::new("", "Fit to panel")).clicked() {
                 state.fit = true;
@@ -2468,7 +2463,7 @@ fn toolbar(
             state.pan = Vec2::ZERO;
         }
         let pct = format!("{:.0}%", state.zoom.max(0.0) * 100.0);
-        let z = tool_text_button(ui, t, &pct, false, "Zoom (mouse wheel). Click to fit");
+        let z = tool_text_button(ui, t, &pct, None, "Zoom (mouse wheel). Click to fit");
         if z.clicked() {
             state.fit = true;
             state.pan = Vec2::ZERO;
@@ -2573,7 +2568,7 @@ fn toolbar(
             ui,
             t,
             ph::ARROW_SQUARE_OUT,
-            false,
+            None,
             if web.is_some() {
                 "Open in browser"
             } else {

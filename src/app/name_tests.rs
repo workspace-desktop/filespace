@@ -29,8 +29,8 @@ impl Window {
     }
 
     /// Notes what can be clicked, changed or typed into, and has no name that a screen reader could say, or one with the
-    /// keys in it. Returns the others: "role: name, description", with "on" for those that are pressed, and "off" for
-    /// those that are switched off.
+    /// keys in it. Returns the others: "role: name, description", with "pressed" or "not pressed" for buttons that stay
+    /// pressed, and "off" for what is switched off.
     fn look(&mut self, place: &str) -> Vec<String> {
         // (what just opened isn't there at once)
         self.frame();
@@ -96,8 +96,10 @@ fn spoken(node: &Node) -> String {
     if let Some(more) = node.description() {
         said += &format!(", {more}");
     }
-    if node.role() == Role::Button && node.toggled() == Some(Toggled::True) {
-        said += ", on";
+    match node.toggled() {
+        Some(Toggled::True) if node.role() == Role::Button => said += ", pressed",
+        Some(Toggled::False) if node.role() == Role::Button => said += ", not pressed",
+        _ => {}
     }
     if node.is_disabled() {
         said += ", off";
@@ -133,6 +135,9 @@ fn everything_has_a_name() {
     fs::write(dir.join("inside/more.txt"), "x").unwrap();
     fs::write(dir.join("notes.md"), "# x\n").unwrap();
     fs::write(dir.join("plain.txt"), "x\n").unwrap();
+    // (there is a field to search in it from twelve on)
+    let songs = (1..=12).map(|song| format!("{song}.mp3\n"));
+    fs::write(dir.join("songs.m3u"), songs.collect::<String>()).unwrap();
     let picture = dir.join("picture.png");
     image::RgbaImage::new(8, 8).save(picture).unwrap();
     let ctx = egui::Context::default();
@@ -145,12 +150,15 @@ fn everything_has_a_name() {
     // (and the desktop decides which buttons a window has)
     app.theme.window_buttons_right = vec!["close".into()];
     app.mounts_refreshed = Some(Instant::now() + Duration::from_secs(3600));
-    let start = Instant::now();
-    while app.ws.tab().listing.entries.len() != 4 {
-        assert!(start.elapsed() < Duration::from_secs(60));
-        std::thread::sleep(Duration::from_millis(5));
-        app.process_events();
-    }
+    let wait_for_files = |app: &mut FilespaceApp| {
+        let start = Instant::now();
+        while app.ws.tab().listing.entries.len() != 5 {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+            app.process_events();
+        }
+    };
+    wait_for_files(&mut app);
     let mut window = Window {
         ctx: ctx.clone(),
         app,
@@ -195,10 +203,7 @@ fn everything_has_a_name() {
     let said = window.look("narrow");
     has(&said, &["Button: More folders"]);
     // (in the sidebar, and in the path, where it is only an icon now)
-    assert_eq!(
-        said.iter().filter(|said| *said == "Button: Home").count(),
-        2
-    );
+    has(&said, &["Button: Home, not pressed", "Button: Home"]);
     window.width = 1300.;
 
     let tab = window.app.ws.tab().id;
@@ -215,9 +220,10 @@ fn everything_has_a_name() {
 
     window.app.cfg.show_inspector = true;
     for (name, inside) in [
-        ("notes.md", "Button: Formatted Markdown, on"),
+        ("notes.md", "Button: Formatted Markdown, pressed"),
         ("plain.txt", "Document: Text"),
         ("picture.png", "Image: Preview"),
+        ("songs.m3u", "TextInput: Search entries"),
         ("inside", "Button: more.txt"),
     ] {
         let path = dir.join(name);
@@ -232,18 +238,26 @@ fn everything_has_a_name() {
     }
     window.app.cfg.show_inspector = false;
     window.app.ws.tab_mut().query.show_folders = false;
+    // (one that fails is shown until it is dismissed)
     window.app.ops.submit(crate::fs::ops::OpRequest::Copy {
-        sources: vec![dir.join("notes.md")],
+        sources: vec![dir.join("missing")],
         dest_dir: dir.join("inside"),
     });
     let said = window.look("a file operation");
-    has(&said, &["Button: Hide folders, on", "Button: Hide files"]);
+    has(
+        &said,
+        &[
+            "Button: Hide folders, pressed",
+            "Button: Hide files, not pressed",
+        ],
+    );
     let cards = ["Button: Cancel, Cop", "Button: Dismiss, Cop"];
     let is_card = |said: &String| cards.iter().any(|card| said.starts_with(card));
     assert!(said.iter().any(is_card), "no card: {said:#?}");
     window.app.ws.tab_mut().query.show_folders = true;
 
     window.app.run(&ctx, CommandId::NewTab);
+    wait_for_files(&mut window.app);
     has(&window.look("tabs"), &["Button: Close tab, folder"]);
     let path = dir.display().to_string();
     window.app.ws.tab_mut().location_edit = Some((path, true));
@@ -251,12 +265,17 @@ fn everything_has_a_name() {
     window.app.ws.tab_mut().location_edit = None;
     for (command, inside) in [
         (CommandId::CommandPalette, "TextInput: Run a command"),
+        // (the files that it is for aren't selected)
+        (
+            CommandId::CommandPalette,
+            "Button: Convert / Compress…, Select regular audio or video files, not pressed, off",
+        ),
         (CommandId::GoTo, "Button: Parent folder"),
         (
             CommandId::SearchTabs,
-            "Button: folder, Panel 1, ~/one/two with a long name/three with a long name/folder, on",
+            "Button: folder, Panel 1, ~/one/two with a long name/three with a long name/folder, pressed",
         ),
-        (CommandId::NewFromTemplate, "Button: Empty File, on"),
+        (CommandId::NewFromTemplate, "Button: Empty File, pressed"),
         (CommandId::NewFolder, "TextInput: Name"),
         (CommandId::Compress, "ComboBox: Format"),
         (CommandId::Rename, "TextInput: New name"),
