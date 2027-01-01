@@ -67,8 +67,8 @@ pub const BEST_MATCH_FIRST: &str = "The best match comes first while the filter 
 ///   lowercase extension; sorted by count (descending), then key.
 /// - `n_dirs` / `n_files` count every item passing all filters (including items inside
 ///   collapsed groups).
-/// - Groups whose label is in `tab.collapsed_groups` keep their header with the full
-///   count, but their items are omitted from `order` (so `start` may equal the next
+/// - In the Details view, groups whose label is in `tab.collapsed_groups` keep their header with
+///   the full count, but their items are omitted from `order` (so `start` may equal the next
 ///   group's `start`).
 pub fn compute_visible(
     tab: &Tab,
@@ -230,7 +230,7 @@ pub fn compute_visible(
                 end += 1;
             }
             let label = labels[group_order[g]].1.clone();
-            let collapsed = tab.collapsed_groups.contains(&label);
+            let collapsed = is_collapsed(tab, &label);
             groups.push((label, order.len(), end - k));
             if !collapsed {
                 order.extend(items[k..end].iter().map(|it| it.idx));
@@ -327,6 +327,15 @@ pub fn tree_rows(
     };
     ctx.level(&tab.location, &tab.listing.entries, 0);
     ctx.out
+}
+
+/// Only in the Details view and with Expand: nobody could open a group that is collapsed without its heading.
+pub fn can_collapse(tab: &Tab) -> bool {
+    tab.query.flatten || tab.prefs.mode == ViewMode::Details
+}
+
+pub fn is_collapsed(tab: &Tab, group: &str) -> bool {
+    can_collapse(tab) && tab.collapsed_groups.contains(group)
 }
 
 /// Whether Expand has found this in a folder below. (What is starred or recent has a whole path there.)
@@ -1270,6 +1279,16 @@ mod tests {
         );
         assert_eq!(names(&t, &v), vec!["d", "a.txt", "README"]);
         assert_eq!(v.n_files, 4);
+        // The other views have no headings, and with Expand they all look like this one.
+        for mode in [ViewMode::Grid, ViewMode::List, ViewMode::Columns] {
+            t.prefs.mode = mode;
+            let all = ["d", "b.png", "c.png", "a.txt", "README"];
+            for (flatten, shown) in [(false, &all[..]), (true, &["d", "a.txt", "README"])] {
+                t.query.flatten = flatten;
+                let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
+                assert_eq!(names(&t, &v), shown, "{mode:?} {flatten}");
+            }
+        }
     }
 
     #[test]

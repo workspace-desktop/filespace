@@ -25,6 +25,8 @@ All notable changes to this project are documented here. The format follows
 - "Sort by" works in a folder with free placement while a filter is on, and so do the headings with
   Expand. Without the filter, the icons are back where they were put. Recent, Starred, the trash and
   very large folders follow "Sort by" as well if free placement is the usual view.
+- Groups that are collapsed in the Details view no longer hide their files in the other views, which
+  have no headings to open them again.
 - Large videos play smoothly in the Inspector, such as 4K with 60 pictures per second. Options →
   Layout → "Decode videos on the graphics card" takes the work off the processor. It is off at
   first, as some drivers show broken pictures.
