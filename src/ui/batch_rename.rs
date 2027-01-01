@@ -17,7 +17,7 @@ use crate::ui::dialogs::no_lone_word_in;
 use crate::ui::goto::display_path;
 use crate::ui::menu;
 use crate::ui::palette;
-use crate::ui::tips::{Tip, name_all, tell_apart};
+use crate::ui::tips::{Tip, name_all, one_line, tell_apart};
 use crate::ui::{Shared, Theme};
 use egui::{Id, Key, RichText, vec2};
 use egui_phosphor::regular as ph;
@@ -1084,10 +1084,9 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                 edit = Some(format!("rowreset{i}"));
                             }
                             if let Some(e) = &err {
-                                ui.add(
-                                    egui::Label::new(RichText::new(e).small().color(theme.error))
-                                        .truncate(),
-                                );
+                                ui.add(one_line(egui::Label::new(
+                                    RichText::new(e).small().color(theme.error),
+                                )));
                             } else if state.manual[i].is_some() {
                                 ui.label(RichText::new("edited").small().color(theme.text_dim));
                             }

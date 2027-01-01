@@ -195,38 +195,63 @@ pub fn beside_icon(ui: &egui::Ui, text: &str) -> String {
 
 fn keep_what_fits(ctx: &egui::Context, text: &str, font: &egui::FontId, room: f32) -> String {
     // (the edges of letters are rounded)
-    keep_last_words(text, |words| width_of(ctx, words, font) + 2.0 <= room)
+    let has_room = |part: &str| width_of(ctx, part, font) + 2.0 <= room;
+    keep_last_words(text, |line, words| {
+        // With everything after the space before them, they go to the next line as a whole.
+        let from = line[..words.start].rfind(' ').map_or(0, |at| at + 1);
+        has_room(&line[from..words.end])
+            || has_room(&line[words.clone()]) && stays_whole(ctx, line, words, font, room)
+    })
+}
+
+/// Whether these words of `line` are on one line if they are kept together. Where there is no other space, a line ends at
+/// some punctuation instead, and that can be in them, such as the dot in the name of a file.
+fn stays_whole(
+    ctx: &egui::Context,
+    line: &str,
+    words: std::ops::Range<usize>,
+    font: &egui::FontId,
+    room: f32,
+) -> bool {
+    let kept = join(line, &words);
+    let job = LayoutJob::simple(kept, font.clone(), egui::Color32::WHITE, room);
+    let drawn = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+    let rows = drawn.rows.iter().enumerate();
+    let mut rows = rows.flat_map(|(n, row)| row.glyphs.iter().map(move |_| n));
+    let [first, count] = [&line[..words.start], &line[words]].map(|part| part.chars().count());
+    let first_row = rows.nth(first);
+    first_row.is_some() && rows.nth(count - 2) == first_row
 }
 
 fn width_of(ctx: &egui::Context, text: &str, font: &egui::FontId) -> f32 {
     ctx.fonts_mut(|fonts| text.chars().map(|c| fonts.glyph_width(font, c)).sum())
 }
 
-fn keep_last_words(text: &str, fit: impl Fn(&str) -> bool) -> String {
+/// `line` with spaces that don't break in these words.
+fn join(line: &str, words: &std::ops::Range<usize>) -> String {
+    let joined = line[words.clone()].replace(' ', "\u{a0}");
+    [&line[..words.start], &joined, &line[words.end..]].concat()
+}
+
+fn keep_last_words(text: &str, fit: impl Fn(&str, std::ops::Range<usize>) -> bool) -> String {
     let mut kept = String::with_capacity(text.len() + 4);
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
             kept.push('\n');
         }
-        match last_two_words(line).filter(|words| fit(&line[words.clone()])) {
-            Some(words) => {
-                kept.push_str(&line[..words.start]);
-                let joined = line[words.clone()].chars();
-                // (a no-break space)
-                kept.extend(joined.map(|c| if c == ' ' { '\u{a0}' } else { c }));
-                kept.push_str(&line[words.end..]);
-            }
+        match last_two_words(line).filter(|words| fit(line, words.clone())) {
+            Some(words) => kept.push_str(&join(line, &words)),
             None => kept.push_str(line),
         }
     }
     kept
 }
 
-/// Where the last two words of `line` are, if they aren't too long. An icon isn't a word.
+/// Where the last two words of `line` are, if they aren't too long. An icon isn't a word, and neither is a dot between two.
 fn last_two_words(line: &str) -> Option<std::ops::Range<usize>> {
     let end = line.trim_end_matches(' ').len();
     let last = line[..end].rfind(' ')? + 1;
-    let before = line[..last].trim_end_matches(' ');
+    let before = line[..last].trim_end_matches([' ', '·']);
     // (a line can also end after these)
     let start = before.rfind([' ', '/', '-']).map_or(0, |at| at + 1);
     let fits = line[start..end].chars().count() <= 24;
@@ -1105,6 +1130,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                         .count();
                     format!("{} files, {} folders", ok.len() - dirs, dirs)
                 };
+                let sub = no_lone_word_in(ui, &sub, egui::TextStyle::Small);
                 ui.label(RichText::new(sub).small().color(theme.text_dim));
             });
         });
@@ -2145,7 +2171,7 @@ mod tests {
     use super::*;
 
     fn together(text: &str) -> String {
-        keep_last_words(text, |_| true)
+        keep_last_words(text, |_, _| true)
     }
 
     #[test]
@@ -2160,6 +2186,8 @@ mod tests {
             ("\u{e270}  Appearance", "\u{e270}  Appearance"),
             ("\u{e270}  Cache & more", "\u{e270}  Cache &\u{a0}more"),
             ("one two  (three)", "one two\u{a0}\u{a0}(three)"),
+            // (and neither is a dot)
+            ("a short text · here", "a short text\u{a0}·\u{a0}here"),
             (
                 "Show bookmarks/places/drives first",
                 "Show bookmarks/places/drives\u{a0}first",
@@ -2185,6 +2213,38 @@ mod tests {
             let mut output = ctx.run_ui(Default::default(), |_| shown = no_lone_word(&ctx, name));
             output.textures_delta.clear();
             assert_eq!(shown, kept, "{size}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_file_is_not_cut_at_its_dot() {
+        for size in [13., 26.] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| {
+                let body = egui::FontId::proportional(size);
+                style.text_styles.insert(egui::TextStyle::Body, body);
+            });
+            let is_bad = |text: &str| {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_max_width(ui.spacing().tooltip_width);
+                    ui.label(text);
+                });
+                output.textures_delta.clear();
+                !bad_last_lines(&output.shapes).is_empty()
+            };
+            let mut apart = 0;
+            for count in 5..110 {
+                let folder: String = "projects/pictures/".chars().cycle().take(count).collect();
+                let path = format!("/home/somebody/{folder}/Financial Report.pdf");
+                let mut shown = String::new();
+                let mut output =
+                    ctx.run_ui(Default::default(), |_| shown = no_lone_word(&ctx, &path));
+                output.textures_delta.clear();
+                // (only left as it is where it would be cut otherwise)
+                assert_eq!(is_bad(&together(&path)), shown == path, "{size} {count}");
+                apart += usize::from(shown == path);
+            }
+            assert!((1..30).contains(&apart), "{size}: {apart}");
         }
     }
 

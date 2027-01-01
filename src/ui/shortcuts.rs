@@ -7,7 +7,7 @@ use crate::ui::options::{Category, OptionsState};
 use crate::ui::palette::{
     ListRoom, chip_width, follow_keyboard, paint_chip, plain_job, search_field, take_key,
 };
-use crate::ui::tips::{Tip, with_cut};
+use crate::ui::tips::{Tip, one_line, with_cut};
 use crate::ui::{Popup, Shared, Theme, dialogs, glass};
 use egui::{
     Align2, Event, FocusDirection, Id, Key, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui,
@@ -302,7 +302,7 @@ pub fn show(ctx: &egui::Context, state: &mut State, sh: &mut Shared) -> bool {
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let hint = RichText::new("Click a shortcut to change it").small();
-                ui.add(egui::Label::new(hint.color(theme.text_dim)).truncate());
+                ui.add(one_line(egui::Label::new(hint.color(theme.text_dim))));
             });
         });
         room.measure(ui, list_height);

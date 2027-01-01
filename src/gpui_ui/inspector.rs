@@ -460,7 +460,8 @@ impl Filespace {
                     };
                     let copy = match &data.content {
                         Content::Text(doc) => doc.text.clone(),
-                        Content::Preview { text, .. } => text.clone(),
+                        // (the note at its end has a space that doesn't break)
+                        Content::Preview { text, .. } => text.replace("512\u{a0}KB", "512 KB"),
                         _ => self.preview.lines.join("\n"),
                     };
                     pane = pane.child(

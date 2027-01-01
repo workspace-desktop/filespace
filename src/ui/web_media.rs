@@ -6,7 +6,8 @@ use crate::fs::playlist::{HOST_LIMIT, Source};
 use crate::fs::web::{
     Address, Client, DOWNLOAD_LIMIT, Fetched, REDIRECT_LIMIT, Stop, WebAccess, keeps_redirecting,
 };
-use crate::ui::{Shared, Theme, dialogs, tips::Tip};
+use crate::ui::tips::{Tip, one_line};
+use crate::ui::{Shared, Theme, dialogs};
 use egui::{Rect, RichText, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::HashSet;
@@ -365,7 +366,9 @@ impl WebState {
         let accent = sh.theme.accent;
         card(ui, sh.theme, rect, &title, &text, |ui| {
             if let Some(address) = address {
-                ui.add(egui::Label::new(RichText::new(address.as_str()).small().weak()).truncate());
+                ui.add(one_line(egui::Label::new(
+                    RichText::new(address.as_str()).small().weak(),
+                )));
             }
             if !off && let Some(names) = every_server(hosts) {
                 ui.label(RichText::new(names).small().color(sh.theme.text));
@@ -463,7 +466,9 @@ pub fn pictures_bar(ui: &mut egui::Ui, t: &Theme, count: usize, hosts: &[String]
                     .clicked();
                 let left = egui::Layout::left_to_right(egui::Align::Center);
                 ui.with_layout(left, |ui| {
-                    ui.add(egui::Label::new(RichText::new(text).color(t.text)).truncate());
+                    ui.add(one_line(egui::Label::new(
+                        RichText::new(text).color(t.text),
+                    )));
                 });
             });
             // All of them in full: pressing the button agrees to every one.
