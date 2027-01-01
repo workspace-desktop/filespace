@@ -167,7 +167,7 @@ pub struct ListKeys {
     /// Tab was pressed (no modifiers).
     pub tab: bool,
     pub escape: bool,
-    /// The highlighted row changed (scroll it into view).
+    /// A key for the highlighted row was used (scroll it into view). It can still be the same one, such as the only one.
     pub moved: bool,
 }
 
@@ -175,8 +175,8 @@ pub struct ListKeys {
 /// Enter/Tab/Escape are reported. All of these keys are consumed.
 pub fn list_keys(ctx: &egui::Context, selected: &mut usize, len: usize) -> ListKeys {
     let mut out = ListKeys::default();
-    let before = *selected;
     for _ in take_key(ctx, Key::ArrowUp) {
+        out.moved = true;
         if len > 0 {
             *selected = if *selected == 0 || *selected >= len {
                 len - 1
@@ -186,6 +186,7 @@ pub fn list_keys(ctx: &egui::Context, selected: &mut usize, len: usize) -> ListK
         }
     }
     for _ in take_key(ctx, Key::ArrowDown) {
+        out.moved = true;
         if len > 0 {
             *selected = if *selected + 1 >= len {
                 0
@@ -195,23 +196,28 @@ pub fn list_keys(ctx: &egui::Context, selected: &mut usize, len: usize) -> ListK
         }
     }
     for _ in take_key(ctx, Key::PageUp) {
+        out.moved = true;
         *selected = selected.saturating_sub(PAGE_ROWS);
     }
     for _ in take_key(ctx, Key::PageDown) {
+        out.moved = true;
         if len > 0 {
             *selected = (*selected + PAGE_ROWS).min(len - 1);
         }
     }
     if !take_key(ctx, Key::Home).is_empty() {
+        out.moved = true;
         *selected = 0;
     }
-    if !take_key(ctx, Key::End).is_empty() && len > 0 {
-        *selected = len - 1;
+    if !take_key(ctx, Key::End).is_empty() {
+        out.moved = true;
+        if len > 0 {
+            *selected = len - 1;
+        }
     }
     if len > 0 && *selected >= len {
         *selected = len - 1;
     }
-    out.moved = *selected != before;
     out.accept = take_key(ctx, Key::Enter).into_iter().next();
     out.tab = take_key(ctx, Key::Tab).into_iter().any(|m| !m.any());
     out.escape = !take_key(ctx, Key::Escape).is_empty();
@@ -404,6 +410,14 @@ fn say_row(ui: &Ui, row: &Response, moved: bool) {
     let at = row.id.accesskit_id();
     ui.ctx()
         .accesskit_node_builder(field, |node| node.set_active_descendant(at));
+}
+
+/// Takes back what `say_row` has said in this frame, for a row that Enter wouldn't open.
+pub fn unsay_row(ui: &Ui) {
+    if let Some(field) = ui.memory(|memory| memory.focused()) {
+        ui.ctx()
+            .accesskit_node_builder(field, |node| node.clear_active_descendant());
+    }
 }
 
 /// Dim section header ("Bookmarks", "Places"…) inside a list.
@@ -976,7 +990,9 @@ pub(super) mod smoke {
     use std::path::PathBuf;
 
     pub(in crate::ui) struct Env {
-        ctx: egui::Context,
+        pub(in crate::ui) ctx: egui::Context,
+        /// The name of the row that screen readers were told about, if `ctx` has accessibility on.
+        pub(in crate::ui) said: Option<String>,
         cfg: Config,
         pub(in crate::ui) user: UserData,
         theme: Theme,
@@ -997,6 +1013,7 @@ pub(super) mod smoke {
                 dirs: DirService::new(ctx.clone()),
                 assets: AssetCache::new(ctx.clone(), 16),
                 ctx,
+                said: None,
                 cfg: Config::default(),
                 user: UserData::default(),
                 theme: Theme::filespace_dark(),
@@ -1025,6 +1042,7 @@ pub(super) mod smoke {
             let mut out = None;
             let Env {
                 ctx,
+                said,
                 cfg,
                 user,
                 theme,
@@ -1037,7 +1055,7 @@ pub(super) mod smoke {
                 places,
             } = self;
             let c = ctx.clone();
-            c.run_ui(input, |ui| {
+            let mut output = c.run_ui(input, |ui| {
                 let mut sh = Shared {
                     cfg,
                     user,
@@ -1053,8 +1071,17 @@ pub(super) mod smoke {
                     focused_panel: ws.focused,
                 };
                 out = Some(f(ui.ctx(), &mut sh, ws));
-            })
-            .drop_without_applying_deltas();
+            });
+            *said = output
+                .platform_output
+                .accesskit_update
+                .take()
+                .and_then(|tree| {
+                    let node = |at| tree.nodes.iter().find(|(id, _)| *id == at).map(|(_, n)| n);
+                    let row = node(node(tree.focus)?.active_descendant()?)?;
+                    row.label().map(str::to_owned)
+                });
+            output.drop_without_applying_deltas();
             out.unwrap()
         }
     }
@@ -1085,9 +1112,10 @@ pub(super) mod smoke {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
+                let moved = palette::list_keys(ui.ctx(), &mut 0, row.iter().len()).moved;
                 palette::search_field(ui, &theme, field, &mut typed, "Find", opens);
                 if let Some(name) = row {
-                    palette::list_row(ui, &theme, (name, name), true, 24.0, false);
+                    palette::list_row(ui, &theme, (name, name), true, 24.0, moved);
                 }
             });
             let tree = output.platform_output.accesskit_update.take().unwrap();
@@ -1101,6 +1129,11 @@ pub(super) mod smoke {
         assert_eq!(said(vec![text("x")], false, None), None);
         assert_eq!(said(vec![], false, None), None);
         assert_eq!(said(vec![], false, Some("late")).unwrap(), "late");
+        // the only row there is
+        assert_eq!(said(vec![], true, Some("only")), None);
+        assert_eq!(said(vec![], false, Some("only")), None);
+        let down = vec![key(Key::ArrowDown, Modifiers::NONE)];
+        assert_eq!(said(down, false, Some("only")).unwrap(), "only");
     }
 
     fn tmp(name: &str) -> PathBuf {

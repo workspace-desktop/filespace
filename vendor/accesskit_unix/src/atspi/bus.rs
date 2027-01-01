@@ -79,6 +79,13 @@ impl Bus {
         Ok(bus)
     }
 
+    pub(crate) fn forget_adapter(&self, id: usize) {
+        self.gone
+            .lock()
+            .unwrap()
+            .retain(|(adapter, _)| *adapter != id);
+    }
+
     fn unique_name(&self) -> &OwnedUniqueName {
         self.conn.unique_name().unwrap()
     }
