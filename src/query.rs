@@ -17,8 +17,9 @@ use std::time::SystemTime;
 const PAR_THRESHOLD: usize = 8_000;
 
 /// Whether the files that match the filter best come first, instead of the order of their names.
+/// (The tree keeps that order, so that files stay below their folder.)
 pub fn best_match_first(tab: &Tab) -> bool {
-    tab.prefs.sort.key == SortKey::Name && !tab.query.text.trim().is_empty()
+    tab.prefs.sort.key == SortKey::Name && !tab.query.text.trim().is_empty() && !tab.tree_active()
 }
 
 /// The order after a click on the heading of `key`. That turns it around if the files are in this order already.
@@ -983,6 +984,24 @@ mod tests {
         t.prefs.mode = ViewMode::Grid;
         t.prefs.free_placement = true;
         assert!(!ascending(&t, SortKey::Name));
+    }
+
+    /// The tree isn't sorted by how well a file matches.
+    #[test]
+    fn a_click_turns_the_filtered_tree_around() {
+        let mut t = tab_with(vec![file("ba", 0), file("a", 0), file("ab", 0)]);
+        t.prefs.mode = ViewMode::Tree;
+        t.query.text = "a".into();
+        let shown = |t: &Tab| {
+            let (cfg, store) = (Config::default(), Arrangements::default());
+            let rows = tree_rows(t, &cfg, &no_stats, &store);
+            rows.into_iter().map(|(_, e)| e.name).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&t), ["a", "ab", "ba"]);
+        t.prefs.sort = sorted_by(&t, SortKey::Name);
+        assert_eq!(shown(&t), ["ba", "ab", "a"]);
+        t.query.flatten = true;
+        assert!(best_match_first(&t));
     }
 
     /// Without a filter, the icons are where they were put.
