@@ -3,6 +3,7 @@
 use crate::fs::ops::{Conflict, ConflictChoice, JobId, JobState, JobStatus, OpService};
 use crate::ui::Theme;
 use crate::ui::palette::answered;
+use crate::ui::tips::Tip;
 use egui::{Color32, Id, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use egui_phosphor::regular as ph;
 use std::path::Path;
@@ -143,7 +144,8 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                             .frame(false)
                             .min_size(vec2(close_w, 18.0)),
                     )
-                    .on_hover_text(tip);
+                    .tip(tip)
+                    .described(&j.title);
                 if b.clicked() {
                     actions.push(if finished {
                         CardAction::Dismiss(j.id)
@@ -248,14 +250,15 @@ fn state_icon(ui: &mut egui::Ui, s: &JobState, t: &Theme) {
             ui.add(egui::Spinner::new().size(size - 2.0).color(t.accent));
         }
         _ => {
-            let (glyph, color) = match s {
-                JobState::AwaitingDecision(_) => (ph::WARNING, t.warning),
-                JobState::Completed => (ph::CHECK_CIRCLE, t.success),
-                JobState::Partial => (ph::WARNING_CIRCLE, t.warning),
-                JobState::Failed(_) => (ph::X_CIRCLE, t.error),
-                _ => (ph::PROHIBIT, t.text_dim),
+            let (glyph, color, name) = match s {
+                JobState::AwaitingDecision(_) => (ph::WARNING, t.warning, "Waiting for an answer"),
+                JobState::Completed => (ph::CHECK_CIRCLE, t.success, "Done"),
+                JobState::Partial => (ph::WARNING_CIRCLE, t.warning, "Partly done"),
+                JobState::Failed(_) => (ph::X_CIRCLE, t.error, "Failed"),
+                _ => (ph::PROHIBIT, t.text_dim, "Canceled"),
             };
-            ui.label(RichText::new(glyph).size(size).color(color));
+            let icon = ui.label(RichText::new(glyph).size(size).color(color));
+            icon.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, name));
         }
     }
 }

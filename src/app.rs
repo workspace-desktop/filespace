@@ -3968,6 +3968,10 @@ fn key_matches(name: &str, key: egui::Key) -> bool {
 }
 
 #[cfg(test)]
+#[path = "app/name_tests.rs"]
+mod name_tests;
+
+#[cfg(test)]
 #[path = "app/refresh_tests.rs"]
 mod refresh_tests;
 #[cfg(test)]

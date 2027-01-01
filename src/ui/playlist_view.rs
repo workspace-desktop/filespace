@@ -127,7 +127,7 @@ impl ListView {
                     let search = egui::TextEdit::singleline(&mut self.filter)
                         .hint_text(hint)
                         .desired_width(f32::INFINITY);
-                    if ui.add(search).changed() {
+                    if ui.add(search).named("Search entries").changed() {
                         self.search();
                     }
                 }

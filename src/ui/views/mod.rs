@@ -1843,7 +1843,7 @@ fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, f
             },
         )
         .inner;
-    let resp = out.response.response;
+    let resp = out.response.response.named("New name");
     if waits {
         return;
     }
