@@ -215,9 +215,10 @@ pub fn return_keys(raw: &mut egui::RawInput) {
     }
 }
 
-/// Lets go of each key under the name that it was pressed with. Call from `App::raw_input_hook`.
+/// Repeats each key, and lets go of it, under the name that it was pressed with. Call from `App::raw_input_hook`.
 ///
-/// If Shift is let go before it, "?" ends as "/". For egui, "?" would be held from then on, and the next one a repeat.
+/// If Shift is let go before it, "?" goes on and ends as "/". For egui, that would be another key, "?" would be held from
+/// then on, and the next one a repeat.
 pub fn pair_keys(ctx: &egui::Context, raw: &mut egui::RawInput) {
     let id = egui::Id::new("the names of the keys that are down");
     let mut names: HashMap<Key, Key> = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
@@ -229,7 +230,7 @@ pub fn pair_keys(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 pressed,
                 ..
             } => match pressed {
-                true => drop(names.insert(*place, *key)),
+                true => *key = *names.entry(*place).or_insert(*key),
                 false => *key = names.remove(place).unwrap_or(*key),
             },
             Event::WindowFocused(false) => names.clear(),

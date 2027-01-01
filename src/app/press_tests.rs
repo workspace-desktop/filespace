@@ -596,8 +596,10 @@ fn shift_can_be_let_go_before_the_key() {
         // (held, it does nothing)
         screen.frame(event(Key::Questionmark, true, both));
         screen.app.popup = None;
-        screen.frame(event(Key::Questionmark, true, both));
-        assert!(screen.app.popup.is_none());
+        for (key, modifiers) in [(Key::Questionmark, both), (key, modifiers)] {
+            screen.frame(event(key, true, modifiers));
+            assert!(screen.app.popup.is_none());
+        }
         screen.frame(event(key, false, modifiers));
         (0..3).for_each(|_| drop(screen.frame(vec![])));
         assert!(screen.ctx.input(|i| i.keys_down.is_empty()));
