@@ -1810,9 +1810,8 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
             }
         });
         if let Some(k) = picked {
-            tab.prefs.free_placement = false;
-            tab.prefs.sort.key = k;
-            tab.prefs.sort.ascending = k.starts_ascending();
+            let ascending = k.starts_ascending();
+            crate::query::sort_by(tab, crate::model::SortSpec { key: k, ascending });
             if k == SortKey::Manual {
                 tab.prefs.group = GroupBy::None;
             }

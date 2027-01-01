@@ -19,7 +19,12 @@ const PAR_THRESHOLD: usize = 8_000;
 /// Whether the files that match the filter best come first, instead of the order of their names.
 /// (The tree keeps that order, so that files stay below their folder.)
 pub fn best_match_first(tab: &Tab) -> bool {
-    tab.prefs.sort.key == SortKey::Name && !tab.query.text.trim().is_empty() && !tab.tree_active()
+    matches_first(tab, tab.prefs.sort.key)
+}
+
+/// The same, if the files were sorted by `key`.
+pub fn matches_first(tab: &Tab, key: SortKey) -> bool {
+    key == SortKey::Name && !tab.query.text.trim().is_empty() && !tab.tree_active()
 }
 
 /// The order after a click on the heading of `key`. That turns it around if the files are in this order already.
@@ -33,6 +38,13 @@ pub fn sorted_by(tab: &Tab, key: SortKey) -> SortSpec {
         !now.ascending
     };
     SortSpec { key, ascending }
+}
+
+/// Sort the files by what was chosen. Freely placed icons flow from then on, but they stay where they
+/// were put if they only flow because of a filter: without it, they are back there.
+pub fn sort_by(tab: &mut Tab, sort: SortSpec) {
+    tab.prefs.free_placement &= tab.free_requested() && arrangements::filtered(tab);
+    tab.prefs.sort = sort;
 }
 
 /// What people are told while the best match comes first.

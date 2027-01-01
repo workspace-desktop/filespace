@@ -2906,3 +2906,106 @@ fn a_scroll_bar_can_be_grabbed_beside_it_and_covers_no_file() {
         }
     }
 }
+
+/// Icons that were put somewhere only flow while there is a filter, whatever is chosen meanwhile.
+#[test]
+fn a_filter_keeps_where_icons_were_put() {
+    use crate::fs::canvas::{Canvas, Point};
+    let Some(profile) = own_profile("a_filter_keeps_where_icons_were_put") else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let [ab, b, bc, x] = [("ab", 3), ("b", 1), ("bc", 2), ("x", 4)].map(|(name, size)| {
+        let file = dir.join(name);
+        fs::write(&file, vec![b'x'; size]).unwrap();
+        file
+    });
+    let mut screen = Screen::new(dir.clone());
+    screen.shows(&[&ab, &b, &bc, &x]);
+    let ctx = screen.ctx.clone();
+    let mut canvas = Canvas::empty(4, 1.);
+    for (n, name) in ["x", "bc", "b", "ab"].into_iter().enumerate() {
+        let place = Point::from_cells(n as f32, 0.);
+        canvas.points.insert(name.into(), place);
+    }
+    screen.app.arrangements.set_canvas(&dir, canvas);
+    screen.app.run(&ctx, CommandId::ViewGrid);
+    screen.app.run(&ctx, CommandId::FreePlacement);
+    let placed = [&x, &bc, &b, &ab];
+    screen.shows(&placed);
+
+    let filter = |screen: &mut Screen, text: &str| {
+        let tab = screen.app.ws.tab_mut();
+        tab.query.text = text.into();
+        tab.visible_dirty = true;
+    };
+    let tab = screen.app.ws.tab().id;
+    let options = egui::Id::new(("hdr_view", tab)).with("popup");
+    // ("Sort by" is above "Group by", which has a "Size" as well)
+    let choose = |screen: &mut Screen, label: &str| {
+        egui::Popup::open_id(&ctx, options);
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        let texts = screen.frame(vec![]);
+        let at = texts.iter().filter(|(text, _)| text.ends_with(label));
+        let at = at.map(|(_, at)| *at).min_by(|a, b| a.y.total_cmp(&b.y));
+        screen.take(&click(at.unwrap_or_else(|| panic!("{texts:?}"))), 0b111);
+        egui::Popup::close_all(&ctx);
+        screen.frame(vec![]);
+    };
+    for in_options in [false, true] {
+        screen.app.ws.tab_mut().prefs.sort = Default::default();
+        filter(&mut screen, "b");
+        screen.shows(&[&b, &bc, &ab]);
+        if in_options {
+            // (nothing is to turn around while the best match comes first)
+            choose(&mut screen, "Z → A");
+            assert!(screen.app.ws.tab().prefs.sort.ascending);
+            choose(&mut screen, "Size");
+        } else {
+            screen.app.run(&ctx, CommandId::SortBySize);
+        }
+        screen.shows(&[&ab, &bc, &b]);
+        filter(&mut screen, "");
+        screen.shows(&placed);
+    }
+    // (a group can't be seen in the free placement, so that ends then, but not how they are sorted)
+    filter(&mut screen, "b");
+    screen.app.run(&ctx, CommandId::GroupByType);
+    assert_eq!(screen.app.ws.tab().prefs.sort.key, SortKey::Size);
+    filter(&mut screen, "");
+    screen.shows(&[&x, &ab, &bc, &b]);
+    // Without a filter, the icons flow from then on.
+    screen.app.run(&ctx, CommandId::GroupNone);
+    screen.app.run(&ctx, CommandId::FreePlacement);
+    screen.shows(&placed);
+    screen.app.run(&ctx, CommandId::SortByName);
+    screen.shows(&[&ab, &b, &bc, &x]);
+}
+
+/// The files in the folders below come later, but those that are there already are in the new order at once.
+#[test]
+fn expanding_a_filtered_tree_sorts_it_at_once() {
+    let Some(profile) = own_profile("expanding_a_filtered_tree_sorts_it_at_once") else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let [ab, b] = ["ab", "b"].map(|name| dir.join(name));
+    fs::write(&ab, "").unwrap();
+    fs::write(&b, "").unwrap();
+    let mut screen = Screen::new(dir);
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::ViewTree);
+    screen.app.ws.tab_mut().query.text = "b".into();
+    screen.app.ws.tab_mut().visible_dirty = true;
+    screen.shows(&[&ab, &b]);
+    for (by, order) in [("expanded", [&b, &ab]), ("tree", [&ab, &b])] {
+        screen.app.run(&ctx, CommandId::ToggleExpand);
+        screen.app.recompute_visible();
+        let shown: Vec<_> = screen.app.ws.tab().visible_paths().collect();
+        assert_eq!(shown, order, "{by}");
+    }
+}

@@ -741,7 +741,10 @@ impl FilespaceApp {
             && t.prefs.group != GroupBy::None
             && t.prefs.group != group
         {
-            t.prefs.sort = Default::default();
+            // (icons that flow because of a filter are sorted by what was chosen)
+            if t.prefs.sort.key == SortKey::Manual || t.free_active() {
+                t.prefs.sort = Default::default();
+            }
             t.prefs.free_placement = false;
         }
         t.prefs_dirty = true;
@@ -858,11 +861,9 @@ impl FilespaceApp {
     }
 
     fn toggle_sort(&mut self, key: SortKey) {
-        let sort = crate::query::sorted_by(self.ws.tab(), key);
-        self.set_view(|p| {
-            p.free_placement = false;
-            p.sort = sort;
-        });
+        let tab = self.ws.tab_mut();
+        crate::query::sort_by(tab, crate::query::sorted_by(tab, key));
+        self.set_view(|_| {});
     }
 
     fn copy_text(&mut self, ctx: &egui::Context, text: String) {
@@ -1240,6 +1241,8 @@ impl FilespaceApp {
                 if t.query.flatten {
                     t.type_in(Field::Filter);
                 }
+                // (the tree has another order, and the files below this folder take a while to come)
+                t.visible_dirty = true;
                 let id = t.id;
                 self.load_tab(id);
             }

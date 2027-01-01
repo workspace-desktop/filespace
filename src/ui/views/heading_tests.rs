@@ -27,4 +27,30 @@ fn the_arrow_shows_the_order() {
     assert_eq!(icons(&mut view, "Name"), [ph::MAGNIFYING_GLASS]);
     view.tab.prefs.sort.key = SortKey::Size;
     assert_eq!(icons(&mut view, "Size"), [ph::ARROW_DOWN]);
+    let both = [ph::ARROW_DOWN, ph::MAGNIFYING_GLASS];
+    assert_eq!(icons(&mut view, "Name"), both);
+}
+
+/// That the best match comes first is only said while it does.
+#[test]
+fn the_heading_says_that_the_best_match_comes_first() {
+    for (key, filter, said) in [
+        (SortKey::Name, "b", 1),
+        (SortKey::Name, "", 0),
+        (SortKey::Size, "b", 0),
+    ] {
+        let mut view = DropView::new(ViewMode::Details, key, false);
+        view.tab.query.text = filter.into();
+        let mut time = 1.0;
+        view.time = Some(time);
+        icons(&mut view, "Name");
+        let mut output = None;
+        for _ in 0..8 {
+            time += 0.5;
+            view.time = Some(time);
+            output = Some(view.frame(vec![]));
+        }
+        let tips = drawn(&output.unwrap(), crate::query::BEST_MATCH_FIRST);
+        assert_eq!(tips.len(), said, "{key:?} {filter}");
+    }
 }

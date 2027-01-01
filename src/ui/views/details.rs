@@ -252,7 +252,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         };
         let sort = tab.prefs.sort;
         let active = c.sort().is_some_and(|(key, _)| key == sort.key);
-        let best_first = active && crate::query::best_match_first(tab);
+        // (with the pointer on a heading, it is about what a click there would do)
+        let sorts = |(key, _)| crate::query::matches_first(tab, key);
+        let best_first = c.sort().is_some_and(sorts);
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, c.label()));
         if !sortable {
             // (a click does nothing there)
@@ -298,7 +300,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         }
         let label = painter.layout_job(plain_job(c.label(), color, &env.small, room));
         let tr = align.anchor_size(pos, label.size());
-        if best_first {
+        if active && best_first {
             resp.clone().tip(crate::query::BEST_MATCH_FIRST);
         } else {
             resp.tip_if_cut(r, &label);

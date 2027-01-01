@@ -18,7 +18,8 @@ All notable changes to this project are documented here. The format follows
   instead of the arrow for A to Z, and a click on it no longer turns the order around for later.
   "Sort By" in the right-click menu has no arrow then, and nothing chosen while icons are placed freely.
 - "Sort by" works in a folder with free placement while a filter is on, and so do the headings with
-  Expand. The files always came from A to Z there.
+  Expand. Without the filter, the icons are back where they were put. Recent, Starred, the trash and
+  very large folders follow "Sort by" as well if free placement is the usual view.
 - Large videos play smoothly in the Inspector, such as 4K with 60 pictures per second. Options →
   Layout → "Decode videos on the graphics card" takes the work off the processor. It is off at
   first, as some drivers show broken pictures.
