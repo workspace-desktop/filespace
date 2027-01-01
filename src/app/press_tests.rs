@@ -3278,9 +3278,10 @@ fn only_what_is_left_is_next_in_the_tree() {
     all_again(&mut screen);
     screen.delete(&[b1]);
     screen.wait(&|app| !app.ws.tab().deleted.is_empty());
-    at_b(&mut screen, Key::ArrowLeft);
-    screen.shows(&[a, b, c]);
+    screen.app.ws.tab_mut().tree_expanded.clear();
     screen.wait(&|app| app.ws.tab().deleted.is_empty());
+    assert!(!screen.app.ws.tab().tree_children.contains_key(b));
+    screen.shows(&[a, b, c]);
     at_b(&mut screen, Key::ArrowRight);
     screen.shows(&[a, b, b2, c]);
 
