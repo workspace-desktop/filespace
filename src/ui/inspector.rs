@@ -1719,7 +1719,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui2, |ui| {
                 ui.set_width(ui.available_width());
-                ui.checkbox(&mut show_model, "Show 3D model");
+                dialogs::check_box(ui, &mut show_model, "Show 3D model");
             });
         state.model_source = !show_model;
     }
@@ -1799,7 +1799,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     egui::Frame::NONE.inner_margin(12.).show(ui2, |ui| {
                         ui.heading(&font.family);
                         let about = format!("{} · {} glyphs", font.style, font.glyphs);
-                        let about = egui::RichText::new(dialogs::no_lone_word(&about));
+                        let about = dialogs::no_lone_word_in(ui, &about, egui::TextStyle::Body);
+                        let about = egui::RichText::new(about);
                         ui.label(about.color(sh.theme.text_dim));
                         ui.add_space(12.);
                         // (with and without the bar: a lower picture could need none, and it would come and go)
@@ -2624,10 +2625,10 @@ fn toolbar(
                     .show_tooltip_when_elided(false),
             );
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
-            resp.on_hover_text(match &web {
+            resp.on_hover_text(dialogs::no_lone_word(&match &web {
                 Some(address) => address.as_str().to_owned(),
                 None => path.display().to_string(),
-            });
+            }));
         });
     }
 }
@@ -2669,12 +2670,9 @@ fn message(ui: &mut egui::Ui, t: &Theme, rect: Rect, icon: &str, text: &str) {
         FontId::proportional(28.0),
         t.text_dim,
     );
-    let g = ui.painter().layout(
-        dialogs::no_lone_word(text),
-        FontId::proportional(13.0),
-        t.text_dim,
-        (rect.width() - 24.0).max(40.0),
-    );
+    let (font, width) = (FontId::proportional(13.0), (rect.width() - 24.0).max(40.0));
+    let text = dialogs::no_lone_word_within(ui, text, &font, width);
+    let g = ui.painter().layout(text, font, t.text_dim, width);
     ui.painter()
         .galley(pos2(c.x - g.size().x / 2.0, c.y + 8.0), g, t.text_dim);
 }
@@ -2706,7 +2704,7 @@ fn note(ui: &mut egui::Ui, t: &Theme, parts: &[String]) {
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let text = dialogs::no_lone_word(&text);
+            let text = dialogs::no_lone_word_in(ui, &text, egui::TextStyle::Small);
             ui.label(RichText::new(text).small().color(t.text_dim));
         });
 }
@@ -3085,8 +3083,7 @@ fn player_view(
         let ui = &mut controls;
         let mut keep = sh.cfg.inspector_keep_playing;
         const KEEP: &str = "Keep playing when switching files";
-        let follow = ui.checkbox(&mut keep, dialogs::no_lone_word(KEEP))
-                .called(KEEP)
+        let follow = dialogs::check_box(ui, &mut keep, KEEP)
                 .on_hover_text(dialogs::no_lone_word("While playing, start the next selected media file automatically. Pause to stop. Other files stop sound but preserve this play state."));
         if follow.changed() {
             if follow.contains_pointer() {
@@ -3210,7 +3207,8 @@ fn player_view(
                 bottom: 2,
             };
             egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-                let text = dialogs::no_lone_word(&format!("Instruments: {label}"));
+                // (as it is: people can copy it, and it is the name of a file)
+                let text = format!("Instruments: {label}");
                 let line = ui.label(RichText::new(text).small().color(t.text_dim));
                 if let Some(warning) = warning {
                     line.on_hover_text(dialogs::no_lone_word(warning));
@@ -3557,7 +3555,7 @@ fn player_view(
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(10, 2))
                 .show(ui, |ui| {
-                    let note = dialogs::no_lone_word(note);
+                    let note = dialogs::no_lone_word_in(ui, note, egui::TextStyle::Small);
                     ui.label(RichText::new(note).small().color(t.text_dim));
                 });
         }
@@ -4073,12 +4071,10 @@ fn unsupported(
         if text.is_empty() {
             continue;
         }
-        let g = ui.painter().layout(
-            dialogs::no_lone_word(&text),
-            FontId::proportional(sh.cfg.ui_font_size),
-            col,
-            (rect.width() - 24.0).max(40.0),
-        );
+        let font = FontId::proportional(sh.cfg.ui_font_size);
+        let width = (rect.width() - 24.0).max(40.0);
+        let text = dialogs::no_lone_word_within(ui, &text, &font, width);
+        let g = ui.painter().layout(text, font, col, width);
         ui.painter()
             .galley(pos2(c.x - g.size().x / 2.0, y), g.clone(), col);
         y += g.size().y + 4.0;
@@ -4836,6 +4832,50 @@ mod tests {
         assert!(picture.spinner_delay(&key, 1.16).is_zero());
         key.mode = AudioView::Spectrogram;
         assert_eq!(picture.spinner_delay(&key, 2.), Duration::from_millis(150));
+    }
+
+    /// People can copy it, and it is the name of a file.
+    #[test]
+    fn the_name_of_a_sound_font_is_shown_as_it_is() {
+        use crate::ui::media::{Player, Status};
+        let ctx = egui::Context::default();
+        let theme = Theme::filespace_dark();
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = AssetCache::with_cache(ctx.clone(), 16, None);
+        let status = Status {
+            loaded: true,
+            duration: 90.,
+            instruments: Some(("My Piano.sf2".into(), None)),
+            ..Default::default()
+        };
+        let mut playback = Playback {
+            player: Some(Player::with_test_status(status.clone())),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let mut sh = Shared {
+                cfg: &Default::default(),
+                user: &Default::default(),
+                theme: &theme,
+                dirs: &dirs,
+                clipboard: &Default::default(),
+                templates: &[],
+                mounts: &[],
+                places: &[],
+                assets: &mut assets,
+                actions: &mut Vec::new(),
+                open_popup: &mut None,
+                focused_panel: crate::workspace::PanelId(1),
+            };
+            let kind = MediaKind::Midi;
+            player_view(ui, &mut playback, &mut sh, &status, kind, None, None, None);
+        });
+        output.textures_delta.clear();
+        let is_it = |shape: &egui::Shape| match shape {
+            egui::Shape::Text(text) => text.galley.text() == "Instruments: My Piano.sf2",
+            _ => false,
+        };
+        assert!(output.shapes.iter().any(|drawn| is_it(&drawn.shape)));
     }
 
     #[test]

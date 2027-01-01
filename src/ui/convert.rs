@@ -389,7 +389,8 @@ impl Dialog {
                         let infos = match &self.result {
                             Some(Ok(v)) => v,
                             Some(Err(e)) => {
-                                ui.colored_label(theme.error, dialogs::no_lone_word(e));
+                                let e = dialogs::no_lone_word_in(ui, e, egui::TextStyle::Body);
+                                ui.colored_label(theme.error, e);
                                 return;
                             }
                             None => {
@@ -460,7 +461,8 @@ impl Dialog {
                             "Moves the original to the Trash. Undo brings it back.",
                         );
                         if let Some((_, Some(e))) = &self.validation {
-                            ui.colored_label(theme.error, dialogs::no_lone_word(e));
+                            let e = dialogs::no_lone_word_in(ui, e, egui::TextStyle::Body);
+                            ui.colored_label(theme.error, e);
                         } else {
                             valid = true;
                         }
@@ -556,7 +558,7 @@ fn header(ui: &mut Ui, theme: &Theme, paths: &[PathBuf], infos: &[MediaInfo]) {
             }
             details.push(fields.join(" · "));
         }
-        r.on_hover_text(details.join("\n"));
+        r.on_hover_text(dialogs::no_lone_word(&details.join("\n")));
     }
 }
 fn radio(ui: &mut Ui, value: &mut bool, choice: bool, label: &str) {
@@ -673,13 +675,20 @@ pub(super) fn quality_control(ui: &mut Ui, t: &Theme, s: &mut Settings, all_vide
     let video = s.video(all_video);
     section(ui, t, "Quality");
     if video.is_none() && matches!(s.audio, AudioFormat::Flac | AudioFormat::Wav) {
-        let label = RichText::new(dialogs::no_lone_word(if s.audio == AudioFormat::Flac {
+        let label = if s.audio == AudioFormat::Flac {
             "Lossless compression"
         } else {
             "Uncompressed · 16-bit PCM"
-        }));
-        ui.label(if super::panel::compact_media_controls(ui) {
-            label.small().color(t.text_dim)
+        };
+        let is_compact = super::panel::compact_media_controls(ui);
+        let style = match is_compact {
+            true => egui::TextStyle::Small,
+            false => egui::TextStyle::Body,
+        };
+        let label = RichText::new(dialogs::no_lone_word_in(ui, label, style.clone()));
+        let label = label.text_style(style);
+        ui.label(if is_compact {
+            label.color(t.text_dim)
         } else {
             label
         });

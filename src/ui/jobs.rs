@@ -2,7 +2,7 @@
 
 use crate::fs::ops::{Conflict, ConflictChoice, JobId, JobState, JobStatus, OpService};
 use crate::ui::Theme;
-use crate::ui::dialogs::no_lone_word;
+use crate::ui::dialogs::{check_box, no_lone_word, no_lone_word_in};
 use crate::ui::palette::answered;
 use crate::ui::tips::Tip;
 use egui::{Color32, Id, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
@@ -196,7 +196,7 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                     _ => {}
                 }
                 if !parts.is_empty() {
-                    let text = no_lone_word(&parts.join("  ·  "));
+                    let text = no_lone_word_in(ui, &parts.join("  ·  "), egui::TextStyle::Small);
                     ui.label(RichText::new(text).small().color(t.text_dim));
                 }
                 if !j.current.is_empty() {
@@ -211,7 +211,7 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                 let (mut summary, color) = summary(j, t);
                 // (people copy what went wrong, and there can be a path in it)
                 if !matches!(j.state, JobState::Failed(_)) {
-                    summary = no_lone_word(&summary);
+                    summary = no_lone_word_in(ui, &summary, egui::TextStyle::Small);
                 }
                 ui.add(egui::Label::new(RichText::new(summary).small().color(color)).wrap());
                 if !j.errors.is_empty() {
@@ -240,7 +240,7 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                                         )
                                         .wrap(),
                                     )
-                                    .on_hover_text(p.display().to_string());
+                                    .on_hover_text(no_lone_word(&p.display().to_string()));
                                 }
                             });
                     });
@@ -429,7 +429,8 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 .parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            let text = no_lone_word(&format!("“{name}” already exists in {dir}."));
+            let text = format!("“{name}” already exists in {dir}.");
+            let text = no_lone_word_in(ui, &text, egui::TextStyle::Body);
             ui.add(
                 egui::Label::new(RichText::new(text).color(t.text_dim))
                     .wrap()
@@ -450,8 +451,10 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
             if c.permanent {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(no_lone_word(
+                        RichText::new(no_lone_word_in(
+                            ui,
                             "The existing item can’t go to the Trash here. Overwrite deletes it permanently.",
+                            egui::TextStyle::Body,
                         ))
                         .color(t.warning),
                     )
@@ -460,7 +463,7 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 ui.add_space(8.0);
             }
             const ALL: &str = "Apply to all remaining conflicts";
-            ui.checkbox(&mut apply_all, no_lone_word(ALL)).called(ALL);
+            check_box(ui, &mut apply_all, ALL);
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
@@ -473,7 +476,7 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 if both_dirs {
                     let merge = ui.button(format!("{}  Merge", ph::FOLDER_OPEN));
                     let tip = "Combine the folders' contents";
-                    offer(merge.on_hover_text(tip), ConflictChoice::Merge);
+                    offer(merge.on_hover_text(no_lone_word(tip)), ConflictChoice::Merge);
                 }
                 let tip = if c.permanent {
                     "Delete the existing item permanently and put the incoming one in its place"
@@ -484,12 +487,12 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 offer(overwrite, ConflictChoice::Overwrite);
                 let both = ui.button("Keep Both");
                 let tip = "Give the incoming item a new name";
-                offer(both.on_hover_text(tip), ConflictChoice::KeepBoth);
+                offer(both.on_hover_text(no_lone_word(tip)), ConflictChoice::KeepBoth);
                 offer(ui.button("Skip"), ConflictChoice::Skip);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let cancel = ui.button(RichText::new("Cancel").color(t.error));
                     let tip = "Stop the whole operation";
-                    offer(cancel.on_hover_text(tip), ConflictChoice::Cancel);
+                    offer(cancel.on_hover_text(no_lone_word(tip)), ConflictChoice::Cancel);
                 });
             });
         });
@@ -611,7 +614,7 @@ mod tests {
                     card(ui, &job, &theme, 10.0, &mut vec![]);
                 });
                 output.textures_delta.clear();
-                let lone = crate::ui::dialogs::lone_words(&output.shapes);
+                let lone = crate::ui::dialogs::bad_last_lines(&output.shapes);
                 assert!(lone.is_empty(), "{size}: {lone:?}");
                 for drawn in &output.shapes {
                     if let egui::Shape::Text(text) = &drawn.shape {

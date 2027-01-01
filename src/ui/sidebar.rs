@@ -728,13 +728,18 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
 
     let ctrl = ui.input(|i| i.modifiers.command);
     let about = |ui: &mut egui::Ui| {
+        let whole = |ui: &egui::Ui, text: &str| {
+            crate::ui::dialogs::no_lone_word_in(ui, text, egui::TextStyle::Body)
+        };
         if is_cut {
-            ui.label(&label);
+            ui.label(whole(ui, &label));
         }
-        ui.label(egui::RichText::new(m.mount_point.display().to_string()).strong());
-        ui.label(format!("{}  ·  {}", m.device, m.fs_type));
+        let place = whole(ui, &m.mount_point.display().to_string());
+        ui.label(egui::RichText::new(place).strong());
+        ui.label(whole(ui, &format!("{}  ·  {}", m.device, m.fs_type)));
         if m.total > 0 {
-            ui.label(format!("{usage}  ·  {:.0}% used", frac * 100.0));
+            let usage = format!("{usage}  ·  {:.0}% used", frac * 100.0);
+            ui.label(whole(ui, &usage));
         }
     };
     let resp = match resp.is_covered() {

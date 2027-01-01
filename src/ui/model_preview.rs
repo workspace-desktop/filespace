@@ -1,7 +1,7 @@
 //! Lightweight orbit preview for bounded, geometry-only meshes.
 mod gizmo;
 
-use super::{Theme, dialogs::no_lone_word};
+use super::{Theme, dialogs};
 use cgmath::{InnerSpace, Matrix3, Quaternion, Rad, Rotation3, Vector3};
 use egui::{Color32, PointerButton, Sense, Stroke, Vec2, pos2, vec2};
 use gizmo::{Gizmo, Hit};
@@ -170,7 +170,7 @@ fn navigate(
         {
             response
                 .on_hover_cursor(hit.cursor())
-                .on_hover_text_at_pointer(hit.tooltip(state.orientation));
+                .on_hover_text_at_pointer(dialogs::no_lone_word(&hit.tooltip(state.orientation)));
         }
         (gizmo, hovered)
     })
@@ -198,25 +198,27 @@ fn show_inner(
     theme: &Theme,
 ) {
     ui.horizontal_wrapped(|ui| {
-        ui.checkbox(show_model, "Show 3D model");
+        dialogs::check_box(ui, show_model, "Show 3D model");
         if ui.button("Reset view").clicked() {
             *state = ViewState::default();
         }
         ui.checkbox(&mut state.wire, "Wireframe");
     });
     ui.label(
-        egui::RichText::new(no_lone_word(&format!(
-            "{} triangles · Geometry only",
-            model.triangles.len()
-        )))
+        egui::RichText::new(dialogs::no_lone_word_in(
+            ui,
+            &format!("{} triangles · Geometry only", model.triangles.len()),
+            egui::TextStyle::Small,
+        ))
         .small()
         .color(theme.text_dim),
     );
     if let Some(note) = &model.note {
-        let note = no_lone_word(note);
+        let note = dialogs::no_lone_word_in(ui, note, egui::TextStyle::Small);
         ui.label(egui::RichText::new(note).small().color(theme.warning));
     }
-    let how = no_lone_word("Drag to rotate · Scroll to zoom · Shift-drag to pan");
+    let how = "Drag to rotate · Scroll to zoom · Shift-drag to pan";
+    let how = dialogs::no_lone_word_in(ui, how, egui::TextStyle::Small);
     ui.label(egui::RichText::new(how).small().color(theme.text_dim));
     let rect = ui.available_rect_before_wrap();
     let overlay = navigate(ui, rect, state, show_gizmo);

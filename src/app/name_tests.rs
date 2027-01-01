@@ -32,7 +32,7 @@ impl Window {
         let draw = |ui: &mut egui::Ui| eframe::App::ui(&mut self.app, ui, &mut frame);
         let mut output = self.ctx.run_ui(input, draw);
         output.textures_delta.clear();
-        let lone = crate::ui::dialogs::lone_words(&output.shapes);
+        let lone = crate::ui::dialogs::bad_last_lines(&output.shapes);
         self.lone.extend(lone);
         let tree = output.platform_output.accesskit_update.unwrap();
         // (AccessKit panics without it)
@@ -462,7 +462,7 @@ fn no_text_ends_with_a_single_word() {
     let Some(profile) = own_profile("no_text_ends_with_a_single_word") else {
         return;
     };
-    for size in [(16., 300.), (19., 340.), (22., 240.), (26., 340.)] {
+    for size in [(16., 300.), (20., 340.), (24., 240.), (32., 160.)] {
         let mut lone = everywhere(&profile, Some(size)).lone;
         // (people copy what went wrong, so it is shown as it is)
         lone.retain(|text| !text.starts_with("Failed: "));

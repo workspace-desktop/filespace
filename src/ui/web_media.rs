@@ -6,7 +6,7 @@ use crate::fs::playlist::{HOST_LIMIT, Source};
 use crate::fs::web::{
     Address, Client, DOWNLOAD_LIMIT, Fetched, REDIRECT_LIMIT, Stop, WebAccess, keeps_redirecting,
 };
-use crate::ui::{Shared, Theme, dialogs, tips::Tip};
+use crate::ui::{Shared, Theme, dialogs};
 use egui::{Rect, RichText, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::HashSet;
@@ -372,8 +372,7 @@ impl WebState {
             }
             if gate == Gate::Ask {
                 const NEVER: &str = "Never ask again";
-                ui.checkbox(&mut self.never_ask, dialogs::no_lone_word(NEVER))
-                    .called(NEVER)
+                dialogs::check_box(ui, &mut self.never_ask, NEVER)
                     .on_hover_text(dialogs::no_lone_word(
                         "Web addresses you open connect at once from now on. Files that lead to the web still wait for you to press Play. You can change this in Options.",
                     ));
@@ -516,8 +515,9 @@ pub fn card(
             if rect.height() > 180.0 {
                 ui.label(RichText::new(ph::GLOBE).size(34.0).color(theme.accent));
             }
-            let title = dialogs::no_lone_word(title);
-            ui.label(RichText::new(title).size(16.0).color(theme.text));
+            let font = egui::FontId::proportional(16.0);
+            let title = dialogs::no_lone_word_within(ui, title, &font, ui.available_width());
+            ui.label(RichText::new(title).font(font).color(theme.text));
             let text = dialogs::even_text(ui, text, egui::TextStyle::Body, theme.text_dim);
             ui.label(text);
             controls(ui);

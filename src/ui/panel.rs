@@ -1390,7 +1390,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         let name = names.into_iter().find(|name| !name.is_empty());
         let resp = resp.named(name.unwrap_or_default());
         let resp = if sh.cfg.show_tooltips {
-            resp.on_hover_text(s.path.display().to_string())
+            resp.on_hover_text(super::dialogs::no_lone_word(&s.path.display().to_string()))
         } else {
             resp
         };
@@ -1499,11 +1499,18 @@ fn panel_menu(ui: &mut Ui, tab: &Tab, sh: &mut Shared) {
 /// How large a heading in the view options is, compared with the other text.
 const HEADING: f32 = 0.86;
 
+fn heading_font(ui: &Ui) -> FontId {
+    let font = body_font(ui);
+    FontId::new(font.size * HEADING, font.family)
+}
+
 fn section_label(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.add_space(4.0);
+    let font = heading_font(ui);
+    let text = super::dialogs::no_lone_word_within(ui, text, &font, VIEW_POPOVER_WIDTH);
     ui.label(
-        RichText::new(super::dialogs::no_lone_word(text))
-            .size(body_font(ui).size * HEADING)
+        RichText::new(text)
+            .font(font)
             .strong()
             .color(theme.text_dim),
     );
@@ -1698,11 +1705,11 @@ pub(super) fn highest_view_popover(ui: &Ui) -> f32 {
         "Remember this view",
     ];
     let font = body_font(ui);
-    let small = FontId::new(font.size * HEADING, font.family.clone());
+    let small = heading_font(ui);
     // (with a wide font, some of them have two lines)
     let height = |text: &str| {
         let color = Color32::PLACEHOLDER;
-        let text = super::dialogs::no_lone_word(text);
+        let text = super::dialogs::no_lone_word_within(ui, text, &small, VIEW_POPOVER_WIDTH);
         let text = ui
             .painter()
             .layout(text, small.clone(), color, VIEW_POPOVER_WIDTH);
@@ -2146,12 +2153,9 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
         },
     );
     if !sub.is_empty() {
-        let g = painter.layout(
-            super::dialogs::no_lone_word(&sub),
-            env.small.clone(),
-            theme.text_dim,
-            (rect.width() - 40.0).max(60.0),
-        );
+        let width = (rect.width() - 40.0).max(60.0);
+        let sub = super::dialogs::no_lone_word_within(ui, &sub, &env.small, width);
+        let g = painter.layout(sub, env.small.clone(), theme.text_dim, width);
         let mut job_pos = center + vec2(-g.size().x / 2.0, 52.0);
         job_pos.x = job_pos.x.max(rect.left() + 20.0);
         painter.galley(job_pos, g, theme.text_dim);
@@ -2746,7 +2750,11 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
         .show(ui, |ui| {
             menu::flat_rows(ui);
             if tab.visible.type_counts.is_empty() {
-                let text = super::dialogs::no_lone_word("No types in this folder");
+                let text = super::dialogs::no_lone_word_in(
+                    ui,
+                    "No types in this folder",
+                    egui::TextStyle::Body,
+                );
                 ui.label(RichText::new(text).color(theme.text_dim));
             }
             for (ext, count) in &tab.visible.type_counts {

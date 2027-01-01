@@ -161,29 +161,71 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
 }
 
 /// The text with the last two words of each line in it kept together, so that it doesn't wrap right before the last one.
-/// Not if they are long, such as the name of a file: that could leave half of the line before empty, and in a narrow
-/// place they would be cut in the middle.
+/// Not if they are long, such as the name of a file: that could leave half of the line before empty. For a tooltip, which is
+/// wide enough for them. Not for what people can copy if there is a name or a path in it, as it gets other spaces.
 pub fn no_lone_word(text: &str) -> String {
-    let lines = text.split('\n').map(|line| {
-        let Some((before, last)) = line.rsplit_once(' ') else {
-            return line.to_owned();
-        };
-        // (there are two spaces before the keys of a command)
-        let before = before.trim_end_matches(' ');
-        let space = "\u{a0}".repeat(line.len() - before.len() - last.len());
-        // (a line can also end after these)
-        let start = before.rfind([' ', '/', '-']).map_or(0, |end| end + 1);
-        match line[start..].chars().count() {
-            ..=24 => format!("{before}{space}{last}"),
-            _ => line.to_owned(),
-        }
-    });
-    lines.collect::<Vec<_>>().join("\n")
+    keep_last_words(text, |_| true)
 }
 
-/// What is drawn with a single word on the last line of a paragraph, where the word before would have fit as well.
+/// The same in a narrower place, where they stay apart if they would be cut in the middle together.
+pub fn no_lone_word_in(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> String {
+    no_lone_word_within(ui, text, &style.resolve(ui.style()), ui.available_width())
+}
+
+/// The same for a text that is painted `room` wide.
+pub fn no_lone_word_within(ui: &egui::Ui, text: &str, font: &egui::FontId, room: f32) -> String {
+    keep_last_words(text, |words| {
+        let width = |fonts: &mut egui::epaint::text::FontsView<'_>| -> f32 {
+            words.chars().map(|c| fonts.glyph_width(font, c)).sum()
+        };
+        // (the edges of letters are rounded)
+        ui.fonts_mut(width) + 2.0 <= room
+    })
+}
+
+fn keep_last_words(text: &str, fit: impl Fn(&str) -> bool) -> String {
+    let mut kept = String::with_capacity(text.len() + 4);
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            kept.push('\n');
+        }
+        match last_two_words(line).filter(|words| fit(&line[words.clone()])) {
+            Some(words) => {
+                kept.push_str(&line[..words.start]);
+                let joined = line[words.clone()].chars();
+                // (a no-break space)
+                kept.extend(joined.map(|c| if c == ' ' { '\u{a0}' } else { c }));
+                kept.push_str(&line[words.end..]);
+            }
+            None => kept.push_str(line),
+        }
+    }
+    kept
+}
+
+/// Where the last two words of `line` are, if they aren't too long. An icon isn't a word.
+fn last_two_words(line: &str) -> Option<std::ops::Range<usize>> {
+    let end = line.trim_end_matches(' ').len();
+    let last = line[..end].rfind(' ')? + 1;
+    let before = line[..last].trim_end_matches(' ');
+    // (a line can also end after these)
+    let start = before.rfind([' ', '/', '-']).map_or(0, |at| at + 1);
+    let fits = line[start..end].chars().count() <= 24;
+    (fits && before.contains(char::is_alphanumeric)).then_some(start..end)
+}
+
+/// A check box with a sentence.
+pub fn check_box(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let icon = ui.spacing().icon_width + ui.spacing().icon_spacing;
+    let shown = no_lone_word_within(ui, text, &font, ui.available_width() - icon);
+    ui.checkbox(on, shown).called(text)
+}
+
+/// What is drawn with a single word on the last line of a paragraph, where there was room for the one before as well, or
+/// with the last two words kept together and cut in the middle.
 #[cfg(test)]
-pub fn lone_words(drawn: &[egui::epaint::ClippedShape]) -> Vec<String> {
+pub fn bad_last_lines(drawn: &[egui::epaint::ClippedShape]) -> Vec<String> {
     fn texts_in<'a>(shape: &'a egui::Shape, to: &mut Vec<&'a egui::Galley>) {
         match shape {
             egui::Shape::Text(text) => to.push(&text.galley),
@@ -191,23 +233,37 @@ pub fn lone_words(drawn: &[egui::epaint::ClippedShape]) -> Vec<String> {
             _ => {}
         }
     }
-    let is_lone = |text: &&egui::Galley| {
-        text.rows.windows(2).enumerate().any(|(i, rows)| {
-            let is_last = rows[1].ends_with_newline || i + 2 == text.rows.len();
-            let [before, last] = [rows[0].text(), rows[1].text()];
-            // (otherwise it is a new paragraph, or the line ends within a word)
-            let wraps = !rows[0].ends_with_newline && before.ends_with(' ');
-            let word = before.split_whitespace().next_back().unwrap_or_default();
-            let fits = word.chars().count() + 1 + last.trim().chars().count() <= 24;
-            is_last && wraps && fits && last.split_whitespace().count() == 1
+    let is_bad = |text: &&egui::Galley| {
+        let paragraphs = text.rows.split_inclusive(|row| row.ends_with_newline);
+        paragraphs.into_iter().any(|rows| {
+            let rows = rows.iter().enumerate();
+            let letters = rows.flat_map(|(n, row)| row.glyphs.iter().map(move |glyph| (glyph, n)));
+            let letters: Vec<_> = letters.collect();
+            let line: String = letters.iter().map(|(glyph, _)| glyph.chr).collect();
+            let count = |bytes: usize| line[..bytes].chars().count();
+            let end = line.trim_end_matches(' ').len();
+            let Some(last) = line[..end].rfind(' ').map(|at| at + 1) else {
+                return false;
+            };
+            let [first, after] = [count(last), count(end)];
+            if line[last..end].contains('\u{a0}') {
+                return letters[first].1 != letters[after - 1].1;
+            }
+            let is_alone = letters[first].1 > letters[first - 1].1;
+            let has_room = last_two_words(&line).is_some_and(|words| {
+                let words = &letters[count(words.start)..after];
+                let width: f32 = words.iter().map(|(glyph, _)| glyph.advance_width).sum();
+                width + 4.0 <= text.job.wrap.max_width
+            });
+            is_alone && has_room
         })
     };
     let mut texts = vec![];
     drawn
         .iter()
         .for_each(|drawn| texts_in(&drawn.shape, &mut texts));
-    let lone = texts.into_iter().filter(is_lone);
-    lone.map(|text| text.text().to_owned()).collect()
+    let bad = texts.into_iter().filter(is_bad);
+    bad.map(|text| text.text().to_owned()).collect()
 }
 
 /// A text whose lines are about as long as each other, so that no single word is left for the last one.
@@ -217,8 +273,8 @@ pub(super) fn even_text(
     style: egui::TextStyle,
     color: egui::Color32,
 ) -> Arc<egui::Galley> {
-    let text = no_lone_word(text);
     let font = style.resolve(ui.style());
+    let text = no_lone_word_within(ui, text, &font, ui.available_width());
     let halign = ui.layout().horizontal_placement();
     let lay_out = |width: f32| {
         let mut job = LayoutJob::simple(text.clone(), font.clone(), color, width);
@@ -309,9 +365,16 @@ fn confirm(
                 (ph::INFO, theme.accent)
             };
             title_row(ui, &theme, icon, title, color);
-            ui.label(RichText::new(no_lone_word(message)).color(theme.text));
+            ui.label(
+                RichText::new(no_lone_word_in(ui, message, egui::TextStyle::Body))
+                    .color(theme.text),
+            );
             if !ready {
-                let waiting = no_lone_word("Waiting for the drive to answer…");
+                let waiting = no_lone_word_in(
+                    ui,
+                    "Waiting for the drive to answer…",
+                    egui::TextStyle::Body,
+                );
                 ui.label(RichText::new(waiting).color(theme.text_dim));
             }
             ui.add_space(14.0);
@@ -437,7 +500,8 @@ fn run_or_open(
         ui.scope(|ui| {
             // (a command can be long; the bar shows that there is more)
             ui.spacing_mut().scroll = theme::scroll_style(true);
-            let warning = RichText::new(no_lone_word(&run_warning(file))).color(theme.text);
+            let warning = no_lone_word_in(ui, &run_warning(file), egui::TextStyle::Body);
+            let warning = RichText::new(warning).color(theme.text);
             let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
             let mut area = area.max_height(260.0);
             if std::mem::take(just_opened) {
@@ -448,11 +512,9 @@ fn run_or_open(
         });
         ui.add_space(8.0);
         if let Some(terminal) = terminal {
-            ui.checkbox(terminal, no_lone_word(IN_TERMINAL))
-                .called(IN_TERMINAL);
+            check_box(ui, terminal, IN_TERMINAL);
         }
-        ui.checkbox(remember, no_lone_word(RUN_UNASKED))
-            .called(RUN_UNASKED);
+        check_box(ui, remember, RUN_UNASKED);
         ui.add_space(14.0);
         button_row(ui, |ui| {
             // (it can't get the focus, so no key reaches it)
@@ -565,7 +627,11 @@ fn prompt(
         };
         title_row(ui, &theme, icon, title, theme.accent);
         if let PromptKind::NewFolder { dir } | PromptKind::NewFile { dir } = kind {
-            let place = no_lone_word(&format!("in {}", display_path(dir)));
+            let place = no_lone_word_in(
+                ui,
+                &format!("in {}", display_path(dir)),
+                egui::TextStyle::Small,
+            );
             ui.label(RichText::new(place).small().color(theme.text_dim));
         }
         let r = egui::TextEdit::singleline(text)
@@ -582,11 +648,15 @@ fn prompt(
         }
         match &valid {
             Err(e) => {
-                let text = no_lone_word(&format!("{} {e}", ph::WARNING_CIRCLE));
+                let text = no_lone_word_in(
+                    ui,
+                    &format!("{} {e}", ph::WARNING_CIRCLE),
+                    egui::TextStyle::Body,
+                );
                 ui.colored_label(theme.error, text);
             }
             Ok(Some(w)) => {
-                let text = no_lone_word(&format!("{} {w}", ph::INFO));
+                let text = no_lone_word_in(ui, &format!("{} {w}", ph::INFO), egui::TextStyle::Body);
                 ui.colored_label(theme.warning, text);
             }
             Ok(None) => {
@@ -713,7 +783,11 @@ fn compress(
             ),
             many => format!("{} items", many.len()),
         };
-        let what = no_lone_word(&format!("{what} in {}", display_path(dir)));
+        let what = no_lone_word_in(
+            ui,
+            &format!("{what} in {}", display_path(dir)),
+            egui::TextStyle::Small,
+        );
         ui.label(RichText::new(what).small().color(theme.text_dim));
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -761,7 +835,11 @@ fn compress(
         valid = validate_compress(dir, name, *format);
         match &valid {
             Err(e) => {
-                let text = no_lone_word(&format!("{} {e}", ph::WARNING_CIRCLE));
+                let text = no_lone_word_in(
+                    ui,
+                    &format!("{} {e}", ph::WARNING_CIRCLE),
+                    egui::TextStyle::Body,
+                );
                 ui.colored_label(theme.error, text);
             }
             Ok(p) => {
@@ -771,7 +849,8 @@ fn compress(
                 } else {
                     format!("Creates “{file}”")
                 };
-                ui.label(RichText::new(no_lone_word(&note)).color(theme.text_dim));
+                let note = no_lone_word_in(ui, &note, egui::TextStyle::Body);
+                ui.label(RichText::new(note).color(theme.text_dim));
             }
         }
         ui.add_space(8.0);
@@ -1010,7 +1089,8 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                 it.path.display(),
                 it.error.as_deref().unwrap_or("")
             );
-            ui.colored_label(theme.error, no_lone_word(&text));
+            let text = no_lone_word_in(ui, &text, egui::TextStyle::Body);
+            ui.colored_label(theme.error, text);
         }
         egui::Grid::new(id.with("grid"))
             .striped(false)
@@ -1163,7 +1243,11 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
             }
         }
         if let Some(e) = &s.chmod_error {
-            let text = no_lone_word(&format!("{} {e}", ph::WARNING_CIRCLE));
+            let text = no_lone_word_in(
+                ui,
+                &format!("{} {e}", ph::WARNING_CIRCLE),
+                egui::TextStyle::Body,
+            );
             ui.colored_label(theme.error, text);
         }
         ui.add_space(10.0);
@@ -1978,7 +2062,11 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
         if all.is_empty() {
             ui.add_space(4.0);
             ui.vertical_centered(|ui| {
-                let how = no_lone_word("Put files in ~/Templates to see them here");
+                let how = no_lone_word_in(
+                    ui,
+                    "Put files in ~/Templates to see them here",
+                    egui::TextStyle::Body,
+                );
                 ui.label(RichText::new(how).color(theme.text_dim));
                 if ui
                     .button(format!("{} Open Templates Folder", ph::FOLDER_OPEN))
@@ -2037,7 +2125,10 @@ mod tests {
             ("one two\nthree four", "one\u{a0}two\nthree\u{a0}four"),
             ("one", "one"),
             ("", ""),
-            ("one two ", "one two\u{a0}"),
+            ("one two ", "one\u{a0}two "),
+            // (an icon isn't a word)
+            ("\u{e270}  Appearance", "\u{e270}  Appearance"),
+            ("\u{e270}  Cache & more", "\u{e270}  Cache &\u{a0}more"),
             ("one two  (three)", "one two\u{a0}\u{a0}(three)"),
             (
                 "Show bookmarks/places/drives first",
@@ -2052,7 +2143,7 @@ mod tests {
     }
 
     #[test]
-    fn a_word_alone_on_the_last_line_is_found() {
+    fn words_stay_together_where_there_is_room() {
         let ctx = egui::Context::default();
         let lone = |text: &str, width: f32| {
             let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -2060,12 +2151,21 @@ mod tests {
                 ui.label(text);
             });
             output.textures_delta.clear();
-            lone_words(&output.shapes)
+            bad_last_lines(&output.shapes)
         };
         let text = "These are some words that wrap";
-        let widths = || (60..250).map(|width| width as f32);
+        let widths = || (40..250).map(|width| width as f32);
         assert!(widths().any(|width| lone(text, width) == [text]));
-        assert!(widths().all(|width| lone(&no_lone_word(text), width).is_empty()));
+        // (in the narrowest of them, they would be cut in the middle)
+        assert!(widths().any(|width| !lone(&no_lone_word(text), width).is_empty()));
+        for width in widths() {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_max_width(width);
+                ui.label(no_lone_word_in(ui, text, egui::TextStyle::Body));
+            });
+            output.textures_delta.clear();
+            assert!(bad_last_lines(&output.shapes).is_empty(), "{width}");
+        }
         assert!(lone("one\ntwo", 200.).is_empty());
         // (in another paragraph than the last one)
         let two = format!("{text}\nand more");

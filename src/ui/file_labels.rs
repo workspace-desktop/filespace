@@ -287,7 +287,7 @@ pub(super) fn column_heading(ui: &mut egui::Ui, path: &Path, cfg: &Config) {
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
     if shortened && cfg.show_tooltips {
-        resp.on_hover_text(name.as_ref());
+        resp.on_hover_text(crate::ui::dialogs::no_lone_word(name.as_ref()));
     }
 }
 
@@ -333,7 +333,8 @@ impl Label<'_> {
         resp.ctx.accesskit_node_builder(resp.id, say);
         let is_there = || resp.ctx.rect_contains_pointer(resp.layer_id, at);
         if tooltips && self.cuts.changed() && resp.hovered() && is_there() {
-            resp.clone().on_hover_text(self.full);
+            resp.clone()
+                .on_hover_text(crate::ui::dialogs::no_lone_word(self.full));
         }
     }
 
