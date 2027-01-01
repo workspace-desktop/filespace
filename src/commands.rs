@@ -3,6 +3,7 @@
 //! panel/tab; `Action`s carry payloads and are emitted by UI code.
 
 use crate::workspace::{Destination, PanelId, TabId};
+use egui::Key;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -355,6 +356,13 @@ pub struct Chord {
     pub key: String,
 }
 
+/// What a recorded key is called, for one that was written in another way, such as by hand.
+fn usual_name(key: &str) -> String {
+    let is_it = |other: &&Key| other.name().eq_ignore_ascii_case(key);
+    let known = Key::from_name(key).or_else(|| Key::ALL.iter().find(is_it).copied());
+    known.map_or_else(|| key.to_string(), crate::ui::options::key_name)
+}
+
 impl Chord {
     pub fn parse(s: &str) -> Option<Chord> {
         let mut c = Chord {
@@ -368,9 +376,10 @@ impl Chord {
                 "ctrl" | "control" => c.ctrl = true,
                 "shift" => c.shift = true,
                 "alt" => c.alt = true,
-                // (so it was recorded up to 1 Alpha 3)
-                "questionmark" => c.key = "?".into(),
-                _ => c.key = part.to_string(),
+                "esc" => c.key = "Escape".into(),
+                "return" => c.key = "Enter".into(),
+                "del" => c.key = "Delete".into(),
+                _ => c.key = usual_name(part),
             }
         }
         if s.ends_with("++") || s == "+" {
@@ -568,6 +577,34 @@ mod tests {
             let [with, without] = ["Shift+", ""].map(|shift| format!("Ctrl+{shift}{key}"));
             assert_eq!(Chord::parse(&with), Chord::parse(&without), "{key}");
         }
+    }
+
+    #[test]
+    fn a_key_is_the_same_however_it_is_written() {
+        let key = |written: &str| Chord::parse(written).unwrap().key;
+        for &k in Key::ALL {
+            let name = crate::ui::options::key_name(k);
+            assert_eq!(key(&name), name);
+            assert_eq!(key(k.name()), name);
+            assert_eq!(key(&k.name().to_lowercase()), name);
+            if k != Key::Plus {
+                assert_eq!(key(k.symbol_or_name()), name);
+            }
+        }
+        for (written, name) in [
+            ("esc", "Escape"),
+            ("Return", "Enter"),
+            ("DEL", "Delete"),
+            ("-", "Minus"),
+            ("Mouse4", "Mouse4"),
+        ] {
+            assert_eq!(key(written), name);
+        }
+        // so a command has the key for itself
+        let mut k = Keymap::default();
+        k.overrides.insert(CommandId::GoHome, vec!["ctrl+f".into()]);
+        assert!(k.working_keys(CommandId::Filter).is_empty());
+        assert_eq!(k.conflicts(CommandId::GoHome).len(), 1);
     }
 
     #[test]

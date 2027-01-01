@@ -458,7 +458,7 @@ mod tests {
         let ends = "First and last item";
         assert_eq!(keys(&cfg, ends).unwrap(), ["Home", "End"]);
         let own = &mut cfg.keymap.overrides;
-        own.insert(CommandId::GoHome, vec!["Home".into(), "Escape".into()]);
+        own.insert(CommandId::GoHome, vec!["Home".into(), "esc".into()]);
         assert_eq!(keys(&cfg, ends).unwrap(), ["End"]);
         assert!(keys(&cfg, "Clear the filter, then the selection").is_none());
 
