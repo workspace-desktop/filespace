@@ -3116,6 +3116,49 @@ fn a_filter_keeps_where_icons_were_put() {
     screen.shows(&[&ab, &b, &bc, &x]);
 }
 
+/// Also the last one, after which no file is left.
+#[test]
+fn every_group_can_be_collapsed_and_opened_again() {
+    let Some(profile) = own_profile("every_group_can_be_collapsed_and_opened_again") else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let [md, png] = ["a.md", "b.png"].map(|name| dir.join(name));
+    fs::write(&md, "").unwrap();
+    fs::write(&png, "").unwrap();
+    let mut screen = Screen::new(dir);
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::GroupByType);
+    screen.shows(&[&md, &png]);
+    let click_heading = |screen: &mut Screen, label: &str| {
+        let texts = screen.frame(vec![]);
+        let heading = texts.iter().find(|(text, _)| text == label);
+        let at = heading.unwrap_or_else(|| panic!("{texts:?}")).1;
+        screen.take(&click(at), 0b111);
+    };
+    for (label, left) in [("MD", vec![&png]), ("PNG", vec![])] {
+        click_heading(&mut screen, label);
+        screen.shows(&left);
+    }
+    screen.app.run(&ctx, CommandId::SelectAll);
+    screen.frame(key(Key::ArrowDown, Modifiers::NONE));
+    assert!(screen.app.ws.tab().targets().is_empty());
+    for (label, back) in [("PNG", vec![&png]), ("MD", vec![&md, &png])] {
+        click_heading(&mut screen, label);
+        screen.shows(&back);
+    }
+    // (what the filter hides has no heading)
+    screen.app.ws.tab_mut().query.text = "none".into();
+    screen.app.ws.tab_mut().visible_dirty = true;
+    screen.shows(&[]);
+    let texts = screen.frame(vec![]);
+    assert!(
+        texts.iter().any(|(text, _)| text == "No matching items"),
+        "{texts:?}"
+    );
+}
+
 /// The files in the folders below come later, but those that are there already are in the new order at once.
 #[test]
 fn expanding_a_filtered_tree_sorts_it_at_once() {
