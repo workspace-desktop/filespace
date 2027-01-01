@@ -239,8 +239,9 @@ impl<'a> Row<'a> {
         };
         let name = self.label.text().to_owned();
         // (an arrow there is only for the eyes)
+        let is_icon = |c| ('\u{e000}'..='\u{f8ff}').contains(&c);
         let trailing = self.trailing.as_ref().map(|text| text.text().to_owned());
-        let keys = trailing.filter(|text| text.contains(char::is_alphanumeric));
+        let keys = trailing.filter(|text| !text.contains(is_icon));
         let more = keys.into_iter().chain([self.about.clone()]);
         let more = more.filter(|text| !text.is_empty()).collect::<Vec<_>>();
         let font = TextStyle::Button.resolve(ui.style());
