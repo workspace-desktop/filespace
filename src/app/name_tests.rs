@@ -830,6 +830,15 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
     let insert = batch.steps[2].clone();
     batch.steps = vec![insert.clone(), insert];
     let mut said = window.look("two steps of the same kind");
+    for step in ["step 1", "step 2"] {
+        for field in [
+            "TextInput: Text to insert",
+            "SpinButton: Position",
+            "ComboBox: Where",
+        ] {
+            has(&said, &[&format!("{field}, {step}")]);
+        }
+    }
     said.retain(|said| said.contains("step "));
     said.sort();
     let count = said.len();
