@@ -470,7 +470,6 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         cmd(ui, sh, ph::ERASER, CommandId::ResetFolderView);
     });
     Row::new(ph::SORT_ASCENDING, "Sort By").submenu(ui, |ui| {
-        let arrow = if p.sort.ascending { "↑" } else { "↓" };
         for (key, label, id) in [
             (SortKey::Name, "Name", CommandId::SortByName),
             (SortKey::Size, "Size", CommandId::SortBySize),
@@ -482,18 +481,13 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
             (SortKey::Type, "Type", CommandId::SortByType),
             (SortKey::Manual, "Manual", CommandId::SortManual),
         ] {
-            let on = p.sort.key == key;
+            let (on, text) = sort_row(tab, key, label);
             if key == SortKey::Manual
                 && let Some(reason) = crate::fs::arrangements::unavailable(tab)
             {
                 ui.add_enabled(false, Row::choice(on, label).tip(reason));
                 continue;
             }
-            let text = if on && key != SortKey::Manual {
-                format!("{label}  {arrow}")
-            } else {
-                label.to_string()
-            };
             check_cmd(ui, sh, on, &text, id);
         }
     });
@@ -744,5 +738,43 @@ pub fn tab_menu_for(
             menu::separator(ui);
             run(ui, sh, ph::PATH, "Copy Path", CommandId::CopyPath, true);
         }
+    }
+}
+
+/// Whether the files are sorted by `key`, and its row in "Sort By", with an arrow if the direction counts.
+fn sort_row(tab: &Tab, key: SortKey, label: &str) -> (bool, String) {
+    let on = tab.prefs.sort.key == key && !tab.free_active();
+    if !on || key == SortKey::Manual || crate::query::best_match_first(tab) {
+        return (on, label.to_owned());
+    }
+    let arrow = if tab.prefs.sort.ascending {
+        "↑"
+    } else {
+        "↓"
+    };
+    (on, format!("{label}  {arrow}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_menu_shows_the_order() {
+        let mut tab = Tab::new("/r".into(), Default::default());
+        tab.listing.state = crate::model::ScanState::Done;
+        let row = |tab: &Tab| sort_row(tab, SortKey::Name, "Name");
+        assert_eq!(row(&tab), (true, "Name  ↑".into()));
+        tab.prefs.sort.ascending = false;
+        assert_eq!(row(&tab), (true, "Name  ↓".into()));
+        tab.query.text = "a".into();
+        assert_eq!(row(&tab), (true, "Name".into()));
+        tab.query.text.clear();
+        tab.prefs.mode = crate::model::ViewMode::Grid;
+        tab.prefs.free_placement = true;
+        assert_eq!(row(&tab), (false, "Name".into()));
+        tab.prefs.free_placement = false;
+        tab.prefs.sort.key = SortKey::Size;
+        assert_eq!(row(&tab), (false, "Name".into()));
     }
 }

@@ -16,6 +16,7 @@ All notable changes to this project are documented here. The format follows
 - After ejecting a drive, the message that it can be removed also shows while the sidebar is hidden.
 - While the best match comes first, as the filter has text, the heading "Name" shows a magnifying glass
   instead of the arrow for A to Z, and a click on it no longer turns the order around for later.
+  "Sort By" in the right-click menu has no arrow then, and nothing chosen with free placement.
 - "Sort by" works in a folder with free placement while a filter is on, and so do the headings with
   Expand. The files always came from A to Z there.
 - Large videos play smoothly in the Inspector, such as 4K with 60 pictures per second. Options →
