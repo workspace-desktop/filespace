@@ -76,12 +76,20 @@ fn line_height(ctx: &egui::Context) -> f32 {
     (text.ceil() + 4.0).max(26.0)
 }
 
+/// What "Arrow keys" stands for, also with other keys held.
+fn each_arrow(key: &str) -> Option<[String; 4]> {
+    let held = key.strip_suffix(ARROWS)?;
+    Some(["Up", "Down", "Left", "Right"].map(|key| format!("{held}{key}")))
+}
+
 /// The keys that there are for `search`: each of its words is in the name, the section or the keys.
 fn sections(cfg: &Config, search: &str) -> Vec<Section> {
     let words: Vec<String> = search.split_whitespace().map(str::to_lowercase).collect();
     let mut all: Vec<Section> = Vec::new();
     let mut add = |name, line: Line| {
-        let text = format!("{name} {} {}", line.label, line.keys.join(" ")).to_lowercase();
+        let arrows = line.keys.iter().filter_map(|key| each_arrow(key)).flatten();
+        let keys: Vec<String> = line.keys.iter().cloned().chain(arrows).collect();
+        let text = format!("{name} {} {}", line.label, keys.join(" ")).to_lowercase();
         if line.keys.is_empty() || !words.iter().all(|word| text.contains(word)) {
             return;
         }
@@ -99,19 +107,14 @@ fn sections(cfg: &Config, search: &str) -> Vec<Section> {
         !used.iter().any(|(used, _)| Some(used) == chord.as_ref())
     };
     let free = |key: &&str| {
-        let arrows = key.strip_suffix(ARROWS);
+        let arrows = each_arrow(key);
+        let is_all = |arrows: &[String; 4]| arrows.iter().all(|key| is_free(key));
         let mut all = match arrows {
-            Some(held) => ["Up", "Down", "Left", "Right"]
-                .map(|key| format!("{held}{key}"))
-                .to_vec(),
-            None => vec![key.to_string()],
+            Some(arrows) if !is_all(&arrows) => arrows.to_vec(),
+            _ => vec![key.to_string()],
         };
-        let number = all.len();
         all.retain(|key| is_free(key));
-        match arrows {
-            Some(_) if all.len() == number => vec![key.to_string()],
-            _ => all,
-        }
+        all
     };
     for &(label, about, keys) in IN_FILES {
         let line = Line {
@@ -490,6 +493,9 @@ mod tests {
         assert_eq!(labels(&cfg, "EXPAND"), ["Toggle Expand Folder"]);
         assert!(labels(&cfg, " panels ").contains(&"Split Right"));
         assert!(labels(&cfg, "no such key").is_empty());
+        // (the line only says "Arrow keys")
+        assert!(labels(&cfg, "down").contains(&"Go to another item"));
+        assert_eq!(labels(&cfg, "shift+left"), ["Select several"]);
     }
 
     #[test]
