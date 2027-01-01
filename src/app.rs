@@ -2101,7 +2101,8 @@ impl FilespaceApp {
         let paths = removed.paths().to_vec();
         let job = self.ops.submit_selected(removed, request);
         let t = self.ws.tab_mut();
-        t.going.extend(paths.into_iter().map(|path| (path, job)));
+        t.going
+            .extend(paths.into_iter().map(|path| (path, Some(job))));
         // (in the tree, what is in a folder goes with it)
         let is_gone = |path: &Path| path.ancestors().any(|path| t.going.contains_key(path));
         t.selection.retain(|path| !is_gone(path));
@@ -2177,7 +2178,8 @@ impl FilespaceApp {
                     }
                     ui::trim_heap();
                     let is_here = |p: &Path| t.query.flatten || p.parent() == Some(&path);
-                    t.going.retain(|p, _| p.starts_with(&path) && !is_here(p));
+                    t.going
+                        .retain(|p, job| job.is_some() || p.starts_with(&path) && !is_here(p));
                     let present: HashSet<&Path> =
                         t.listing.entries.iter().map(|e| e.path.as_path()).collect();
                     // items inside expanded Tree folders are reconciled when their children arrive
@@ -2276,7 +2278,8 @@ impl FilespaceApp {
                                 t.new_files.replacing(&dir, old, &listing);
                             }
                             t.arrangement_scan = true;
-                            t.going.retain(|p, _| p.parent() != Some(&dir));
+                            t.going
+                                .retain(|p, job| job.is_some() || p.parent() != Some(&dir));
                             t.tree_children.insert(dir.clone(), listing);
                             t.visible_dirty = true;
                             self.rewatch_if_lost(done, &dir);
@@ -2404,7 +2407,11 @@ impl FilespaceApp {
             // (canceled before it started, it deleted nothing, and no folder is read again)
             let is_touched = |p: &Path| touched_dirs.iter().any(|d| p.parent() == Some(d));
             for t in self.ws.all_tabs_mut() {
-                t.going.retain(|p, job| *job != id || is_touched(p));
+                t.going
+                    .retain(|p, job| match job.take_if(|job| *job == id) {
+                        Some(_) => is_touched(p),
+                        None => true,
+                    });
             }
             // Reload affected tabs right away (inotify would catch it too, but this is immediate).
             let ids: Vec<TabId> = self

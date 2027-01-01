@@ -3097,36 +3097,56 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
     screen.shows(&[a]);
     assert_eq!(screen.app.ws.tab().targets(), std::slice::from_ref(a));
 
-    // what is left, as that was canceled before it began, can be next again
+    // nor is what waits behind another job, also if the folders were read again meanwhile
     all_again(&mut screen);
     let [other, elsewhere] = ["c", "elsewhere"].map(|name| profile.join(name));
     fs::create_dir(&elsewhere).unwrap();
     fs::write(&other, "").unwrap();
     fs::write(elsewhere.join("c"), "another one").unwrap();
-    // (it has to ask first, and the others wait for it)
+    // (this one has to ask first)
     let copy = screen.app.ops.submit(OpRequest::Copy {
         sources: vec![other],
         dest_dir: elsewhere,
     });
-    screen.app.ws.tab_mut().cursor = Some(c.clone());
-    let delete = Action::DeletePaths(SelectedSources::capture(vec![c.clone()]));
-    screen.app.execute(&ctx, delete);
-    assert_eq!(screen.app.ws.tab().cursor.as_ref(), Some(d));
-    let job = screen.app.ws.tab().going[c];
-    screen.app.ops.cancel(job);
-    screen.app.ops.cancel(copy);
+    let delete = |screen: &mut Screen, files: &[&PathBuf]| {
+        screen.app.ws.tab_mut().cursor = Some(files[0].clone());
+        let files = files.iter().map(|file| file.to_path_buf()).collect();
+        let delete = Action::DeletePaths(SelectedSources::capture(files));
+        screen.app.execute(&ctx, delete);
+        screen.app.ws.tab().cursor.clone()
+    };
+    assert_eq!(delete(&mut screen, &[c]).as_ref(), Some(d));
+    assert_eq!(delete(&mut screen, &[b1]).as_ref(), Some(b2));
     let start = Instant::now();
-    while !screen.app.ops.jobs().iter().all(|j| j.state.is_finished()) {
-        assert!(start.elapsed() < Duration::from_secs(60));
-        std::thread::sleep(Duration::from_millis(5));
+    let wait = |screen: &mut Screen, until: &dyn Fn(&crate::workspace::Tab) -> bool| {
+        while !until(screen.app.ws.tab()) {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            screen.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let new = [b.join("3"), dir.join("e")];
+    new.iter().for_each(|file| fs::write(file, "").unwrap());
+    screen.app.run(&ctx, CommandId::Refresh);
+    wait(&mut screen, &|tab| {
+        new.iter().all(|new| tab.visible_paths().any(|p| p == new))
+    });
+    let all_others = [b2, d, &new[0], &new[1]];
+    assert_eq!(delete(&mut screen, &all_others).as_ref(), Some(b));
+
+    // but it can be once that is canceled before it began
+    let jobs = screen.app.ws.tab().going.values().flatten().copied();
+    for job in jobs.collect::<Vec<_>>().into_iter().chain([copy]) {
+        screen.app.ops.cancel(job);
     }
-    // (a second frame could have read the folder again)
-    screen.frame(vec![]);
-    assert!(screen.app.ws.tab().going.is_empty());
-    let delete = Action::DeletePaths(SelectedSources::capture(vec![d.clone()]));
-    screen.app.execute(&ctx, delete);
-    assert_eq!(screen.app.ws.tab().cursor.as_ref(), Some(c));
-    screen.shows(&[a, b, b1, b2, c]);
+    wait(&mut screen, &|tab| {
+        // (as nothing was deleted, no folder has to be read again first)
+        assert!(tab.going.values().all(Option::is_some));
+        tab.going.is_empty()
+    });
+    assert_eq!(delete(&mut screen, &[&new[1]]).as_ref(), Some(d));
+    assert!([b1, b2, c, d, &new[0]].iter().all(|file| file.exists()));
+    fs::remove_file(&new[0]).unwrap();
 
     // the cursor is in a folder that was collapsed since
     all_again(&mut screen);
