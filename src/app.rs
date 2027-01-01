@@ -3909,6 +3909,7 @@ fn allowed_while_typing(id: CommandId) -> bool {
             | CommandId::GoTo
             | CommandId::Quit
             | CommandId::Options
+            | CommandId::KeyboardShortcuts
             | CommandId::FocusNextPanel
     )
 }

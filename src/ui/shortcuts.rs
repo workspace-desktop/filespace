@@ -1,10 +1,10 @@
 //! All keys in a window of their own: those that run a command, as the person has them, and those
 //! that only work in the list of files.
 
-use crate::commands::CommandId;
+use crate::commands::{Chord, CommandId};
 use crate::config::Config;
 use crate::ui::options::{Category, OptionsState};
-use crate::ui::palette::{paint_chip, plain_job, search_field, take_key};
+use crate::ui::palette::{chip_width, paint_chip, plain_job, search_field, take_key};
 use crate::ui::tips::{Tip, with_cut};
 use crate::ui::{Popup, Shared, Theme, dialogs, glass};
 use egui::{
@@ -18,7 +18,7 @@ const HEADING: f32 = 42.0;
 /// With less room than this, one column is easier to read.
 const TWO_COLUMNS: f32 = 680.0;
 
-/// What the keys do in the list of files. These can't be changed.
+/// What the keys do in the list of files, unless they are set for a command. These can't be changed.
 const IN_FILES: &[(&str, &str, &[&str])] = &[
     ("Go to another item", "", &["Arrow keys"]),
     (
@@ -79,11 +79,20 @@ fn sections(cfg: &Config, search: &str) -> Vec<Section> {
             }),
         }
     };
+    let used = cfg.keymap.bindings();
+    let is_free = |key: &&&str| {
+        let chord = Chord::parse(key);
+        !used.iter().any(|(used, _)| Some(used) == chord.as_ref())
+    };
     for &(label, about, keys) in IN_FILES {
         let line = Line {
             label,
             about,
-            keys: keys.iter().map(|key| key.to_string()).collect(),
+            keys: keys
+                .iter()
+                .filter(is_free)
+                .map(|key| key.to_string())
+                .collect(),
             id: None,
         };
         add("In the list of files", line);
@@ -113,7 +122,7 @@ fn first_column(sections: &[Section]) -> usize {
 fn change(sh: &mut Shared, id: Option<CommandId>) {
     let mut options = OptionsState::new(sh.cfg);
     options.category = Category::KeyBindings;
-    options.search = id.map_or("", CommandId::label).into();
+    options.reveal = id;
     *sh.open_popup = Some(Popup::Options(Box::new(options)));
 }
 
@@ -253,8 +262,17 @@ fn show_line(ui: &mut Ui, theme: &Theme, line: &Line) -> bool {
             ui.painter().rect_stroke(rect, round, edge, inside);
         }
     }
+    // (the name needs room, too: what doesn't fit beside it is in the tooltip)
+    let mut room = rect.width() * 0.6;
+    let fits = |key: &&String| {
+        room -= chip_width(ui, key) + 4.0;
+        room >= 0.0
+    };
+    let shown = line.keys.iter().take_while(fits).count();
+    let has_more = shown < line.keys.len();
     let mut right = rect.right() - 6.0;
-    for key in line.keys.iter().rev() {
+    let more = has_more.then_some("…").into_iter();
+    for key in more.chain(line.keys[..shown].iter().rev().map(String::as_str)) {
         right = paint_chip(ui, theme, right, rect.center().y, key, theme.text_dim) - 4.0;
     }
     let left = rect.left() + 8.0;
@@ -265,6 +283,10 @@ fn show_line(ui: &mut Ui, theme: &Theme, line: &Line) -> bool {
     let at = Align2::LEFT_CENTER.anchor_size(egui::pos2(left, rect.center().y), label.size());
     ui.painter().galley(at.min, label.clone(), theme.text);
     let keys = line.keys.join(", ");
+    let about = match has_more {
+        true => format!("{keys}\n{}", line.about),
+        false => line.about.to_owned(),
+    };
     let (kind, name, more) = match can_change {
         true => (
             WidgetType::Button,
@@ -274,13 +296,13 @@ fn show_line(ui: &mut Ui, theme: &Theme, line: &Line) -> bool {
         // (screen readers say a text, and nothing that belongs to it)
         false => (
             WidgetType::Label,
-            format!("{}: {keys}", line.label),
+            format!("{}: {keys}. {}", line.label, line.about),
             String::new(),
         ),
     };
     row.widget_info(|| WidgetInfo::labeled(kind, true, name.clone()));
     row.described(&more)
-        .tip(with_cut(&label, line.about))
+        .tip(with_cut(&label, about.trim_end()))
         .clicked()
 }
 
@@ -329,6 +351,22 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_is_set_for_a_command_only_has_that_meaning() {
+        let mut cfg = Config::default();
+        let keys = |cfg: &Config, name| {
+            let lines = sections(cfg, "").into_iter().flat_map(|s| s.lines);
+            let mut lines = lines.filter(|line| line.id.is_none() && line.label == name);
+            lines.next().map(|line| line.keys)
+        };
+        let ends = "First and last item";
+        assert_eq!(keys(&cfg, ends).unwrap(), ["Home", "End"]);
+        let own = &mut cfg.keymap.overrides;
+        own.insert(CommandId::GoHome, vec!["Home".into(), "Escape".into()]);
+        assert_eq!(keys(&cfg, ends).unwrap(), ["End"]);
+        assert!(keys(&cfg, "Clear the filter, then the selection").is_none());
+    }
+
+    #[test]
     fn the_search_looks_at_names_sections_and_keys() {
         let cfg = Config::default();
         assert_eq!(labels(&cfg, "copy ctrl+shift"), ["Copy As Path"]);
@@ -367,7 +405,31 @@ mod tests {
         assert!(!press(Some(Key::Enter)));
         match env.open_popup.take() {
             // (the lines before it, in the list of files, can't be changed)
-            Some(Popup::Options(options)) => assert_eq!(options.search, "Forward"),
+            Some(Popup::Options(mut options)) => {
+                let mut show = |enter: Option<bool>| {
+                    // (egui knows itself whether it is pressed or still held)
+                    let enter = enter.map(|pressed| Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    });
+                    env.frame(enter.into_iter().collect(), |ctx, sh, _| {
+                        crate::ui::options::show(ctx, &mut options, sh).0
+                    });
+                    (options.reveal, options.capturing)
+                };
+                let id = Some(CommandId::GoForward);
+                assert_eq!(show(None).1, None);
+                // (until the list has scrolled there)
+                assert!((0..60).any(|_| show(None).0.is_none()));
+                // (Enter that is still held presses nothing, and isn't taken for the new key)
+                assert_eq!(show(Some(true)).1, None);
+                assert_eq!(show(Some(false)).1, None);
+                assert_eq!(show(Some(true)).1, id);
+                assert_eq!(show(Some(true)).1, id);
+            }
             _ => panic!("no options"),
         }
     }

@@ -75,6 +75,13 @@ pub fn details() -> String {
     format!("Filespace {version}\nSystem: {name}\nDesktop: {desktop} ({screen})")
 }
 
+/// In a low window, Tab can lead to a row that is out of view.
+fn follow_keyboard(row: &egui::Response) {
+    if row.gained_focus() {
+        row.scroll_to_me(None);
+    }
+}
+
 /// Returns false when the window should close.
 pub fn show(ctx: &egui::Context, sh: &mut Shared, copied: &mut bool) -> bool {
     // (Tab leads to a button, which Enter is for then)
@@ -88,42 +95,51 @@ pub fn show(ctx: &egui::Context, sh: &mut Shared, copied: &mut bool) -> bool {
     let mut close = false;
     let id = Id::new("filespace_about");
     let (_, outside) = palette::dialog_shell(ctx, id, &theme, 430.0, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.add_space(6.0);
-            let (place, _) = ui.allocate_exact_size(vec2(88.0, 88.0), Sense::hover());
-            if let Some(icon) = sh.assets.icons.own(OwnIcon::App, place.width()) {
-                let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-                ui.painter()
-                    .image(icon.id(), place, whole, egui::Color32::WHITE);
+        // (the buttons stay in view, however low the window is)
+        let room = ctx.content_rect().height() - 110.0;
+        let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
+        area.max_height(room.max(80.0)).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(6.0);
+                let (place, _) = ui.allocate_exact_size(vec2(88.0, 88.0), Sense::hover());
+                if let Some(icon) = sh.assets.icons.own(OwnIcon::App, place.width()) {
+                    let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                    ui.painter()
+                        .image(icon.id(), place, whole, egui::Color32::WHITE);
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new("Filespace").size(24.0).color(theme.text));
+                ui.label(RichText::new(format!("Version {}", version())).color(theme.text));
+                let [name, screen] = system();
+                let system = RichText::new(format!("{name} · {screen}")).small();
+                ui.label(system.color(theme.text_dim));
+                ui.add_space(8.0);
+                ui.label(dialogs::even_text(ui, WHAT, TextStyle::Body, theme.text));
+            });
+            ui.add_space(10.0);
+            for (icon, label, url) in LINKS {
+                let row = Row::new(icon, label).trailing(ph::ARROW_SQUARE_OUT);
+                let row = ui.add(row.tip(url));
+                follow_keyboard(&row);
+                if row.clicked()
+                    && let Some(address) = Address::parse(url)
+                {
+                    sh.act(Action::OpenInBrowser(address));
+                }
             }
-            ui.add_space(4.0);
-            ui.label(RichText::new("Filespace").size(24.0).color(theme.text));
-            ui.label(RichText::new(format!("Version {}", version())).color(theme.text));
-            let [name, screen] = system();
-            let system = RichText::new(format!("{name} · {screen}")).small();
-            ui.label(system.color(theme.text_dim));
+            let keys = Row::new(ph::KEYBOARD, CommandId::KeyboardShortcuts.label());
+            let keys = keys.trailing(sh.shortcut(CommandId::KeyboardShortcuts));
+            let keys = ui.add(keys);
+            follow_keyboard(&keys);
+            if keys.clicked() {
+                sh.run(CommandId::KeyboardShortcuts);
+                close = true;
+            }
             ui.add_space(8.0);
-            ui.label(dialogs::even_text(ui, WHAT, TextStyle::Body, theme.text));
-        });
-        ui.add_space(10.0);
-        for (icon, label, url) in LINKS {
-            let row = Row::new(icon, label).trailing(ph::ARROW_SQUARE_OUT);
-            if ui.add(row.tip(url)).clicked()
-                && let Some(address) = Address::parse(url)
-            {
-                sh.act(Action::OpenInBrowser(address));
-            }
-        }
-        let keys = Row::new(ph::KEYBOARD, CommandId::KeyboardShortcuts.label());
-        let keys = keys.trailing(sh.shortcut(CommandId::KeyboardShortcuts));
-        if ui.add(keys).clicked() {
-            sh.run(CommandId::KeyboardShortcuts);
-            close = true;
-        }
-        ui.add_space(8.0);
-        ui.vertical_centered(|ui| {
-            let license = dialogs::even_text(ui, LICENSE, TextStyle::Small, theme.text_dim);
-            ui.label(license);
+            ui.vertical_centered(|ui| {
+                let license = dialogs::even_text(ui, LICENSE, TextStyle::Small, theme.text_dim);
+                ui.label(license);
+            });
         });
         ui.add_space(12.0);
         dialogs::button_row(ui, |ui| {
@@ -218,6 +234,22 @@ mod tests {
             lines.contains(&1) && lines.contains(&2) && lines.contains(&5),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn it_fits_into_a_low_window() {
+        let mut env = Env::new(std::path::Path::new("/"));
+        for height in [800.0, 480.0, 300.0] {
+            env.screen.y = height;
+            for _ in 0..3 {
+                env.frame(vec![], |ctx, sh, _| show(ctx, sh, &mut false));
+            }
+            let area = env.ctx.memory(|m| m.area_rect("filespace_about")).unwrap();
+            assert!(
+                area.top() >= 0.0 && area.bottom() <= height,
+                "{height}: {area}"
+            );
+        }
     }
 
     #[test]

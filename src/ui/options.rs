@@ -989,6 +989,8 @@ pub struct OptionsState {
     /// Command whose binding is being captured.
     pub capturing: Option<crate::commands::CommandId>,
     pub category: Category,
+    /// Show this command in the list of all key bindings, and give the keyboard to the button that adds one.
+    pub reveal: Option<CommandId>,
     /// A captured chord that conflicts with other commands, awaiting confirmation:
     /// (command, chord text, commands already using it).
     pub pending_bind: Option<(CommandId, String, Vec<CommandId>)>,
@@ -1005,6 +1007,7 @@ impl OptionsState {
             just_opened: true,
             capturing: None,
             category: Category::Appearance,
+            reveal: None,
             pending_bind: None,
             error: None,
             fuzzy: Fuzzy::default(),
@@ -1092,10 +1095,12 @@ fn capture_chord(ctx: &egui::Context) -> Option<Captured> {
             egui::Event::Key {
                 key,
                 pressed,
+                repeat,
                 modifiers,
                 ..
             } => {
-                if *pressed && out.is_none() && !is_modifier(*key) {
+                // (Enter can still be held from the button that this began with)
+                if *pressed && !*repeat && out.is_none() && !is_modifier(*key) {
                     if *key == Key::Escape && !modifiers.any() {
                         out = Some(Captured::Cancel);
                     } else {
@@ -1206,7 +1211,7 @@ pub fn show(
             ui.label(RichText::new("Options").heading().color(theme.text));
         });
         ui.add_space(4.0);
-        let focus_search = just_opened && state.capturing.is_none();
+        let focus_search = just_opened && state.capturing.is_none() && state.reveal.is_none();
         palette::search_field(
             ui,
             &theme,
@@ -1660,14 +1665,20 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                                 .italics()
                                 .color(theme.accent),
                         );
-                    } else if ui
-                        .small_button(ph::PLUS)
-                        .tip("Add a key binding")
-                        .described(id.label())
-                        .clicked()
-                    {
-                        state.capturing = Some(id);
-                        state.pending_bind = None;
+                    } else {
+                        let add = ui.small_button(ph::PLUS);
+                        let add = add.tip("Add a key binding").described(id.label());
+                        if state.reveal == Some(id) {
+                            add.request_focus();
+                            add.scroll_to_me(Some(egui::Align::Center));
+                            if ui.is_rect_visible(add.rect) {
+                                state.reveal = None;
+                            }
+                        }
+                        if palette::answered(&add) {
+                            state.capturing = Some(id);
+                            state.pending_bind = None;
+                        }
                     }
                     if state.draft.keymap.overrides.contains_key(&id)
                         && ui
@@ -1699,8 +1710,9 @@ mod tests {
     /// The window gets each of the keys that are held as well, and those come first.
     #[test]
     fn a_key_is_recorded_with_those_that_are_held() {
-        let ctx = egui::Context::default();
         let record = |event| {
+            // (for the same one, a key that isn't let go is pressed again)
+            let ctx = egui::Context::default();
             let input = egui::RawInput {
                 events: vec![event],
                 ..Default::default()

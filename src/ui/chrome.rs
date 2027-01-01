@@ -58,7 +58,9 @@ pub fn rounded_supported() -> bool {
 
 /// Whether the window is on Wayland, and not on X11.
 pub fn on_wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
+    // (as winit takes them)
+    let has = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    has("WAYLAND_DISPLAY") || has("WAYLAND_SOCKET")
 }
 
 /// Viewport options for the main window (used by `main.rs`).

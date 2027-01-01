@@ -506,6 +506,15 @@ pub fn chip(ui: &mut Ui, theme: &Theme, text: &str) -> Response {
         .response
 }
 
+/// How wide [`paint_chip`] makes this.
+pub fn chip_width(ui: &Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap(text.into(), font, Color32::WHITE);
+    text.size().x + 8.0
+}
+
 /// Paint a key chip right-aligned at `right` (x), vertically centered at `cy`. Returns its left x.
 pub fn paint_chip(ui: &Ui, theme: &Theme, right: f32, cy: f32, text: &str, color: Color32) -> f32 {
     let font = egui::TextStyle::Small.resolve(ui.style());
@@ -1029,6 +1038,7 @@ pub(super) mod smoke {
         pub(in crate::ui) open_popup: Option<Popup>,
         ws: Workspace,
         places: Vec<(String, PathBuf)>,
+        pub(in crate::ui) screen: egui::Vec2,
     }
 
     impl Env {
@@ -1048,6 +1058,7 @@ pub(super) mod smoke {
                 open_popup: None,
                 ws: Workspace::new(dir.to_path_buf(), Default::default()),
                 places: vec![("Home".into(), dir.to_path_buf())],
+                screen: egui::vec2(1280.0, 800.0),
             }
         }
 
@@ -1058,10 +1069,7 @@ pub(super) mod smoke {
             mut f: impl FnMut(&egui::Context, &mut Shared, &Workspace) -> R,
         ) -> R {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 800.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
                 events,
                 ..Default::default()
             };
@@ -1079,6 +1087,7 @@ pub(super) mod smoke {
                 open_popup,
                 ws,
                 places,
+                screen: _,
             } = self;
             let c = ctx.clone();
             let mut output = c.run_ui(input, |ui| {

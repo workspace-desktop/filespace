@@ -8,7 +8,7 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - "Keyboard Shortcuts" in the main menu (`Ctrl+?`) shows all keys in a window of their own, with a
-  search. They are the ones you have now, and a click on one leads to where you change it.
+  search. They are the ones you have now, and a click on a command leads to where you change its keys.
 
 ### Changed
 
