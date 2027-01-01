@@ -222,8 +222,6 @@ pub fn compute_visible(
     if labels.is_empty() {
         order.extend(items.iter().map(|it| it.idx));
     } else {
-        // (without its heading, nobody could open a group that is collapsed)
-        let has_headings = tab.query.flatten || tab.prefs.mode == ViewMode::Details;
         let mut k = 0;
         while k < items.len() {
             let g = items[k].group;
@@ -232,7 +230,7 @@ pub fn compute_visible(
                 end += 1;
             }
             let label = labels[group_order[g]].1.clone();
-            let collapsed = has_headings && tab.collapsed_groups.contains(&label);
+            let collapsed = is_collapsed(tab, &label);
             groups.push((label, order.len(), end - k));
             if !collapsed {
                 order.extend(items[k..end].iter().map(|it| it.idx));
@@ -329,6 +327,12 @@ pub fn tree_rows(
     };
     ctx.level(&tab.location, &tab.listing.entries, 0);
     ctx.out
+}
+
+/// Only in the Details view and with Expand: nobody could open a group that is collapsed without its heading.
+pub fn is_collapsed(tab: &Tab, group: &str) -> bool {
+    let has_headings = tab.query.flatten || tab.prefs.mode == ViewMode::Details;
+    has_headings && tab.collapsed_groups.contains(group)
 }
 
 /// Whether Expand has found this in a folder below. (What is starred or recent has a whole path there.)

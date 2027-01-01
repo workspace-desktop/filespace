@@ -20,7 +20,7 @@ fn rows(
     count: usize,
     columns: usize,
     groups: &[(String, usize, usize)],
-    collapsed: &std::collections::HashSet<String>,
+    is_collapsed: impl Fn(&str) -> bool,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     if groups.is_empty() {
@@ -30,7 +30,7 @@ fn rows(
     } else {
         for (label, start, len) in groups {
             rows.push(Row::Group(label.clone(), *len));
-            if !collapsed.contains(label) {
+            if !is_collapsed(label) {
                 for index in (*start..(*start + *len).min(count)).step_by(columns) {
                     rows.push(Row::Items(index..(index + columns).min(start + len)));
                 }
@@ -75,12 +75,8 @@ impl Filespace {
         };
         if self.layout_keys.get(&id) != Some(&key) {
             self.wheel_motions.remove(&id);
-            let display = Arc::new(rows(
-                count,
-                columns,
-                &tab.visible.groups,
-                &tab.collapsed_groups,
-            ));
+            let is_collapsed = |group: &str| crate::query::is_collapsed(tab, group);
+            let display = Arc::new(rows(count, columns, &tab.visible.groups, is_collapsed));
             let state = self
                 .scrolls
                 .entry(id)
@@ -96,14 +92,8 @@ impl Filespace {
             cx.processor(move |this, row: usize, _, cx| match &display[row] {
                 Row::Group(label, count) => {
                     let label = label.clone();
-                    let collapsed = this
-                        .core
-                        .ws
-                        .panel(id)
-                        .unwrap()
-                        .tab()
-                        .collapsed_groups
-                        .contains(&label);
+                    let tab = this.core.ws.panel(id).unwrap().tab();
+                    let collapsed = crate::query::is_collapsed(tab, &label);
                     div()
                         .id(("group", row))
                         .h(px(32.))
@@ -212,10 +202,8 @@ mod tests {
     #[test]
     fn grouping_preserves_indices_and_collapse() {
         let groups = vec![("A".into(), 0, 3), ("B".into(), 3, 2)];
-        let mut collapsed = std::collections::HashSet::new();
-        collapsed.insert("A".into());
         assert_eq!(
-            rows(5, 2, &groups, &collapsed),
+            rows(5, 2, &groups, |group| group == "A"),
             vec![
                 Row::Group("A".into(), 3),
                 Row::Group("B".into(), 2),
