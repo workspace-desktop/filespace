@@ -247,11 +247,11 @@ fn in_each_line(text: &str, change: impl Fn(&str) -> Option<String>) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// Where the last two words of `line` are, if they aren't too long. An icon isn't a word, and neither is a dot between two.
+/// Where the last two words of `line` are, if they aren't too long. An icon isn't a word.
 fn last_two_words(line: &str) -> Option<std::ops::Range<usize>> {
     let end = line.trim_end_matches(' ').len();
     let last = line[..end].rfind(' ')? + 1;
-    let before = line[..last].trim_end_matches([' ', '·']);
+    let before = line[..last].trim_end_matches(' ');
     // (a line can also end after these)
     let start = before.rfind([' ', '/', '-']).map_or(0, |at| at + 1);
     let fits = line[start..end].chars().count() <= 24;
@@ -2196,8 +2196,6 @@ mod tests {
             ("\u{e270}  Appearance", "\u{e270}  Appearance"),
             ("\u{e270}  Cache & more", "\u{e270}  Cache &\u{a0}more"),
             ("one two  (three)", "one two\u{a0}\u{a0}(three)"),
-            // (and neither is a dot)
-            ("a short text · here", "a short text\u{a0}·\u{a0}here"),
             (
                 "Show bookmarks/places/drives first",
                 "Show bookmarks/places/drives\u{a0}first",
