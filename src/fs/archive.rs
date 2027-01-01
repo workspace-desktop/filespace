@@ -2918,23 +2918,26 @@ fn look_through_tar<T: ?Sized>(
         };
         let mut had = 0;
         match header[156] {
-            kind @ (b'x' | b'L') if size <= LONGEST => {
+            kind @ (b'x' | b'g' | b'L') if size <= LONGEST => {
                 // (if it is cut in there, that shows below)
                 let text = read(tar, size)?;
                 had = text.len() as u64;
-                if kind == b'L' {
-                    long_name = Some(until_zero(&text).to_vec());
-                } else {
-                    let number = |value| std::str::from_utf8(value).ok()?.parse().ok();
-                    long_size = extended(&text, b"size").and_then(number);
-                    // (the other name of a file with holes is a made up one)
-                    let name = extended(&text, b"GNU.sparse.name");
-                    let name = name.or_else(|| extended(&text, b"path"));
-                    long_name = name.map(<[u8]>::to_vec).or(long_name);
+                // (the other name of a file with holes is a made up one)
+                let name = extended(&text, b"GNU.sparse.name");
+                let name = name.or_else(|| extended(&text, b"path"));
+                match kind {
+                    b'L' => long_name = Some(until_zero(&text).to_vec()),
+                    // (one name for all files: GNU tar goes by it, and others don't)
+                    b'g' => names.are_unsure |= name.is_some(),
+                    _ => {
+                        let number = |value| std::str::from_utf8(value).ok()?.parse().ok();
+                        long_size = extended(&text, b"size").and_then(number);
+                        long_name = name.map(<[u8]>::to_vec).or(long_name);
+                    }
                 }
             }
             // other extra headers: the size of a file may still be to come
-            kind @ (b'x' | b'g' | b'L' | b'K') => names.are_unsure |= matches!(kind, b'x' | b'L'),
+            kind @ (b'x' | b'g' | b'L' | b'K') => names.are_unsure |= kind != b'K',
             // links, devices and folders have no content
             b'1'..=b'6' => (size, long_size) = (0, None),
             kind => {
@@ -4807,6 +4810,10 @@ mod tests {
                     ("m", file, ""),
                 ],
                 2,
+            ),
+            (
+                &[("g", "g", "10 path=a\n"), ("n", file, ""), ("m", file, "")],
+                0,
             ),
             (
                 &[
