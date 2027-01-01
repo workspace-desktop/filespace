@@ -405,7 +405,9 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
         .show(ctx, |ui| {
             ui.set_width(440.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(ph::WARNING).size(20.0).color(t.warning));
+                let icon = RichText::new(ph::WARNING).size(20.0).color(t.warning);
+                // (or a screen reader says that there is something to click)
+                ui.add(egui::Label::new(icon).selectable(false));
                 ui.label(
                     RichText::new(if c.dest_is_dir {
                         "Folder already exists"
