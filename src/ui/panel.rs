@@ -1810,10 +1810,8 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
             }
         });
         if let Some(k) = picked {
-            tab.prefs.free_placement = false;
-            tab.prefs.sort.key = k;
-            // sizes and dates are most useful largest/newest first
-            tab.prefs.sort.ascending = matches!(k, SortKey::Name | SortKey::Type | SortKey::Manual);
+            let ascending = k.starts_ascending();
+            crate::query::sort_by(tab, crate::model::SortSpec { key: k, ascending });
             if k == SortKey::Manual {
                 tab.prefs.group = GroupBy::None;
             }
@@ -1830,14 +1828,16 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                 (ph::SORT_DESCENDING, desc_label),
             ];
             let cur = if tab.prefs.sort.ascending { 0 } else { 1 };
+            let best_first = crate::query::best_match_first(tab);
+            let reason = best_first.then(|| crate::query::BEST_MATCH_FIRST.to_owned());
             if let Some(i) = segmented(
                 ui,
                 theme,
                 Id::new(("vp_dir", tid)),
                 &dir,
-                Some(cur),
+                (!best_first).then_some(cur),
                 false,
-                &[],
+                &[reason.clone(), reason],
             ) && i != cur
             {
                 tab.prefs.sort.ascending = i == 0;

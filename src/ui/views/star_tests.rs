@@ -7,7 +7,7 @@ use egui::{Event, FullOutput, Shape};
 use egui_phosphor::regular as ph;
 
 /// Where `text` was drawn.
-fn drawn(output: &FullOutput, text: &str) -> Vec<Rect> {
+pub(super) fn drawn(output: &FullOutput, text: &str) -> Vec<Rect> {
     let shapes = output.shapes.iter().filter_map(|s| match &s.shape {
         Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
         _ => None,

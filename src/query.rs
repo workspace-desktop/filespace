@@ -17,9 +17,38 @@ use std::time::SystemTime;
 const PAR_THRESHOLD: usize = 8_000;
 
 /// Whether the files that match the filter best come first, instead of the order of their names.
+/// (The tree keeps that order, so that files stay below their folder.)
 pub fn best_match_first(tab: &Tab) -> bool {
-    tab.prefs.sort.key == SortKey::Name && !tab.query.text.trim().is_empty()
+    matches_first(tab, tab.prefs.sort.key)
 }
+
+/// The same, if the files were sorted by `key`.
+pub fn matches_first(tab: &Tab, key: SortKey) -> bool {
+    key == SortKey::Name && !tab.query.text.trim().is_empty() && !tab.tree_active()
+}
+
+/// The order after a click on the heading of `key`. That turns it around if the files are in this order already.
+pub fn sorted_by(tab: &Tab, key: SortKey) -> SortSpec {
+    let now = tab.prefs.sort;
+    let ascending = if now.key != key {
+        key.starts_ascending()
+    } else if tab.free_active() || best_match_first(tab) {
+        now.ascending
+    } else {
+        !now.ascending
+    };
+    SortSpec { key, ascending }
+}
+
+/// Sort the files by what was chosen. Freely placed icons flow from then on, but they stay where they
+/// were put if they only flow because of a filter: without it, they are back there.
+pub fn sort_by(tab: &mut Tab, sort: SortSpec) {
+    tab.prefs.free_placement &= tab.free_requested() && arrangements::filtered(tab);
+    tab.prefs.sort = sort;
+}
+
+/// What people are told while the best match comes first.
+pub const BEST_MATCH_FIRST: &str = "The best match comes first while the filter has text";
 
 /// Recompute `VisibleItems` for a tab.
 /// - hidden entries are dropped unless `cfg.show_hidden` (also applies to flattened descendants)
@@ -55,7 +84,8 @@ pub fn compute_visible(
     // 1. visibility + fuzzy filter -> (index, score)
     let filter_one = |fz: &mut Fuzzy, i: usize| -> Option<(usize, u32)> {
         let e = &entries[i];
-        if !base_visible(e, cfg.show_hidden, q) {
+        // (until the folder is read again after Expand, what was below it is still there)
+        if !base_visible(e, cfg.show_hidden, q) || !flatten && is_from_below(e) {
             return None;
         }
         let score = if text.is_empty() {
@@ -109,8 +139,10 @@ pub fn compute_visible(
     let n_files = matched.len() - n_dirs;
 
     // 4. group assignment
-    let manual = tab.prefs.sort.key == SortKey::Manual || tab.free_requested();
-    let grouper = Grouper::new(if manual {
+    // (where icons can't be placed, such as with a filter, they flow in the order that is chosen for that)
+    let manual = tab.prefs.sort.key == SortKey::Manual || tab.free_active();
+    // (the icons have no headings there, so nobody could open a group that is collapsed)
+    let grouper = Grouper::new(if manual || tab.free_requested() {
         GroupBy::None
     } else {
         tab.prefs.group
@@ -217,8 +249,7 @@ pub fn compute_visible(
 }
 
 fn manual_sort(items: &mut [Item], entries: &[Entry], dir: &Path, tab: &Tab, store: &Arrangements) {
-    if tab.free_requested()
-        && tab.free_active()
+    if tab.free_active()
         && let Some(canvas) = &tab.canvas
     {
         items.sort_by_cached_key(|i| {
@@ -298,6 +329,12 @@ pub fn tree_rows(
     ctx.out
 }
 
+/// Whether Expand has found this in a folder below. (What is starred or recent has a whole path there.)
+fn is_from_below(e: &Entry) -> bool {
+    let parent = e.rel_parent.as_deref().unwrap_or_default();
+    !parent.is_empty() && Path::new(parent).is_relative()
+}
+
 struct TreeCtx<'a> {
     arrangements: &'a Arrangements,
     tab: &'a Tab,
@@ -332,6 +369,8 @@ impl TreeCtx<'_> {
             .iter()
             .enumerate()
             .filter(|(_, e)| self.cfg.show_hidden || !e.hidden)
+            // (see `compute_visible`)
+            .filter(|(_, e)| !is_from_below(e))
             .map(|(idx, e)| Item {
                 idx,
                 group: 0,
@@ -948,6 +987,75 @@ mod tests {
     }
 
     #[test]
+    fn a_click_turns_only_an_order_around_that_is_there() {
+        let mut t = tab_with(vec![file("a", 0)]);
+        let ascending = |t: &Tab, key| {
+            let sort = sorted_by(t, key);
+            assert_eq!(sort.key, key);
+            sort.ascending
+        };
+        assert!(!ascending(&t, SortKey::Name));
+        assert!(!ascending(&t, SortKey::Size));
+        assert!(ascending(&t, SortKey::Type));
+        t.query.text = "a".into();
+        assert!(ascending(&t, SortKey::Name));
+        t.prefs.sort.ascending = false;
+        assert!(!ascending(&t, SortKey::Name));
+        t.query.text.clear();
+        assert!(ascending(&t, SortKey::Name));
+        t.prefs.mode = ViewMode::Grid;
+        t.prefs.free_placement = true;
+        assert!(!ascending(&t, SortKey::Name));
+    }
+
+    /// The tree isn't sorted by how well a file matches.
+    #[test]
+    fn a_click_turns_the_filtered_tree_around() {
+        let mut t = tab_with(vec![file("ba", 0), file("a", 0), file("ab", 0)]);
+        t.prefs.mode = ViewMode::Tree;
+        t.query.text = "a".into();
+        let shown = |t: &Tab| {
+            let (cfg, store) = (Config::default(), Arrangements::default());
+            let rows = tree_rows(t, &cfg, &no_stats, &store);
+            rows.into_iter().map(|(_, e)| e.name).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&t), ["a", "ab", "ba"]);
+        t.prefs.sort = sorted_by(&t, SortKey::Name);
+        assert_eq!(shown(&t), ["ba", "ab", "a"]);
+        t.query.flatten = true;
+        assert!(best_match_first(&t));
+    }
+
+    /// Without a filter, the icons are where they were put.
+    #[test]
+    fn free_icons_are_sorted_while_they_flow() {
+        let mut t = tab_with(vec![file("ab", 1), file("b", 3), file("b2", 2)]);
+        t.prefs.mode = ViewMode::Grid;
+        t.prefs.free_placement = true;
+        t.prefs.sort.key = SortKey::Size;
+        t.prefs.sort.ascending = false;
+        let shown = |t: &Tab| {
+            let (cfg, store) = (Config::default(), Arrangements::default());
+            names(t, &compute_visible(t, &cfg, &no_stats, &store))
+        };
+        assert!(t.free_active());
+        assert_eq!(shown(&t), ["ab", "b", "b2"]);
+        t.query.text = "b".into();
+        assert_eq!(shown(&t), ["b", "b2", "ab"]);
+        // A group that was collapsed in another view hides nothing.
+        t.prefs.group = GroupBy::Size;
+        let (cfg, store) = (Config::default(), Arrangements::default());
+        t.prefs.mode = ViewMode::Details;
+        let groups = compute_visible(&t, &cfg, &no_stats, &store).groups;
+        t.collapsed_groups = groups.into_iter().map(|(label, ..)| label).collect();
+        assert!(shown(&t).is_empty());
+        t.prefs.mode = ViewMode::Grid;
+        assert_eq!(shown(&t), ["b", "b2", "ab"]);
+        t.prefs.sort.key = SortKey::Name;
+        assert_eq!(shown(&t)[2], "ab");
+    }
+
+    #[test]
     fn modified_sort_unknown_last() {
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let mut a = file("a", 0);
@@ -1046,6 +1154,40 @@ mod tests {
         };
         t.query.text = "zzz".into();
         assert!(run(&t, &cfg).is_empty());
+    }
+
+    /// It stays in the listing until the folder is read again. What is starred or recent has a whole path as its place.
+    #[test]
+    fn what_expand_has_found_below_is_only_shown_with_it() {
+        let places = [
+            ("a", None),
+            ("b", Some("")),
+            ("c", Some("x")),
+            ("d", Some("/x")),
+        ];
+        let all = places.map(|(name, place)| {
+            let mut entry = file(name, 0);
+            entry.rel_parent = place.map(str::to_owned);
+            entry
+        });
+        let (mut t, cfg) = (tab_with(all.into()), Config::default());
+        for mode in [
+            ViewMode::Details,
+            ViewMode::Grid,
+            ViewMode::Columns,
+            ViewMode::Tree,
+        ] {
+            t.prefs.mode = mode;
+            for (flatten, shown) in [(true, &["a", "b", "c", "d"][..]), (false, &["a", "b", "d"])] {
+                t.query.flatten = flatten;
+                let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
+                assert_eq!(names(&t, &v), shown, "{mode:?}");
+                assert_eq!(v.n_files, shown.len(), "{mode:?}");
+                let rows = tree_rows(&t, &cfg, &no_stats, &Default::default());
+                let rows: Vec<_> = rows.iter().map(|(_, e)| &e.name).collect();
+                assert_eq!(rows, shown, "{mode:?}");
+            }
+        }
     }
 
     #[test]
