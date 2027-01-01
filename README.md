@@ -201,7 +201,7 @@ inspector; it does not embed an egui window.
 ```sh
 cargo build --release --features gpui-ui --bins
 ./target/release/filespace ~/Downloads       # egui
-./target/release/filespace --select ~/Downloads/a.pdf  # its folder, with the file selected
+./target/release/filespace ~/Downloads/a.pdf # its folder, with the file selected
 ./target/release/filespace-gpui ~/Downloads  # experimental GPUI
 ./packaging/install-gpui.sh               # optional separate launcher
 ```

@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `filespace FILE` opens the folder that the file is in and selects it. It said that the folder can't
+  be read.
 - The view options stay where they are while you change something in them. Going from "Free
   placement" to "Flowing" moved them to the side of their button if there was too little room below.
 - Screen readers say the names of all buttons, fields and lists in the window, in the options and in
