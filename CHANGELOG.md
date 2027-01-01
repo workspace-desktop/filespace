@@ -14,6 +14,7 @@ All notable changes to this project are documented here. The format follows
 
 - `filespace FILE` opens the folder that the file is in and selects it. It said that the folder can't
   be read.
+- In the Workspace desktop, the app icon has the accent color of the desktop. It was always red.
 - The view options stay where they are while you change something in them. Going from "Free
   placement" to "Flowing" moved them to the side of their button if there was too little room below.
 - Screen readers say the names of all buttons, fields and lists in the window, in the options and in
