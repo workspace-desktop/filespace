@@ -1,7 +1,7 @@
 //! Lightweight orbit preview for bounded, geometry-only meshes.
 mod gizmo;
 
-use super::Theme;
+use super::{Theme, dialogs::no_lone_word};
 use cgmath::{InnerSpace, Matrix3, Quaternion, Rad, Rotation3, Vector3};
 use egui::{Color32, PointerButton, Sense, Stroke, Vec2, pos2, vec2};
 use gizmo::{Gizmo, Hit};
@@ -205,21 +205,19 @@ fn show_inner(
         ui.checkbox(&mut state.wire, "Wireframe");
     });
     ui.label(
-        egui::RichText::new(format!(
+        egui::RichText::new(no_lone_word(&format!(
             "{} triangles · Geometry only",
             model.triangles.len()
-        ))
+        )))
         .small()
         .color(theme.text_dim),
     );
     if let Some(note) = &model.note {
+        let note = no_lone_word(note);
         ui.label(egui::RichText::new(note).small().color(theme.warning));
     }
-    ui.label(
-        egui::RichText::new("Drag to rotate · Scroll to zoom · Shift-drag to pan")
-            .small()
-            .color(theme.text_dim),
-    );
+    let how = no_lone_word("Drag to rotate · Scroll to zoom · Shift-drag to pan");
+    ui.label(egui::RichText::new(how).small().color(theme.text_dim));
     let rect = ui.available_rect_before_wrap();
     let overlay = navigate(ui, rect, state, show_gizmo);
     let rotation = Matrix3::from(state.orientation);

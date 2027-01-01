@@ -6,7 +6,7 @@ use crate::fs::playlist::{HOST_LIMIT, Source};
 use crate::fs::web::{
     Address, Client, DOWNLOAD_LIMIT, Fetched, REDIRECT_LIMIT, Stop, WebAccess, keeps_redirecting,
 };
-use crate::ui::{Shared, Theme, dialogs};
+use crate::ui::{Shared, Theme, dialogs, tips::Tip};
 use egui::{Rect, RichText, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::HashSet;
@@ -371,7 +371,9 @@ impl WebState {
                 ui.label(RichText::new(names).small().color(sh.theme.text));
             }
             if gate == Gate::Ask {
-                ui.checkbox(&mut self.never_ask, "Never ask again")
+                const NEVER: &str = "Never ask again";
+                ui.checkbox(&mut self.never_ask, dialogs::no_lone_word(NEVER))
+                    .called(NEVER)
                     .on_hover_text(dialogs::no_lone_word(
                         "Web addresses you open connect at once from now on. Files that lead to the web still wait for you to press Play. You can change this in Options.",
                     ));

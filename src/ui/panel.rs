@@ -188,7 +188,7 @@ pub fn show(
                     .truncate()
                     .show_tooltip_when_elided(false),
                 )
-                .on_hover_text(repo.tooltip());
+                .on_hover_text(super::dialogs::no_lone_word(&repo.tooltip()));
             },
         );
     }
@@ -1502,7 +1502,7 @@ const HEADING: f32 = 0.86;
 fn section_label(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.add_space(4.0);
     ui.label(
-        RichText::new(text)
+        RichText::new(super::dialogs::no_lone_word(text))
             .size(body_font(ui).size * HEADING)
             .strong()
             .color(theme.text_dim),
@@ -1702,9 +1702,10 @@ pub(super) fn highest_view_popover(ui: &Ui) -> f32 {
     // (with a wide font, some of them have two lines)
     let height = |text: &str| {
         let color = Color32::PLACEHOLDER;
+        let text = super::dialogs::no_lone_word(text);
         let text = ui
             .painter()
-            .layout(text.into(), small.clone(), color, VIEW_POPOVER_WIDTH);
+            .layout(text, small.clone(), color, VIEW_POPOVER_WIDTH);
         text.size().y.ceil()
     };
     let headings: f32 = headings.map(height).iter().sum();
@@ -2745,7 +2746,8 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
         .show(ui, |ui| {
             menu::flat_rows(ui);
             if tab.visible.type_counts.is_empty() {
-                ui.label(RichText::new("No types in this folder").color(theme.text_dim));
+                let text = super::dialogs::no_lone_word("No types in this folder");
+                ui.label(RichText::new(text).color(theme.text_dim));
             }
             for (ext, count) in &tab.visible.type_counts {
                 let label = icons::type_label_ext(ext);

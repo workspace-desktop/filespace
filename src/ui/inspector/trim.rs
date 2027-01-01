@@ -911,7 +911,7 @@ impl Edit {
         );
         let Some(est) = estimate else {
             ui.label(
-                RichText::new("Size unavailable for this selection.")
+                RichText::new(no_lone_word("Size unavailable for this selection."))
                     .small()
                     .color(theme.text_dim),
             );
@@ -954,14 +954,13 @@ impl Edit {
             painter.rect_filled(fill, 3.0, if larger { theme.warning } else { theme.accent });
         }
         if !est.detail.is_empty() {
-            ui.label(RichText::new(&est.detail).small().color(theme.text_dim));
+            let detail = no_lone_word(&est.detail);
+            ui.label(RichText::new(detail).small().color(theme.text_dim));
         }
         if est.rough {
-            ui.label(
-                RichText::new("Approximate — actual size varies with scene complexity.")
-                    .small()
-                    .color(theme.text_dim.gamma_multiply(0.8)),
-            );
+            let about = no_lone_word("Approximate — actual size varies with scene complexity.");
+            let color = theme.text_dim.gamma_multiply(0.8);
+            ui.label(RichText::new(about).small().color(color));
         }
     }
 
@@ -1443,7 +1442,7 @@ fn paint_stage_loading(ui: &mut Ui, theme: &Theme, rect: Rect, label: &str) {
     );
     child.spacing_mut().item_spacing.y = 10.0;
     child.add(egui::Spinner::new().size(SPINNER_SIZE).color(theme.accent));
-    child.label(RichText::new(label).color(theme.text_dim));
+    child.label(RichText::new(no_lone_word(label)).color(theme.text_dim));
 }
 
 fn paint_stage_error(ui: &Ui, theme: &Theme, rect: Rect, error: &str) {
@@ -1457,7 +1456,7 @@ fn paint_stage_error(ui: &Ui, theme: &Theme, rect: Rect, error: &str) {
         theme.error,
     );
     let galley = painter.layout(
-        error.to_string(),
+        no_lone_word(error),
         FontId::proportional(13.0),
         theme.text,
         (rect.width() - 48.0).max(80.0),
@@ -2643,7 +2642,7 @@ fn draw_transport_row(
                 );
                 response
                     .clone()
-                    .on_hover_text("Enter seconds, m:ss or h:mm:ss.");
+                    .on_hover_text(no_lone_word("Enter seconds, m:ss or h:mm:ss."));
             }
             if response.lost_focus() {
                 let old = [edit.range.start, edit.range.end][idx];
@@ -2874,7 +2873,7 @@ fn draw_options_card(
                 sum_painter.galley(pos2(x, cy - size_g.size().y * 0.5), size_g, theme.text_dim);
             } else {
                 let combined = summary.plain_text();
-                bar_resp.on_hover_text(&combined);
+                bar_resp.on_hover_text(no_lone_word(&combined));
                 let elided = middle_elide(&combined, avail, |s| {
                     sum_painter
                         .layout_no_wrap(s.to_string(), sum_font.clone(), theme.text)
@@ -2910,7 +2909,7 @@ fn draw_options_card(
                                     && let Some(err) = edit.validation(&edit.job(path))
                                 {
                                     ui.add_space(6.0);
-                                    ui.colored_label(theme.error, err);
+                                    ui.colored_label(theme.error, no_lone_word(&err));
                                 }
                             });
                     });
@@ -3103,7 +3102,7 @@ fn draw_footer(
                 None => copy_name,
             };
             ui.interact(left_rect, ui.id().with("trim-footer-name"), Sense::hover())
-                .on_hover_text(tip);
+                .on_hover_text(no_lone_word(&tip));
         }
     }
 
@@ -3809,6 +3808,30 @@ mod tests {
             fast_unavailable_note(false),
             "This audio format can't be cut without re-encoding."
         );
+    }
+
+    #[test]
+    fn no_option_ends_with_a_single_word() {
+        let (ctx, theme) = (egui::Context::default(), Theme::filespace_dark());
+        let rough = SizeEstimate {
+            bytes: 20_000_000,
+            original_bytes: 50_000_000,
+            detail: "H.264 CRF 23 · 1080p · AAC 192 kbps".into(),
+            rough: true,
+        };
+        let mut edit = Edit::new(sample_video_info(), Path::new("clip.mp4")).unwrap();
+        for (exact, estimate) in [(false, None), (true, None), (true, Some(&rough))] {
+            edit.exact = exact;
+            for width in 150..420 {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_max_width(width as f32);
+                    edit.options_body(ui, &theme, false, estimate);
+                });
+                output.textures_delta.clear();
+                let lone = crate::ui::dialogs::lone_words(&output.shapes);
+                assert!(lone.is_empty(), "{width}: {lone:?}");
+            }
+        }
     }
 
     #[test]

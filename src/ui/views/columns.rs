@@ -139,6 +139,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                             let items = column.entries.iter().collect::<Vec<_>>();
                             match &column.source.listing.state {
                                 ScanState::Error(error) => {
+                                    let error = crate::ui::dialogs::no_lone_word(error);
                                     ui.colored_label(sh.theme.error, error);
                                 }
                                 ScanState::Loading | ScanState::Idle => {

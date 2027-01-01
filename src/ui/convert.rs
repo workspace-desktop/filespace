@@ -389,7 +389,7 @@ impl Dialog {
                         let infos = match &self.result {
                             Some(Ok(v)) => v,
                             Some(Err(e)) => {
-                                ui.colored_label(theme.error, e);
+                                ui.colored_label(theme.error, dialogs::no_lone_word(e));
                                 return;
                             }
                             None => {
@@ -460,7 +460,7 @@ impl Dialog {
                             "Moves the original to the Trash. Undo brings it back.",
                         );
                         if let Some((_, Some(e))) = &self.validation {
-                            ui.colored_label(theme.error, e);
+                            ui.colored_label(theme.error, dialogs::no_lone_word(e));
                         } else {
                             valid = true;
                         }
@@ -673,11 +673,11 @@ pub(super) fn quality_control(ui: &mut Ui, t: &Theme, s: &mut Settings, all_vide
     let video = s.video(all_video);
     section(ui, t, "Quality");
     if video.is_none() && matches!(s.audio, AudioFormat::Flac | AudioFormat::Wav) {
-        let label = RichText::new(if s.audio == AudioFormat::Flac {
+        let label = RichText::new(dialogs::no_lone_word(if s.audio == AudioFormat::Flac {
             "Lossless compression"
         } else {
             "Uncompressed · 16-bit PCM"
-        });
+        }));
         ui.label(if super::panel::compact_media_controls(ui) {
             label.small().color(t.text_dim)
         } else {

@@ -107,8 +107,8 @@ pub fn show(ctx: &egui::Context, sh: &mut Shared, copied: &mut bool) -> bool {
                 ui.label(RichText::new("Filespace").size(24.0).color(theme.text));
                 ui.label(RichText::new(format!("Version {}", version())).color(theme.text));
                 let [name, screen] = system();
-                let system = RichText::new(format!("{name} · {screen}")).small();
-                ui.label(system.color(theme.text_dim));
+                let system = dialogs::no_lone_word(&format!("{name} · {screen}"));
+                ui.label(RichText::new(system).small().color(theme.text_dim));
                 ui.add_space(8.0);
                 ui.label(dialogs::even_text(ui, WHAT, TextStyle::Body, theme.text));
             });

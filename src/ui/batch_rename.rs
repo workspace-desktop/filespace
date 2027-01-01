@@ -861,7 +861,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
             ui.separator();
             if ui
                 .checkbox(&mut state.protect_ext, "Protect extensions")
-                .on_hover_text("Transforms do not touch file extensions")
+                .on_hover_text(no_lone_word("Transforms do not touch file extensions"))
                 .changed()
             {
                 edit = Some("protect".into());

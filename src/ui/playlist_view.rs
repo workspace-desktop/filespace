@@ -2,6 +2,7 @@
 use crate::fs::playlist::{self, Entry, List, Playlist, Source};
 use crate::fs::web::Address;
 use crate::ui::Theme;
+use crate::ui::dialogs::no_lone_word;
 use crate::ui::tips::{Tip, with_cut};
 use egui::{Sense, TextStyle, TextWrapMode, WidgetText, pos2, vec2};
 use egui_phosphor::regular as ph;
@@ -139,6 +140,7 @@ impl ListView {
                     None
                 };
                 if let Some(note) = note {
+                    let note = no_lone_word(&note);
                     ui.label(egui::RichText::new(note).small().color(t.text_dim));
                 }
             });

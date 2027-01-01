@@ -196,7 +196,8 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                     _ => {}
                 }
                 if !parts.is_empty() {
-                    ui.label(RichText::new(parts.join("  ·  ")).small().color(t.text_dim));
+                    let text = no_lone_word(&parts.join("  ·  "));
+                    ui.label(RichText::new(text).small().color(t.text_dim));
                 }
                 if !j.current.is_empty() {
                     ui.add(
@@ -207,7 +208,11 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
             } else {
-                let (summary, color) = summary(j, t);
+                let (mut summary, color) = summary(j, t);
+                // (people copy what went wrong, and there can be a path in it)
+                if !matches!(j.state, JobState::Failed(_)) {
+                    summary = no_lone_word(&summary);
+                }
                 ui.add(egui::Label::new(RichText::new(summary).small().color(color)).wrap());
                 if !j.errors.is_empty() {
                     let n = j.errors.len();
@@ -328,7 +333,6 @@ fn summary(j: &JobStatus, t: &Theme) -> (String, Color32) {
             }
             (parts.join(", "), t.warning)
         }
-        // (not `no_lone_word`: people copy this, and it can have a path in it)
         JobState::Failed(msg) => (format!("Failed: {msg}"), t.error),
         JobState::Canceled => (
             format!(
@@ -423,11 +427,12 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 .parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+            let text = no_lone_word(&format!("“{name}” already exists in {dir}."));
             ui.add(
-                egui::Label::new(
-                    RichText::new(format!("“{name}” already exists in {dir}.")).color(t.text_dim),
-                )
-                .wrap(),
+                egui::Label::new(RichText::new(text).color(t.text_dim))
+                    .wrap()
+                    // (the whole paths are below)
+                    .selectable(false),
             );
             ui.add_space(8.0);
 
@@ -452,7 +457,8 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 );
                 ui.add_space(8.0);
             }
-            ui.checkbox(&mut apply_all, "Apply to all remaining conflicts");
+            const ALL: &str = "Apply to all remaining conflicts";
+            ui.checkbox(&mut apply_all, no_lone_word(ALL)).called(ALL);
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
@@ -573,6 +579,46 @@ mod tests {
             _ => false,
         };
         assert!(output.shapes.iter().any(|drawn| is_it(&drawn.shape)));
+    }
+
+    #[test]
+    fn no_card_ends_with_a_single_word() {
+        const MB: u64 = 1_000_000;
+        let (ctx, theme) = (egui::Context::default(), Theme::filespace_dark());
+        let states = [
+            JobState::Running,
+            JobState::Partial,
+            JobState::Completed,
+            JobState::Canceled,
+        ];
+        for state in states {
+            let job = JobStatus {
+                state,
+                skipped: vec!["/one".into()],
+                ..status(20 * MB, 50 * MB, 1, 5)
+            };
+            let mut lines = 0;
+            for size in 16..120 {
+                let size = size as f32 / 2.0;
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    // (for the speed and the time that is left)
+                    ui.data_mut(|d| d.insert_temp(Id::new(("job-start", job.id)), 0.0));
+                    let small = egui::FontId::proportional(size);
+                    let styles = &mut ui.style_mut().text_styles;
+                    styles.insert(egui::TextStyle::Small, small);
+                    card(ui, &job, &theme, 10.0, &mut vec![]);
+                });
+                output.textures_delta.clear();
+                let lone = crate::ui::dialogs::lone_words(&output.shapes);
+                assert!(lone.is_empty(), "{size}: {lone:?}");
+                for drawn in &output.shapes {
+                    if let egui::Shape::Text(text) = &drawn.shape {
+                        lines = lines.max(text.galley.rows.len());
+                    }
+                }
+            }
+            assert!(lines > 1, "{:?} never wraps", job.state);
+        }
     }
 
     #[test]

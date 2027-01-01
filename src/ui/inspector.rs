@@ -1798,10 +1798,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     });
                     egui::Frame::NONE.inner_margin(12.).show(ui2, |ui| {
                         ui.heading(&font.family);
-                        ui.label(
-                            egui::RichText::new(format!("{} · {} glyphs", font.style, font.glyphs))
-                                .color(sh.theme.text_dim),
-                        );
+                        let about = format!("{} · {} glyphs", font.style, font.glyphs);
+                        let about = egui::RichText::new(dialogs::no_lone_word(&about));
+                        ui.label(about.color(sh.theme.text_dim));
                         ui.add_space(12.);
                         // (with and without the bar: a lower picture could need none, and it would come and go)
                         let bar = ui.spacing().scroll.allocated_width();
@@ -2590,7 +2589,7 @@ fn toolbar(
         let globe = RichText::new(ph::GLOBE).size(17.0).color(t.accent);
         let globe = ui.add(egui::Label::new(globe).sense(Sense::hover()));
         globe.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, tip));
-        globe.on_hover_text(tip);
+        globe.on_hover_text(dialogs::no_lone_word(tip));
     }
     // file name, right-aligned
     let name = if collection {
@@ -2707,6 +2706,7 @@ fn note(ui: &mut egui::Ui, t: &Theme, parts: &[String]) {
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let text = dialogs::no_lone_word(&text);
             ui.label(RichText::new(text).small().color(t.text_dim));
         });
 }
@@ -2836,7 +2836,7 @@ fn hex_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, lines: &[String], t
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button(format!("{}  Open", ph::ARROW_SQUARE_OUT))
-                .on_hover_text("Open with the default application")
+                .on_hover_text(dialogs::no_lone_word("Open with the default application"))
                 .clicked()
             {
                 sh.act(Action::Open {
@@ -3084,7 +3084,9 @@ fn player_view(
     {
         let ui = &mut controls;
         let mut keep = sh.cfg.inspector_keep_playing;
-        let follow = ui.checkbox(&mut keep, "Keep playing when switching files")
+        const KEEP: &str = "Keep playing when switching files";
+        let follow = ui.checkbox(&mut keep, dialogs::no_lone_word(KEEP))
+                .called(KEEP)
                 .on_hover_text(dialogs::no_lone_word("While playing, start the next selected media file automatically. Pause to stop. Other files stop sound but preserve this play state."));
         if follow.changed() {
             if follow.contains_pointer() {
@@ -3208,11 +3210,8 @@ fn player_view(
                 bottom: 2,
             };
             egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-                let line = ui.label(
-                    RichText::new(format!("Instruments: {label}"))
-                        .small()
-                        .color(t.text_dim),
-                );
+                let text = dialogs::no_lone_word(&format!("Instruments: {label}"));
+                let line = ui.label(RichText::new(text).small().color(t.text_dim));
                 if let Some(warning) = warning {
                     line.on_hover_text(dialogs::no_lone_word(warning));
                 }
@@ -3506,9 +3505,9 @@ fn player_view(
                                     sh.cfg.inspector_module_compact,
                                     RichText::new("Compact").font(font.clone()),
                                 )
-                                .on_hover_text(
+                                .on_hover_text(dialogs::no_lone_word(
                                     "Show only notes and instruments, to fit more channels",
-                                );
+                                ));
                             if compact.clicked() {
                                 compact.surrender_focus();
                                 sh.run(CommandId::ToggleModuleCompact);
@@ -3558,6 +3557,7 @@ fn player_view(
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(10, 2))
                 .show(ui, |ui| {
+                    let note = dialogs::no_lone_word(note);
                     ui.label(RichText::new(note).small().color(t.text_dim));
                 });
         }
@@ -4074,7 +4074,7 @@ fn unsupported(
             continue;
         }
         let g = ui.painter().layout(
-            text,
+            dialogs::no_lone_word(&text),
             FontId::proportional(sh.cfg.ui_font_size),
             col,
             (rect.width() - 24.0).max(40.0),
@@ -4100,7 +4100,9 @@ fn unsupported(
                 b,
                 egui::Button::new(label).wrap_mode(egui::TextWrapMode::Truncate),
             )
-            .on_hover_text("Open in the default application for this file type");
+            .on_hover_text(dialogs::no_lone_word(
+                "Open in the default application for this file type",
+            ));
         if resp.clicked() {
             sh.act(Action::Open {
                 path: path.to_path_buf(),
