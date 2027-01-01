@@ -61,21 +61,37 @@ fn give_name(node: &mut Node, name: &str) {
 
 /// Everything in `add` that has no name for screen readers gets this one: the fields of a setting.
 pub fn name_all<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    for_all(ui, add, |node| give_name(node, name))
+}
+
+/// The names of everything in `add` say at the end which of several alike it belongs to.
+pub fn tell_apart<R>(ui: &mut Ui, which: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    for_all(ui, add, |node| {
+        if let Some(name) = node.label().filter(|name| says_something(name)) {
+            node.set_label(format!("{name}, {which}"));
+        }
+    })
+}
+
+/// `change` is for what a screen reader knows of each item in `add` that can be used, or that is switched off.
+fn for_all<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R, change: impl Fn(&mut Node)) -> R {
     let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     let drawn = |from| {
         ctx.viewport(|now| {
-            let is_on = now.this_pass.accesskit_state.is_some();
-            let all = is_on.then(|| now.this_pass.widgets.get_layer(layer).skip(from));
-            let all = all.into_iter().flatten();
-            all.map(|item| (item.id, item.sense)).collect::<Vec<_>>()
+            let Some(said) = &now.this_pass.accesskit_state else {
+                return vec![];
+            };
+            let is_off = |id| said.nodes.get(id).is_some_and(Node::is_disabled);
+            let all = now.this_pass.widgets.get_layer(layer).skip(from);
+            all.filter(|item| item.sense.interactive() || is_off(&item.id))
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
         })
     };
     let before = ctx.viewport(|now| now.this_pass.widgets.get_layer(layer).count());
     let result = add(ui);
-    for (id, sense) in drawn(before) {
-        if sense.interactive() {
-            ctx.accesskit_node_builder(id, |node| give_name(node, name));
-        }
+    for id in drawn(before) {
+        ctx.accesskit_node_builder(id, &change);
     }
     result
 }

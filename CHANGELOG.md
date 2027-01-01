@@ -25,8 +25,8 @@ All notable changes to this project are documented here. The format follows
 - In the Workspace desktop, the app icon has the accent color of the desktop. It was always red.
 - The view options stay where they are while you change something in them. Going from "Free
   placement" to "Flowing" moved them to the side of their button if there was too little room below.
-- Screen readers say the names of all buttons, fields and lists in the window, in the options and in
-  the Inspector. Most buttons are only an icon, and had none.
+- Screen readers say the names of all buttons, fields and lists in the window, in the options, in
+  Batch Rename and in the Inspector. Most buttons are only an icon, and had none.
 - A single letter that is set as the key for a command is no longer typed into the field as well.
 - A key that is still held, such as Enter, isn't taken for the new key of a command in the options.
 - After ejecting a drive, the message that it can be removed also shows while the sidebar is hidden.

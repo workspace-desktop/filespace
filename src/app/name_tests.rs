@@ -1,7 +1,8 @@
 use super::*;
 use crate::fs::web::{Address, Fetched};
 use crate::model::{GroupBy, ViewMode};
-use crate::ui::web_media::Step;
+use crate::ui::batch_rename::{BatchRenameState, CaseMode, DateSource, InsertAt, Step};
+use crate::ui::web_media;
 use crate::workspace::TabId;
 use egui::accesskit::{Action as Does, Node, NodeId, Role, Toggled, TreeUpdate};
 use egui::{Event, Id, Key, Modifiers, Rect, pos2, vec2};
@@ -665,7 +666,7 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
         (Ok(Fetched::Page), "Button: Open in browser"),
         (Err("It did not answer".to_owned()), "Button: Try again"),
     ] {
-        window.app.inspector.web.item.as_mut().unwrap().step = Step::Ready(answer);
+        window.app.inspector.web.item.as_mut().unwrap().step = web_media::Step::Ready(answer);
         has(&window.look("no media"), &[button]);
     }
     window.app.inspector.web.close();
@@ -764,6 +765,126 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
     });
     window.wait_for("CheckBox: Apply to all remaining conflicts, not ticked");
     window.app.ops.cancel(copy);
+
+    let files = ["notes.md", "plain.txt"].map(|name| dir.join(name));
+    window.app.ws.tab_mut().selection = files.into_iter().collect();
+    window.app.run(&ctx, CommandId::BatchRename);
+    let Some(Popup::BatchRename(batch)) = &mut window.app.popup else {
+        panic!("no batch rename");
+    };
+    let text = String::new;
+    batch.steps = vec![
+        Step::Replace {
+            find: text(),
+            replace: text(),
+            case_sensitive: false,
+        },
+        Step::Remove { first: 0, last: 0 },
+        Step::Insert {
+            text: text(),
+            at: InsertAt::Position(2),
+        },
+        Step::Number {
+            start: 1,
+            step: 1,
+            pad: 2,
+            at: InsertAt::Start,
+            template: text(),
+        },
+        Step::Date {
+            source: DateSource::Today,
+            format: text(),
+            at: InsertAt::End,
+            template: text(),
+        },
+        Step::Case(CaseMode::Upper),
+        Step::Trim { collapse: true },
+    ];
+    batch.manual[0] = Some("a/b".into());
+    let said = window.look("Batch Rename");
+    has(
+        &said,
+        &[
+            "Button: Undo, off",
+            "Button: Add step: Find & Replace",
+            "TextInput: Find, step 1",
+            "Button: Case sensitive, step 1, not pressed",
+            "Button: Move step 1 down",
+            "TextInput: New name for plain.txt",
+        ],
+    );
+    has(
+        &said,
+        &[
+            "SpinButton: First characters to remove, step 2",
+            "SpinButton: Position, step 3",
+            "ComboBox: Which date, step 5",
+            "Button: Discard the new name for notes.md",
+        ],
+    );
+    let is_wrong = |said: &String| said.starts_with("TextInput: New name for notes.md, ");
+    assert!(said.iter().any(is_wrong), "nothing says why: {said:#?}");
+    let Some(Popup::BatchRename(batch)) = &mut window.app.popup else {
+        panic!("no batch rename");
+    };
+    let insert = batch.steps[2].clone();
+    batch.steps = vec![insert.clone(), insert];
+    let mut said = window.look("two steps of the same kind");
+    for step in ["step 1", "step 2"] {
+        for field in [
+            "TextInput: Text to insert",
+            "SpinButton: Position",
+            "ComboBox: Where",
+        ] {
+            has(&said, &[&format!("{field}, {step}")]);
+        }
+    }
+    said.retain(|said| said.contains("step "));
+    said.sort();
+    let count = said.len();
+    said.dedup();
+    assert!(said.len() == count && count > 6, "{said:#?}");
+    // (a single step needs no number)
+    let Some(Popup::BatchRename(batch)) = &mut window.app.popup else {
+        panic!("no batch rename");
+    };
+    batch.steps.truncate(1);
+    has(&window.look("Batch Rename"), &["TextInput: Text to insert"]);
+    // (the same name in two folders)
+    let folders = [dir.clone(), dir.join("inside")];
+    let files = folders.each_ref().map(|folder| folder.join("notes.md"));
+    let mut batch = BatchRenameState::new(files.to_vec()).unwrap();
+    batch.manual = vec![Some("new.md".into()); 2];
+    window.app.popup = Some(Popup::BatchRename(batch));
+    let said = window.look("two files with the same name");
+    for folder in &folders {
+        let file = format!("notes.md in {}", crate::ui::goto::display_path(folder));
+        has(
+            &said,
+            &[
+                &format!("TextInput: New name for {file}"),
+                &format!("Button: Discard the new name for {file}"),
+            ],
+        );
+    }
+    let convert = crate::ui::convert::Dialog::of_video(
+        dir.join("video.mp4"),
+        window.app.cfg.media_convert,
+        ctx.clone(),
+    );
+    window.app.popup = Some(Popup::Convert(convert));
+    has(
+        &window.look("Convert"),
+        &[
+            "Slider: Quality",
+            "RadioButton: Replace the original, not pressed",
+            "Button: Remove, Audio, not pressed",
+            // (the video isn't that large)
+            "Button: 1080p, Resolution, not pressed, off",
+        ],
+    );
+    window.app.popup = None;
+
     window.app.run(&ctx, CommandId::Properties);
     window.wait_for("CheckBox: Owner: Read, ticked");
     window.app.popup = None;

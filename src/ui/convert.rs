@@ -353,6 +353,39 @@ impl Dialog {
         }
     }
 
+    /// One that knows its video already, which isn't there.
+    #[cfg(test)]
+    pub fn of_video(path: PathBuf, settings: Settings, ctx: egui::Context) -> Self {
+        let stream = |kind, codec: &str| media::Stream {
+            index: 0,
+            kind,
+            codec: codec.into(),
+            width: 1280,
+            height: 720,
+            pixel_format: "yuv420p".into(),
+            frame_rate: None,
+            channels: None,
+            sample_rate: None,
+            bit_rate: None,
+        };
+        let info = MediaInfo {
+            duration: 1.0,
+            format: "mp4".into(),
+            size: 1,
+            streams: vec![
+                stream(media::Kind::Video, "h264"),
+                stream(media::Kind::Audio, "aac"),
+            ],
+        };
+        let dialog = Self::new(vec![path], settings, ctx);
+        // (that there is no such file)
+        let _ = dialog.inputs.probes.recv();
+        Self {
+            result: Some(Ok(vec![info])),
+            ..dialog
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, sh: &mut Shared) -> bool {
         if !palette::take_key(ctx, Key::Escape).is_empty() {
             return false;
@@ -592,42 +625,45 @@ pub(super) fn segmented_row(
     disabled: &[Option<String>],
 ) -> Option<usize> {
     section(ui, t, label);
-    if ui.available_width()
-        >= if super::panel::compact_media_controls(ui) {
-            200.
-        } else {
-            400.
-        }
-    {
-        return super::panel::segmented(
-            ui,
-            t,
-            ui.id().with(label),
-            items,
-            Some(selected),
-            false,
-            disabled,
-        );
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(5., 4.);
-        let mut clicked = None;
-        for (i, (_, text)) in items.iter().enumerate() {
-            let reason = disabled.get(i).and_then(Option::as_ref);
-            let button = egui::Button::selectable(selected == i, dialogs::on_button(ui, text));
-            let response = ui.add_enabled(reason.is_none(), button).called(text);
-            if let Some(reason) = reason {
-                response.disabled_hover_text(reason);
-            } else if response.clicked() {
-                if response.clicked_by(egui::PointerButton::Primary) {
-                    response.surrender_focus();
-                }
-                clicked = Some(i);
+    // (screen readers only say "Remove" otherwise, and not what)
+    super::tips::tell_apart(ui, label, |ui| {
+        if ui.available_width()
+            >= if super::panel::compact_media_controls(ui) {
+                200.
+            } else {
+                400.
             }
+        {
+            return super::panel::segmented(
+                ui,
+                t,
+                ui.id().with(label),
+                items,
+                Some(selected),
+                false,
+                disabled,
+            );
         }
-        clicked
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5., 4.);
+            let mut clicked = None;
+            for (i, (_, text)) in items.iter().enumerate() {
+                let reason = disabled.get(i).and_then(Option::as_ref);
+                let button = egui::Button::selectable(selected == i, dialogs::on_button(ui, text));
+                let response = ui.add_enabled(reason.is_none(), button).called(text);
+                if let Some(reason) = reason {
+                    response.disabled_hover_text(reason);
+                } else if response.clicked() {
+                    if response.clicked_by(egui::PointerButton::Primary) {
+                        response.surrender_focus();
+                    }
+                    clicked = Some(i);
+                }
+            }
+            clicked
+        })
+        .inner
     })
-    .inner
 }
 
 pub(super) fn format_controls(

@@ -14,11 +14,14 @@
 
 use crate::commands::Action;
 use crate::ui::dialogs::no_lone_word_in;
+use crate::ui::goto::display_path;
 use crate::ui::menu;
 use crate::ui::palette;
-use crate::ui::{Shared, Theme, tips::Tip};
+use crate::ui::tips::{Tip, name_all, tell_apart};
+use crate::ui::{Shared, Theme};
 use egui::{Id, Key, RichText, vec2};
 use egui_phosphor::regular as ph;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -368,6 +371,8 @@ struct ItemMeta {
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
     id: u64,
+    /// The folder it is in, if another one has the same name. For screen readers.
+    folder: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -399,7 +404,7 @@ impl BatchRenameState {
     /// Fails if a drive doesn't answer.
     pub fn new(paths: Vec<PathBuf>) -> Result<BatchRenameState, String> {
         let found = crate::fs::mounts::look(&paths, |p| std::fs::metadata(p).ok())?;
-        let meta: Vec<ItemMeta> = paths
+        let mut meta: Vec<ItemMeta> = paths
             .iter()
             .zip(found)
             .map(|(p, m)| ItemMeta {
@@ -412,8 +417,18 @@ impl BatchRenameState {
                 modified: m.as_ref().and_then(|m| m.modified().ok()),
                 created: m.as_ref().and_then(|m| m.created().ok()),
                 id: stable_hash(p.as_os_str().as_encoded_bytes()),
+                folder: None,
             })
             .collect();
+        let mut named = HashMap::<String, usize>::new();
+        for m in &meta {
+            *named.entry(m.original.clone()).or_default() += 1;
+        }
+        for (m, p) in meta.iter_mut().zip(&paths) {
+            if named[&m.original] > 1 {
+                m.folder = p.parent().map(display_path);
+            }
+        }
         let items: Vec<(PathBuf, String)> = paths
             .into_iter()
             .zip(meta.iter())
@@ -571,22 +586,24 @@ fn at_combo(
         InsertAt::Position(_) => "at position",
     };
     let mut v = *at;
-    menu::combo(
-        ui,
-        egui::ComboBox::from_id_salt(salt)
-            .selected_text(label(at))
-            .width(96.0),
-        |ui| {
-            for o in [InsertAt::Start, InsertAt::End, InsertAt::Position(0)] {
-                let sel = std::mem::discriminant(&v) == std::mem::discriminant(&o);
-                if ui.add(menu::Row::choice(sel, label(&o))).clicked() && !sel {
-                    v = o;
+    name_all(ui, "Where", |ui| {
+        menu::combo(
+            ui,
+            egui::ComboBox::from_id_salt(salt)
+                .selected_text(label(at))
+                .width(96.0),
+            |ui| {
+                for o in [InsertAt::Start, InsertAt::End, InsertAt::Position(0)] {
+                    let sel = std::mem::discriminant(&v) == std::mem::discriminant(&o);
+                    if ui.add(menu::Row::choice(sel, label(&o))).clicked() && !sel {
+                        v = o;
+                    }
                 }
-            }
-        },
-    );
+            },
+        );
+    });
     if let InsertAt::Position(p) = &mut v
-        && ui.add(egui::DragValue::new(p).range(0..=255)).changed()
+        && number(ui, "Position", p, 0..=255)
     {
         *edit = Some(key.clone());
     }
@@ -596,24 +613,30 @@ fn at_combo(
     }
 }
 
+/// `name`: what screen readers say, and `hint`: what it shows while it is empty.
 fn text_field(
     ui: &mut egui::Ui,
+    name: &str,
     s: &mut String,
-    width: f32,
-    hint: &str,
+    (width, hint): (f32, &str),
     edit: &mut Option<String>,
     key: String,
 ) {
-    if ui
-        .add(
-            egui::TextEdit::singleline(s)
-                .desired_width(width)
-                .hint_text(hint),
-        )
-        .changed()
-    {
+    let field = egui::TextEdit::singleline(s).desired_width(width);
+    if ui.add(field.hint_text(hint)).named(name).changed() {
         *edit = Some(key);
     }
+}
+
+/// Returns whether it has changed.
+fn number<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    name: &str,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> bool {
+    let field = egui::DragValue::new(value).range(range);
+    ui.add(field).named(name).changed()
 }
 
 /// Draw the controls of one step; sets `edit` to a coalescing key when something changed.
@@ -626,12 +649,15 @@ fn step_ui(ui: &mut egui::Ui, i: usize, step: &mut Step, theme: &Theme, edit: &m
             replace,
             case_sensitive,
         } => {
-            text_field(ui, find, 140.0, "find", edit, k("find"));
+            text_field(ui, "Find", find, (140.0, "find"), edit, k("find"));
             ui.label("→");
-            text_field(ui, replace, 140.0, "replace with", edit, k("replace"));
+            let hint = (140.0, "replace with");
+            text_field(ui, "Replace with", replace, hint, edit, k("replace"));
+            let about = "Case sensitive";
             if ui
                 .toggle_value(case_sensitive, "Aa")
-                .on_hover_text("Case sensitive")
+                .called(about)
+                .tip(about)
                 .changed()
             {
                 *edit = Some(k("case"));
@@ -639,24 +665,18 @@ fn step_ui(ui: &mut egui::Ui, i: usize, step: &mut Step, theme: &Theme, edit: &m
         }
         Step::Remove { first, last } => {
             ui.label("first");
-            if ui.add(egui::DragValue::new(first).range(0..=255)).changed() {
+            if number(ui, "First characters to remove", first, 0..=255) {
                 *edit = Some(k("first"));
             }
             ui.label("and last");
-            if ui.add(egui::DragValue::new(last).range(0..=255)).changed() {
+            if number(ui, "Last characters to remove", last, 0..=255) {
                 *edit = Some(k("last"));
             }
             ui.label("characters");
         }
         Step::Insert { text, at } => {
-            text_field(
-                ui,
-                text,
-                160.0,
-                "text, {n}, {date}, {name}, {id}",
-                edit,
-                k("text"),
-            );
+            let hint = (160.0, "text, {n}, {date}, {name}, {id}");
+            text_field(ui, "Text to insert", text, hint, edit, k("text"));
             at_combo(ui, &k("at"), at, edit, k("pos"));
         }
         Step::Case(mode) => {
@@ -687,17 +707,23 @@ fn step_ui(ui: &mut egui::Ui, i: usize, step: &mut Step, theme: &Theme, edit: &m
             at,
             template,
         } => {
-            text_field(ui, template, 70.0, "{n}", edit, k("tpl"));
+            let name = "Text with the number";
+            text_field(ui, name, template, (70.0, "{n}"), edit, k("tpl"));
             ui.label("start");
-            if ui.add(egui::DragValue::new(start)).changed() {
+            if number(ui, "First number", start, i64::MIN..=i64::MAX) {
                 *edit = Some(k("start"));
             }
             ui.label("step");
-            if ui.add(egui::DragValue::new(step)).changed() {
+            if number(
+                ui,
+                "Step from one number to the next",
+                step,
+                i64::MIN..=i64::MAX,
+            ) {
                 *edit = Some(k("step"));
             }
             ui.label("digits");
-            if ui.add(egui::DragValue::new(pad).range(0..=12)).changed() {
+            if number(ui, "Digits", pad, 0..=12) {
                 *edit = Some(k("pad"));
             }
             at_combo(ui, &k("at"), at, edit, k("pos"));
@@ -708,28 +734,32 @@ fn step_ui(ui: &mut egui::Ui, i: usize, step: &mut Step, theme: &Theme, edit: &m
             at,
             template,
         } => {
-            text_field(ui, template, 80.0, "{date}", edit, k("tpl"));
+            let name = "Text with the date";
+            text_field(ui, name, template, (80.0, "{date}"), edit, k("tpl"));
             let mut v = *source;
-            menu::combo(
-                ui,
-                egui::ComboBox::from_id_salt(k("src"))
-                    .selected_text(match v {
-                        DateSource::Modified => "modified",
-                        DateSource::Created => "created",
-                        DateSource::Today => "today",
-                    })
-                    .width(84.0),
-                |ui| {
-                    menu::select_value(ui, &mut v, DateSource::Modified, "modified");
-                    menu::select_value(ui, &mut v, DateSource::Created, "created");
-                    menu::select_value(ui, &mut v, DateSource::Today, "today");
-                },
-            );
+            name_all(ui, "Which date", |ui| {
+                menu::combo(
+                    ui,
+                    egui::ComboBox::from_id_salt(k("src"))
+                        .selected_text(match v {
+                            DateSource::Modified => "modified",
+                            DateSource::Created => "created",
+                            DateSource::Today => "today",
+                        })
+                        .width(84.0),
+                    |ui| {
+                        menu::select_value(ui, &mut v, DateSource::Modified, "modified");
+                        menu::select_value(ui, &mut v, DateSource::Created, "created");
+                        menu::select_value(ui, &mut v, DateSource::Today, "today");
+                    },
+                );
+            });
             if v != *source {
                 *source = v;
                 *edit = Some(k("src.combo"));
             }
-            text_field(ui, format, 90.0, "%Y-%m-%d", edit, k("fmt"));
+            let hint = (90.0, "%Y-%m-%d");
+            text_field(ui, "Format of the date", format, hint, edit, k("fmt"));
             at_combo(ui, &k("at"), at, edit, k("pos"));
         }
     }
@@ -781,6 +811,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                         !state.redo.is_empty(),
                         egui::Button::new(ph::ARROW_CLOCKWISE),
                     )
+                    .named("Redo")
                     .tip("Redo (Ctrl+Shift+Z)")
                     .clicked()
                 {
@@ -791,6 +822,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                         !state.undo.is_empty(),
                         egui::Button::new(ph::ARROW_COUNTER_CLOCKWISE),
                     )
+                    .named("Undo")
                     .tip("Undo (Ctrl+Z)")
                     .clicked()
                 {
@@ -803,7 +835,8 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Add:").color(theme.text_dim));
             let mut add = |ui: &mut egui::Ui, icon: &str, label: &str, step: Step| {
-                if ui.button(format!("{icon} {label}")).clicked() {
+                let button = ui.button(format!("{icon} {label}"));
+                if button.called(&format!("Add step: {label}")).clicked() {
                     state.steps.push(step);
                     edit = Some(format!("add{}", state.steps.len()));
                 }
@@ -880,13 +913,20 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(format!("{}.", i + 1)).color(theme.text_dim));
-                            step_ui(ui, i, step, &theme, &mut edit);
+                            let mut fields =
+                                |ui: &mut egui::Ui| step_ui(ui, i, step, &theme, &mut edit);
+                            match n_steps {
+                                1 => fields(ui),
+                                _ => tell_apart(ui, &format!("step {}", i + 1), fields),
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    let n = i + 1;
                                     if ui
                                         .small_button(ph::X)
-                                        .on_hover_text("Remove step")
+                                        .named(&format!("Remove step {n}"))
+                                        .tip("Remove step")
                                         .clicked()
                                     {
                                         remove = Some(i);
@@ -896,6 +936,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                             i + 1 < n_steps,
                                             egui::Button::new(ph::CARET_DOWN).small(),
                                         )
+                                        .named(&format!("Move step {n} down"))
                                         .tip("Move step down")
                                         .clicked()
                                     {
@@ -903,6 +944,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                     }
                                     if ui
                                         .add_enabled(i > 0, egui::Button::new(ph::CARET_UP).small())
+                                        .named(&format!("Move step {n} up"))
                                         .tip("Move step up")
                                         .clicked()
                                     {
@@ -1021,6 +1063,12 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                     .desired_width(col_name)
                                     .text_color(tc),
                             );
+                            let called = match &state.meta[i].folder {
+                                Some(folder) => format!("{original} in {folder}"),
+                                None => original.clone(),
+                            };
+                            let r = r.named(&format!("New name for {called}"));
+                            let r = r.described(err.as_deref().unwrap_or_default());
                             if r.changed() {
                                 state.manual[i] = Some(name.clone());
                                 edit = Some(format!("row{i}"));
@@ -1028,7 +1076,8 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                             if state.manual[i].is_some()
                                 && ui
                                     .small_button(ph::ARROW_COUNTER_CLOCKWISE)
-                                    .hover_text("Discard manual edit (use the steps)")
+                                    .named(&format!("Discard the new name for {called}"))
+                                    .tip("Discard manual edit (use the steps)")
                                     .clicked()
                             {
                                 state.manual[i] = None;
