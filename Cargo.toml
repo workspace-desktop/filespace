@@ -53,7 +53,7 @@ midly = { version = "0.5.3", default-features = false, features = ["std", "stric
 mime_guess = "2.0.5"
 png = "0.18.1"
 quick-xml = "0.42.0"
-notify = "8.2.0"
+notify = "9.0.1"
 nucleo-matcher = "0.3.1"
 unicode-segmentation = "1"
 unicode-bidi = "0.3"
