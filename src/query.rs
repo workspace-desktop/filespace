@@ -140,7 +140,8 @@ pub fn compute_visible(
     // 4. group assignment
     // (where icons can't be placed, such as with a filter, they flow in the order that is chosen for that)
     let manual = tab.prefs.sort.key == SortKey::Manual || tab.free_active();
-    let grouper = Grouper::new(if manual {
+    // (the icons have no headings there, so nobody could open a group that is collapsed)
+    let grouper = Grouper::new(if manual || tab.free_requested() {
         GroupBy::None
     } else {
         tab.prefs.group
@@ -1031,6 +1032,15 @@ mod tests {
         assert!(t.free_active());
         assert_eq!(shown(&t), ["ab", "b", "b2"]);
         t.query.text = "b".into();
+        assert_eq!(shown(&t), ["b", "b2", "ab"]);
+        // A group that was collapsed in another view hides nothing.
+        t.prefs.group = GroupBy::Size;
+        let (cfg, store) = (Config::default(), Arrangements::default());
+        t.prefs.mode = ViewMode::Details;
+        let groups = compute_visible(&t, &cfg, &no_stats, &store).groups;
+        t.collapsed_groups = groups.into_iter().map(|(label, ..)| label).collect();
+        assert!(shown(&t).is_empty());
+        t.prefs.mode = ViewMode::Grid;
         assert_eq!(shown(&t), ["b", "b2", "ab"]);
         t.prefs.sort.key = SortKey::Name;
         assert_eq!(shown(&t)[2], "ab");

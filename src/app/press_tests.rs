@@ -2992,20 +2992,32 @@ fn expanding_a_filtered_tree_sorts_it_at_once() {
         return;
     };
     let dir = profile.join("files");
-    fs::create_dir(&dir).unwrap();
-    let [ab, b] = ["ab", "b"].map(|name| dir.join(name));
-    fs::write(&ab, "").unwrap();
+    let folder = dir.join("ab");
+    fs::create_dir_all(&folder).unwrap();
+    let [inside, b] = ["ab/cb", "b"].map(|name| dir.join(name));
+    fs::write(&inside, "").unwrap();
     fs::write(&b, "").unwrap();
     let mut screen = Screen::new(dir);
     let ctx = screen.ctx.clone();
+    screen.app.cfg.folders_first = false;
     screen.app.run(&ctx, CommandId::ViewTree);
-    screen.app.ws.tab_mut().query.text = "b".into();
-    screen.app.ws.tab_mut().visible_dirty = true;
-    screen.shows(&[&ab, &b]);
-    for (by, order) in [("expanded", [&b, &ab]), ("tree", [&ab, &b])] {
-        screen.app.run(&ctx, CommandId::ToggleExpand);
+    let tab = screen.app.ws.tab_mut();
+    tab.query.text = "b".into();
+    tab.tree_expanded.insert(folder.clone());
+    screen.app.run(&ctx, CommandId::Refresh);
+    screen.shows(&[&folder, &inside, &b]);
+    let now = |screen: &mut Screen| -> Vec<PathBuf> {
         screen.app.recompute_visible();
-        let shown: Vec<_> = screen.app.ws.tab().visible_paths().collect();
-        assert_eq!(shown, order, "{by}");
-    }
+        screen.app.ws.tab().visible_paths().cloned().collect()
+    };
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    assert_eq!(now(&mut screen), [b.clone(), folder.clone()]);
+    let all = [&b, &folder, &inside];
+    screen.shows(&all);
+    // The way back, the files from the folders below aren't in the tree twice until this folder is read again.
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    let shown = now(&mut screen);
+    let once: HashSet<_> = shown.iter().collect();
+    assert_eq!(shown.len(), once.len(), "{shown:?}");
+    screen.shows(&[&folder, &inside, &b]);
 }
