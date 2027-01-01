@@ -1,6 +1,6 @@
 [package]
 name = "filespace"
-version = "1.0.0-alpha.3"
+version = "1.0.0-alpha.4"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Silas Vogt"]
