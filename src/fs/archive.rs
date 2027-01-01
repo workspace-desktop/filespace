@@ -2990,6 +2990,9 @@ struct TarNames {
 impl TarNames {
     /// Add what this `header` is for. `long`: its name, if that was in another one before.
     fn add(&mut self, header: &[u8; 512], long: Option<Vec<u8>>) {
+        if self.are_unsure {
+            return;
+        }
         let is_folder = match header[156] {
             b'\0' | b'0'..=b'4' | b'6' | b'7' | b'S' => false,
             b'5' | b'D' => true,
@@ -4688,11 +4691,15 @@ mod tests {
             .concat()
         };
         let all = available_tools();
-        let mut with_gzip = Tools {
-            gzip: all.gzip.clone(),
+        let bsdtar = all.bsdtar.as_ref().and_then(|tool| in_utf8(&d, tool));
+        let with_bsdtar = |tools: Tools| Tools {
+            bsdtar: tools.bsdtar.and(bsdtar.clone()),
+            ..tools
+        };
+        let without_7zip = Tools {
+            sevenz: None,
             ..all.clone()
         };
-        with_gzip.sevenz = None;
         for (two, by_bsdtar) in [
             (
                 ["A: x.txt", "B: x.txt"].map(|name| (name, tar_member(name, b"x"))),
@@ -4714,8 +4721,9 @@ mod tests {
                 (only("bsdtar"), false),
                 (only("tar"), false),
                 (all.clone(), false),
-                (with_gzip.clone(), true),
+                (without_7zip.clone(), true),
             ] {
+                let tools = with_bsdtar(tools);
                 fs::write(&x, &tar).unwrap();
                 let mut from = x.clone();
                 if is_packed {
@@ -4766,8 +4774,13 @@ mod tests {
             // the same file again
             (&[("a", file, ""), ("./a", file, ""), (".//a", link, "")], 1),
             (
-                &[("f", folder, ""), ("f/", folder, ""), ("f/", file, "")],
-                0,
+                &[
+                    ("f", folder, ""),
+                    ("f/", folder, ""),
+                    ("f/", file, ""),
+                    ("a", file, ""),
+                ],
+                1,
             ),
             // what was in there is gone, or comes out somewhere else
             (&[("a/b", file, ""), ("a", link, ""), ("c", file, "")], 0),
@@ -4789,7 +4802,7 @@ mod tests {
             (&[("l", "K", &long), ("n", link, ""), ("m", file, "")], 2),
             (
                 &[
-                    ("g", "g", "14 comment=a\n"),
+                    ("g", "g", "13 comment=a\n"),
                     ("n", file, ""),
                     ("m", file, ""),
                 ],
@@ -7087,6 +7100,13 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The same bsdtar, whatever the locale of the test is.
+    fn in_utf8(d: &Path, bsdtar: &Path) -> Option<PathBuf> {
+        let script = format!("LC_ALL=C.UTF-8 exec '{}' \"$@\"", bsdtar.display());
+        fs::create_dir(d.join("utf8")).unwrap();
+        program(&d.join("utf8"), "bsdtar", &script)
+    }
+
     /// bsdtar writes each byte that isn't UTF-8 as the same character to a .7z, with exit code 0.
     #[test]
     fn no_file_is_lost_in_a_7z_for_its_name() {
@@ -7103,13 +7123,7 @@ mod tests {
             compress_with(tools, &from, &to, ArchiveFormat::SevenZ, &no)
         };
         let Tools { bsdtar, sevenz, .. } = available_tools().clone();
-        // (whatever the locale of the test is)
-        fs::create_dir(d.join("utf8")).unwrap();
-        let in_utf8 = |tool: PathBuf| {
-            let script = format!("LC_ALL=C.UTF-8 exec '{}' \"$@\"", tool.display());
-            program(&d.join("utf8"), "bsdtar", &script)
-        };
-        let bsdtar = bsdtar.and_then(in_utf8);
+        let bsdtar = bsdtar.and_then(|tool| in_utf8(&d, &tool));
         let all_tools = Tools {
             bsdtar: bsdtar.clone(),
             ..available_tools().clone()
