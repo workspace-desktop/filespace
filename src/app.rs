@@ -124,8 +124,8 @@ pub struct FilespaceApp {
     stores: config::Stores,
     /// Templates enter inline rename. Convert and Trim select their outputs.
     result_tabs: std::collections::HashMap<JobId, (TabId, bool)>,
-    /// What a job that isn't done yet deletes. It is still shown, in any tab, but can't be next.
-    deleting: std::collections::HashMap<PathBuf, JobId>,
+    /// What each job that isn't done yet deletes. It is still shown, in any tab, but can't be next.
+    deleting: std::collections::HashMap<JobId, HashSet<PathBuf>>,
     /// A pinned Inspector follows its conversion even if the output extension changes.
     pinned_conversions: std::collections::HashMap<JobId, (PathBuf, PathBuf)>,
     /// Move jobs created by pasting a cut, with the clipboard generation they consumed;
@@ -2101,16 +2101,16 @@ impl FilespaceApp {
         removed: SelectedSources,
         request: impl FnOnce(Vec<PathBuf>) -> OpRequest,
     ) {
-        let paths = removed.paths().to_vec();
+        let paths = removed.paths().iter().cloned().collect();
         let job = self.ops.submit_selected(removed, request);
-        self.deleting
-            .extend(paths.into_iter().map(|path| (path, job)));
+        self.deleting.insert(job, paths);
         let deleting = &self.deleting;
         let t = self.ws.tab_mut();
         // (in the tree, what is in a folder goes with it)
         let is_gone = |path: &Path| {
+            let is_waiting = |path| deleting.values().any(|paths| paths.contains(path));
             path.ancestors()
-                .any(|path| deleting.contains_key(path) || t.deleted.contains(path))
+                .any(|path| is_waiting(path) || t.deleted.contains(path))
         };
         t.selection.retain(|path| !is_gone(path));
         // (deleting one of these would also delete what the filter hides)
@@ -2192,7 +2192,14 @@ impl FilespaceApp {
                     let expanded = &t.tree_expanded;
                     let in_expanded = |p: &Path| p.parent().is_some_and(|d| expanded.contains(d));
                     let keep = |p: &Path| present.contains(p) || in_expanded(p);
-                    t.deleted.retain(|p| !t.query.flatten && in_expanded(p));
+                    t.deleted.retain(|p| {
+                        let waits = !t.query.flatten && in_expanded(p);
+                        // (collapsed before it was read again, what is kept of it still has the file)
+                        if !waits && let Some(dir) = p.parent() {
+                            t.tree_children.remove(dir);
+                        }
+                        waits
+                    });
                     t.selection.retain(|p| keep(p));
                     if let Some(pc) = t.pending_cursor.take()
                         && present.contains(pc.as_path())
@@ -2409,8 +2416,7 @@ impl FilespaceApp {
             for d in &touched_dirs {
                 self.dirs.invalidate_stats(d);
             }
-            let done = self.deleting.extract_if(|_, job| *job == id);
-            let done: Vec<PathBuf> = done.map(|(path, _)| path).collect();
+            let done = self.deleting.remove(&id).unwrap_or_default();
             let touched: HashSet<&Path> = touched_dirs.iter().map(PathBuf::as_path).collect();
             for t in self.ws.all_tabs_mut() {
                 // (what is collapsed isn't read again below, but when it is expanded)

@@ -3143,7 +3143,7 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
     assert_eq!(screen.delete(&all_others).as_ref(), Some(b));
 
     // but it can be once that is canceled before it began
-    let jobs = screen.app.deleting.values().copied();
+    let jobs = screen.app.deleting.keys().copied();
     for job in jobs.collect::<Vec<_>>().into_iter().chain([question]) {
         screen.app.ops.cancel(job);
     }
@@ -3273,6 +3273,32 @@ fn only_what_is_left_is_next_in_the_tree() {
     at_b(&mut screen, Key::ArrowRight);
     screen.shows(&paths.each_ref());
     assert_eq!(screen.delete(&[b2, c]).as_ref(), Some(b1));
+
+    // it is collapsed after that, but before it was read again
+    all_again(&mut screen);
+    screen.delete(&[b1]);
+    screen.wait(&|app| !app.ws.tab().deleted.is_empty());
+    at_b(&mut screen, Key::ArrowLeft);
+    screen.shows(&[a, b, c]);
+    screen.wait(&|app| app.ws.tab().deleted.is_empty());
+    at_b(&mut screen, Key::ArrowRight);
+    screen.shows(&[a, b, b2, c]);
+
+    // a file is deleted twice, and the second time is canceled
+    all_again(&mut screen);
+    let question = screen.ask_something(&profile);
+    (0..2).for_each(|_| drop(screen.delete(&[c])));
+    let last = screen.app.ops.jobs().iter().map(|job| job.id).max();
+    screen.app.ops.cancel(last.unwrap());
+    screen.app.ops.cancel(question);
+    screen.wait(&|app| {
+        let tab = app.ws.tab();
+        let is_shown = tab.visible_paths().any(|path| path == c);
+        let waits = app.deleting.values().any(|paths| paths.contains(c));
+        assert!(!is_shown || waits || tab.deleted.contains(c));
+        app.deleting.is_empty()
+    });
+    screen.shows(&[a, b, b1, b2]);
 
     // another tab deletes it
     all_again(&mut screen);
