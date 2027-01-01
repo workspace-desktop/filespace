@@ -1,6 +1,9 @@
 //! Convert / Compress dialog. The probe worker also resolves name collisions for the
 //! live preview, so even a slow source directory never stalls dialog rendering.
-use super::{Shared, Theme, dialogs, palette, tips::Tip};
+use super::{
+    Shared, Theme, dialogs, palette,
+    tips::{Tip, one_line},
+};
 use crate::commands::Action;
 use crate::fs::media_edit::{
     self as media, Audio, AudioCodec, Container, Encoders, Job, MediaInfo, Mode, Save, Video,
@@ -568,12 +571,9 @@ fn header(ui: &mut Ui, theme: &Theme, paths: &[PathBuf], infos: &[MediaInfo]) {
             crate::query::format_size(infos.iter().map(|i| i.size).sum())
         )
     };
-    let r = ui.add(
-        egui::Label::new(RichText::new(&line).small().color(theme.text_dim))
-            .truncate()
-            .show_tooltip_when_elided(infos.len() != 1),
-    );
+    let label = egui::Label::new(RichText::new(&line).small().color(theme.text_dim));
     if let [i] = infos {
+        let r = ui.add(label.truncate().show_tooltip_when_elided(false));
         let mut details = vec![line, i.format.clone()];
         for s in &i.streams {
             let mut fields = vec![s.codec.clone()];
@@ -592,6 +592,8 @@ fn header(ui: &mut Ui, theme: &Theme, paths: &[PathBuf], infos: &[MediaInfo]) {
             details.push(fields.join(" · "));
         }
         r.hover_text(&details.join("\n"));
+    } else {
+        ui.add(one_line(label));
     }
 }
 fn radio(ui: &mut Ui, value: &mut bool, choice: bool, label: &str) {
@@ -604,7 +606,9 @@ fn radio(ui: &mut Ui, value: &mut bool, choice: bool, label: &str) {
 fn hint(ui: &mut Ui, t: &Theme, label: &str) {
     ui.horizontal(|ui| {
         ui.add_space(19.);
-        ui.add(egui::Label::new(RichText::new(label).small().color(t.text_dim)).truncate());
+        ui.add(one_line(egui::Label::new(
+            RichText::new(label).small().color(t.text_dim),
+        )));
     });
 }
 pub(super) fn section(ui: &mut Ui, t: &Theme, label: &str) {

@@ -1,11 +1,15 @@
 //! Tooltips where egui alone shows none, two, or the wrong one.
 //!
-//! A label that is cut off (`egui::Label::truncate`) shows all of its text by itself. One with another tooltip needs
-//! `show_tooltip_when_elided(false)`, or both of them appear.
+//! A label that is cut off (`egui::Label::truncate`) shows all of its text by itself, and that can end with a single word:
+//! [`one_line`] is for those. One with another tooltip needs `show_tooltip_when_elided(false)`, or both of them appear.
 
 use crate::ui::{dialogs, outside};
 use egui::accesskit::{Node, Role};
-use egui::{Galley, Rect, Response, Tooltip, Ui, WidgetText};
+use egui::epaint::TextShape;
+use egui::text_selection::LabelSelectionState;
+use egui::{
+    Galley, Label, Rect, Response, Stroke, Tooltip, Ui, Widget, WidgetInfo, WidgetText, WidgetType,
+};
 
 pub trait Tip {
     /// Whether the pointer is on something else in the place of this item: a button inside of it, or what hides a part of
@@ -210,6 +214,35 @@ impl Tip for Response {
     }
 }
 
+/// A label of one line. If it is cut off, a tooltip shows all of it. egui's own one can end with a single word, and only its
+/// layout knows whether the label is cut off, so this also paints the label, as egui does. (`Label::selectable` and
+/// `Label::show_tooltip_when_elided` have no effect here.)
+pub fn one_line(label: Label) -> impl Widget {
+    |ui: &mut Ui| {
+        let (at, text, label) = label.truncate().layout_in_ui(ui);
+        label.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), text.text()));
+        if !ui.is_rect_visible(label.rect) {
+            return label;
+        }
+        let color = ui.visuals().text_color();
+        let underline = match label.has_focus() || label.highlighted() {
+            true => Stroke::new(1.0, color),
+            false => Stroke::NONE,
+        };
+        if ui.style().interaction.selectable_labels {
+            let text = text.clone();
+            LabelSelectionState::label_text_selection(ui, &label, at, text, color, underline);
+        } else {
+            let text = TextShape::new(at, text.clone(), color);
+            ui.painter().add(text.with_underline(underline));
+        }
+        match text.elided {
+            true => label.hover_text(text.text()),
+            false => label,
+        }
+    }
+}
+
 /// What the only tooltip of an item says: `about`, and before it all of `text` if that is cut off.
 pub fn with_cut(text: &Galley, about: &str) -> String {
     match (text.elided, about) {
@@ -313,6 +346,68 @@ mod tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_label_that_is_cut_off_shows_all_of_it() {
+        let at = pos2(12., 15.);
+        let long = "Moving “Summer holiday pictures” to Trash";
+        for (size, text) in [
+            (13., long),
+            (28., long),
+            (13., "two\nlines"),
+            (13., "short"),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| {
+                style.interaction.tooltip_delay = 0.;
+                for font in style.text_styles.values_mut() {
+                    font.size = size;
+                }
+            });
+            let mut time = 0.;
+            let mut seen = [0, 0];
+            for width in (20..660).step_by(5) {
+                let mut output = egui::FullOutput::default();
+                for n in 0..3 {
+                    time += 1.;
+                    let input = egui::RawInput {
+                        time: Some(time),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 600.))),
+                        events: vec![Event::PointerMoved(at + vec2(n as f32, 0.))],
+                        ..Default::default()
+                    };
+                    output.textures_delta.clear();
+                    output = ctx.run_ui(input, |ui| {
+                        ui.add_space(10.);
+                        ui.set_max_width(width as f32);
+                        ui.add(one_line(Label::new(text)));
+                    });
+                }
+                output.textures_delta.clear();
+                let drawn = output.shapes.iter().filter_map(|drawn| match &drawn.shape {
+                    egui::Shape::Text(text) => Some(&text.galley),
+                    _ => None,
+                });
+                let drawn: Vec<_> = drawn.collect();
+                let (label, tips) = drawn.split_first().unwrap();
+                let tips: Vec<_> = tips.iter().map(|tip| tip.text()).collect();
+                let all = dialogs::no_lone_word(&ctx, text);
+                let expected = if label.elided {
+                    vec![all.as_str()]
+                } else {
+                    vec![]
+                };
+                assert_eq!(tips, expected, "{size} {width}");
+                assert!(
+                    dialogs::bad_last_lines(&output.shapes).is_empty(),
+                    "{size} {width}"
+                );
+                seen[usize::from(label.elided)] += 1;
+            }
+            assert!(seen[1] > 0 || text == "short", "{text}: {seen:?}");
+            assert!(seen[0] > 0 || text.contains('\n'), "{text}: {seen:?}");
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::fs::{launch, mounts, templates};
 use crate::model::{GroupBy, Mount, ScanState, SortKey, ViewMode};
 use crate::ui::dialogs::{Dialog, PromptKind};
 use crate::ui::inspector::InspectorState;
-use crate::ui::tips::Tip;
+use crate::ui::tips::{Tip, one_line};
 use crate::ui::{self, Popup, Shared, Theme};
 use crate::workspace::{Axis, Destination, Edge, Field, PanelId, Tab, TabId, Workspace};
 use std::collections::HashSet;
@@ -3534,14 +3534,11 @@ impl FilespaceApp {
                 // (a press or the focus on a row of the one before isn't for this one)
                 ui.push_id(m.id, |ui| {
                     ui.set_width(220.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("{what} → {into}"))
-                                .small()
-                                .color(t.text_dim),
-                        )
-                        .truncate(),
-                    );
+                    ui.add(one_line(egui::Label::new(
+                        egui::RichText::new(format!("{what} → {into}"))
+                            .small()
+                            .color(t.text_dim),
+                    )));
                     // where the files come from (drops from other apps name arbitrary paths)
                     let from = match sources.first().and_then(|p| p.parent()) {
                         Some(dir) if sources.iter().all(|p| p.parent() == Some(dir)) => tilde(dir),

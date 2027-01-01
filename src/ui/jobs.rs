@@ -4,7 +4,7 @@ use crate::fs::ops::{Conflict, ConflictChoice, JobId, JobState, JobStatus, OpSer
 use crate::ui::Theme;
 use crate::ui::dialogs::{check_box, no_lone_word_in};
 use crate::ui::palette::answered;
-use crate::ui::tips::Tip;
+use crate::ui::tips::{Tip, one_line};
 use egui::{Color32, Id, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use egui_phosphor::regular as ph;
 use std::path::Path;
@@ -132,7 +132,7 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                 let title_w = (ui.available_width() - close_w - 6.0).max(20.0);
                 ui.add_sized(
                     vec2(title_w, 18.0),
-                    egui::Label::new(RichText::new(&j.title).color(t.text)).truncate(),
+                    one_line(egui::Label::new(RichText::new(&j.title).color(t.text))),
                 );
                 let (glyph, tip) = if finished {
                     (ph::X, "Dismiss")
@@ -200,10 +200,9 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                     ui.label(RichText::new(text).small().color(t.text_dim));
                 }
                 if !j.current.is_empty() {
-                    ui.add(
-                        egui::Label::new(RichText::new(&j.current).small().color(t.text_dim))
-                            .truncate(),
-                    );
+                    ui.add(one_line(egui::Label::new(
+                        RichText::new(&j.current).small().color(t.text_dim),
+                    )));
                 }
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
@@ -512,14 +511,11 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
 
 fn side_rows(ui: &mut egui::Ui, t: &Theme, label: &str, path: &Path, info: Option<&SideInfo>) {
     ui.label(RichText::new(label).strong().color(t.text));
-    ui.add(
-        egui::Label::new(
-            RichText::new(path.display().to_string())
-                .small()
-                .color(t.text_dim),
-        )
-        .truncate(),
-    );
+    ui.add(one_line(egui::Label::new(
+        RichText::new(path.display().to_string())
+            .small()
+            .color(t.text_dim),
+    )));
     ui.end_row();
     ui.label("");
     let text = match info {

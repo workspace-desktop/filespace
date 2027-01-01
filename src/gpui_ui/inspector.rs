@@ -460,7 +460,11 @@ impl Filespace {
                     };
                     let copy = match &data.content {
                         Content::Text(doc) => doc.text.clone(),
-                        Content::Preview { text, .. } => text.clone(),
+                        // (the note about its length has a space that doesn't break)
+                        Content::Preview { text, .. } => match text.strip_suffix("512\u{a0}KB") {
+                            Some(text) => format!("{text}512 KB"),
+                            None => text.clone(),
+                        },
                         _ => self.preview.lines.join("\n"),
                     };
                     pane = pane.child(

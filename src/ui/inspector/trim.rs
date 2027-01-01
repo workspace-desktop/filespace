@@ -19,7 +19,7 @@ use crate::{
         media::{Player, Status},
         menu::{self, Row},
         theme::Theme,
-        tips::Tip,
+        tips::{Tip, one_line},
     },
 };
 use egui::{
@@ -1565,12 +1565,14 @@ fn draw_audio_header(
     meta_ui.set_clip_rect(meta_rect.intersect(ui.clip_rect()));
     meta_ui.add_space(10.0);
     let title = file_title(path);
-    meta_ui.add(
-        egui::Label::new(RichText::new(&title).size(13.5).strong().color(theme.text)).truncate(),
-    );
+    meta_ui.add(one_line(egui::Label::new(
+        RichText::new(&title).size(13.5).strong().color(theme.text),
+    )));
     meta_ui.add_space(2.0);
     let sub = if let Some(err) = &status.error {
-        meta_ui.add(egui::Label::new(RichText::new(err).small().color(theme.error)).truncate());
+        meta_ui.add(one_line(egui::Label::new(
+            RichText::new(err).small().color(theme.error),
+        )));
         None
     } else if edit.zoom.zoomed() {
         Some(zoom_range_label(edit.zoom, edit.range.duration))
@@ -1578,7 +1580,9 @@ fn draw_audio_header(
         Some(audio_meta_summary(&edit.info))
     };
     if let Some(sub) = sub {
-        meta_ui.add(egui::Label::new(RichText::new(sub).small().color(theme.text_dim)).truncate());
+        meta_ui.add(one_line(egui::Label::new(
+            RichText::new(sub).small().color(theme.text_dim),
+        )));
     }
 }
 
@@ -1730,7 +1734,7 @@ fn draw_timeline_section(
             );
             meta_ui.set_clip_rect(meta_rect.intersect(ui.clip_rect()));
             meta_ui.add(
-                egui::Label::new(RichText::new(meta_text).small().color(theme.text_dim)).truncate(),
+                one_line(egui::Label::new(RichText::new(meta_text).small().color(theme.text_dim))),
             );
         }
 
@@ -2589,13 +2593,14 @@ fn draw_transport_row(
             );
             ui.add_sized(
                 size,
-                egui::Label::new(
-                    RichText::new(format_time(status.position))
-                        .monospace()
-                        .color(theme.text),
-                )
-                .halign(egui::Align::Min)
-                .truncate(),
+                one_line(
+                    egui::Label::new(
+                        RichText::new(format_time(status.position))
+                            .monospace()
+                            .color(theme.text),
+                    )
+                    .halign(egui::Align::Min),
+                ),
             );
             ui.add(
                 egui::Label::new(

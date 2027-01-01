@@ -18,7 +18,7 @@ use crate::fs::web::{Address, Fetched, WebAccess};
 use crate::model::{Entry, EntryKind};
 use crate::ui::assets::{Asset, AssetCache};
 use crate::ui::audio_visual::{AudioView, ModuleView, TimeZoom, VisualKey};
-use crate::ui::tips::Tip;
+use crate::ui::tips::{Tip, one_line};
 use crate::ui::{
     Shared, Theme, chrome, dialogs,
     markdown::{self, Document},
@@ -3161,21 +3161,18 @@ fn player_view(
                 }
                 player.pause(!playback.playing);
             }
-            ui.add(
-                egui::Label::new(
-                    RichText::new(if status.live {
-                        format!("{} · Live", timestamp(status.position))
-                    } else {
-                        format!(
-                            "{} / {}",
-                            timestamp(status.position),
-                            timestamp(status.duration)
-                        )
-                    })
-                    .small(),
-                )
-                .truncate(),
-            );
+            ui.add(one_line(egui::Label::new(
+                RichText::new(if status.live {
+                    format!("{} · Live", timestamp(status.position))
+                } else {
+                    format!(
+                        "{} / {}",
+                        timestamp(status.position),
+                        timestamp(status.duration)
+                    )
+                })
+                .small(),
+            )));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut volume = volume;
                 ui.spacing_mut().slider_width = 55.0;
@@ -3386,12 +3383,11 @@ fn player_view(
                 if show_factor {
                     ui.add_sized(
                         [52., row_h],
-                        egui::Label::new(
+                        one_line(egui::Label::new(
                             RichText::new(format!("{:.1}×", 1.0 / zoom.len()))
                                 .small()
                                 .color(t.text_dim),
-                        )
-                        .truncate(),
+                        )),
                     );
                 }
             },
@@ -4469,11 +4465,10 @@ fn properties(
                 .show(ui, |ui| {
                     for (k, v) in rows {
                         ui.label(RichText::new(k).size(small).color(t.text_dim));
-                        let r = ui.add(
+                        let r = ui.add(one_line(
                             egui::Label::new(RichText::new(&v).size(small).color(t.text))
-                                .truncate()
                                 .sense(Sense::click()),
-                        );
+                        ));
                         menu::context(&r, |ui| {
                             if ui.add(Row::new(ph::COPY, "Copy")).clicked() {
                                 ui.ctx().copy_text(v.clone());

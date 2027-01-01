@@ -2,7 +2,7 @@
 use super::name_elision::{self, Cuts, Name, Prefixes, stem_end};
 use crate::config::{Config, LongNames};
 use crate::model::Entry;
-use crate::ui::tips::Tip;
+use crate::ui::tips::{Tip, one_line};
 use crate::workspace::{BrowserColumn, Tab};
 use egui::accesskit::{Node, Role};
 use egui::text::{LayoutJob, TextWrapping};
@@ -281,11 +281,11 @@ pub(super) fn column_heading(ui: &mut egui::Ui, path: &Path, cfg: &Config) {
         name.len(),
     );
     let shortened = text != name;
-    let resp = ui.add(
-        egui::Label::new(egui::RichText::new(text).font(font).strong())
-            .truncate()
-            .show_tooltip_when_elided(!shortened),
-    );
+    let label = egui::Label::new(egui::RichText::new(text).font(font).strong());
+    let resp = match shortened {
+        true => ui.add(label.truncate().show_tooltip_when_elided(false)),
+        false => ui.add(one_line(label)),
+    };
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
     if shortened && cfg.show_tooltips {
         resp.hover_text(name.as_ref());

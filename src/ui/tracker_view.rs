@@ -5,7 +5,7 @@
 use crate::fs::tracker::{CELL_CHARS, Cell, Part, Pattern};
 use crate::ui::Theme;
 use crate::ui::media::TrackerStatus;
-use crate::ui::tips::Tip;
+use crate::ui::tips::{Tip, one_line};
 use egui::{Align2, Color32, FontId, Id, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 /// What the user asked for in a module view this frame.
@@ -145,7 +145,7 @@ fn song_header(ui: &mut egui::Ui, t: &Theme, status: &TrackerStatus, roomy: bool
                     &info.title
                 };
                 let title = RichText::new(title).strong().size(15.0).color(t.text);
-                ui.add(egui::Label::new(title).truncate());
+                ui.add(one_line(egui::Label::new(title)));
                 let (voices, names) = info.voices();
                 let mut facts = vec![
                     info.format.clone(),
@@ -156,10 +156,9 @@ fn song_header(ui: &mut egui::Ui, t: &Theme, status: &TrackerStatus, roomy: bool
                     facts.push(format!("by {}", info.artist));
                 }
                 facts.retain(|fact| !fact.is_empty());
-                ui.add(
-                    egui::Label::new(RichText::new(facts.join(" · ")).small().color(t.text_dim))
-                        .truncate(),
-                );
+                ui.add(one_line(egui::Label::new(
+                    RichText::new(facts.join(" · ")).small().color(t.text_dim),
+                )));
                 ui.add_space(4.0);
             }
             let stats = |ui: &mut egui::Ui| {
@@ -707,7 +706,9 @@ pub fn samples(ui: &mut egui::Ui, t: &Theme, status: &TrackerStatus, font_size: 
             .inner_margin(egui::Margin::symmetric(12, 2))
             .show(&mut body, |ui| {
                 let made = format!("Made with {}", info.tracker);
-                ui.add(egui::Label::new(RichText::new(made).small().color(t.text_dim)).truncate());
+                ui.add(one_line(egui::Label::new(
+                    RichText::new(made).small().color(t.text_dim),
+                )));
             });
     }
     if !info.message.is_empty() {

@@ -162,14 +162,16 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
 
 /// The text of a tooltip with the last two words of each line in it kept together, so that it doesn't wrap right before the
 /// last one. Not if they are long, such as the name of a file: that could leave half of the line before empty. Nor if they
-/// would be cut in the middle together. [`Tip::hover_text`] does this.
+/// would be cut in the middle together. The name at the end of a path isn't cut either if there is room for it on a line.
+/// [`Tip::hover_text`] does this.
 pub fn no_lone_word(ctx: &egui::Context, text: &str) -> String {
     let style = ctx.global_style();
     let font = egui::TextStyle::Body.resolve(&style);
     keep_what_fits(ctx, text, &font, style.spacing.tooltip_width)
 }
 
-/// The same for a text in `ui`. Not for what people can copy if there is a name or a path in it, as it gets other spaces.
+/// The same for a text in `ui`. Not for what people can copy if there is a name or a path in it, as it gets other spaces,
+/// and a path can get a line break.
 pub fn no_lone_word_in(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> String {
     no_lone_word_within(ui, text, &style.resolve(ui.style()), ui.available_width())
 }
@@ -194,32 +196,67 @@ pub fn beside_icon(ui: &egui::Ui, text: &str) -> String {
 }
 
 fn keep_what_fits(ctx: &egui::Context, text: &str, font: &egui::FontId, room: f32) -> String {
-    // (the edges of letters are rounded)
-    keep_last_words(text, |words| width_of(ctx, words, font) + 2.0 <= room)
+    in_each_line(text, |line| {
+        // (the edges of letters are rounded, and a space at the end needs room as well)
+        let fits = |from: usize| width_of(ctx, &line[from..], font) + 2.0 <= room;
+        let words = last_two_words(line).filter(|words| fits(words.start));
+        let words = words.or_else(|| last_name(line).filter(|name| fits(name.start)))?;
+        let kept = join(line, &words);
+        // With everything after the space before them, they go to the next line as a whole.
+        let from = line[..words.start].rfind(' ').map_or(0, |at| at + 1);
+        if fits(from) {
+            return Some(kept);
+        }
+        // (the name of a file isn't cut at a `-` in it either)
+        let name = line[from..words.start].rfind('/').map(|at| from + at + 1);
+        let start = name.filter(|name| fits(*name)).unwrap_or(words.start);
+        let place = (&line[..start], &line[start..words.end]);
+        if stays_whole(ctx, &kept, place, font, room) {
+            return Some(kept);
+        }
+        let (before, words) = kept.split_at(start);
+        Some([before, words].join("\n"))
+    })
 }
 
+/// Whether `part` is in one row if `line` is laid out, which is `before`, `part` and maybe spaces. (They are only counted, as
+/// `line` has other spaces.) Without a space before it, a line ends at some punctuation, and that can be in it, such as the
+/// dot in the name of a file.
+fn stays_whole(
+    ctx: &egui::Context,
+    line: &str,
+    (before, part): (&str, &str),
+    font: &egui::FontId,
+    room: f32,
+) -> bool {
+    let job = LayoutJob::simple(line.to_owned(), font.clone(), egui::Color32::WHITE, room);
+    let drawn = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+    let rows = drawn.rows.iter().enumerate();
+    let rows = rows.flat_map(|(n, row)| row.glyphs.iter().map(move |_| n));
+    let rows = rows.skip(before.chars().count());
+    let mut rows = rows.take(part.chars().count());
+    rows.next()
+        .is_some_and(|row| rows.all(|other| other == row))
+}
+
+/// How wide `text` is on one line, with spaces that don't break. It is laid out for that, as some letters are closer together
+/// or further apart than the sum of their widths says.
 fn width_of(ctx: &egui::Context, text: &str, font: &egui::FontId) -> f32 {
-    ctx.fonts_mut(|fonts| text.chars().map(|c| fonts.glyph_width(font, c)).sum())
+    let (text, color) = (text.replace(' ', "\u{a0}"), egui::Color32::WHITE);
+    let drawn = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font.clone(), color));
+    drawn.size().x
 }
 
-fn keep_last_words(text: &str, fit: impl Fn(&str) -> bool) -> String {
-    let mut kept = String::with_capacity(text.len() + 4);
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            kept.push('\n');
-        }
-        match last_two_words(line).filter(|words| fit(&line[words.clone()])) {
-            Some(words) => {
-                kept.push_str(&line[..words.start]);
-                let joined = line[words.clone()].chars();
-                // (a no-break space)
-                kept.extend(joined.map(|c| if c == ' ' { '\u{a0}' } else { c }));
-                kept.push_str(&line[words.end..]);
-            }
-            None => kept.push_str(line),
-        }
-    }
-    kept
+/// `line` with spaces that don't break in these words.
+fn join(line: &str, words: &std::ops::Range<usize>) -> String {
+    let joined = line[words.clone()].replace(' ', "\u{a0}");
+    [&line[..words.start], &joined, &line[words.end..]].concat()
+}
+
+fn in_each_line(text: &str, change: impl Fn(&str) -> Option<String>) -> String {
+    let lines = text.split('\n');
+    let lines = lines.map(|line| change(line).unwrap_or_else(|| line.to_owned()));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Where the last two words of `line` are, if they aren't too long. An icon isn't a word.
@@ -231,6 +268,14 @@ fn last_two_words(line: &str) -> Option<std::ops::Range<usize>> {
     let start = before.rfind([' ', '/', '-']).map_or(0, |at| at + 1);
     let fits = line[start..end].chars().count() <= 24;
     (fits && before.contains(char::is_alphanumeric)).then_some(start..end)
+}
+
+/// Where the last name in a path is at the end of `line`.
+fn last_name(line: &str) -> Option<std::ops::Range<usize>> {
+    let end = line.trim_end_matches(' ').len();
+    let before = line[..end].trim_end_matches('/');
+    let start = before.rfind([' ', '/'])? + 1;
+    line[..start].ends_with('/').then_some(start..end)
 }
 
 /// A check box with a sentence.
@@ -1105,6 +1150,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                         .count();
                     format!("{} files, {} folders", ok.len() - dirs, dirs)
                 };
+                let sub = no_lone_word_in(ui, &sub, egui::TextStyle::Small);
                 ui.label(RichText::new(sub).small().color(theme.text_dim));
             });
         });
@@ -2145,7 +2191,9 @@ mod tests {
     use super::*;
 
     fn together(text: &str) -> String {
-        keep_last_words(text, |_| true)
+        in_each_line(text, |line| {
+            last_two_words(line).map(|words| join(line, &words))
+        })
     }
 
     #[test]
@@ -2185,6 +2233,52 @@ mod tests {
             let mut output = ctx.run_ui(Default::default(), |_| shown = no_lone_word(&ctx, name));
             output.textures_delta.clear();
             assert_eq!(shown, kept, "{size}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_not_cut_in_the_name_of_the_file() {
+        for (size, name) in [
+            (13., "Financial Report.pdf"),
+            (13., "Report.pdf"),
+            (13., "a_folder-with.all/"),
+            (13., "Report.pdf "),
+            (13., "Financial- Report.pdf"),
+            (13., "Screenshot_2027-01-01 12-00.png"),
+            (26., "Financial Report.pdf"),
+            (26., "Report.pdf"),
+            (26., "Report.pdf "),
+            (26., "Financial- Report.pdf"),
+        ] {
+            let ctx = egui::Context::default();
+            let font = egui::FontId::proportional(size);
+            ctx.global_style_mut(|style| {
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Body, font.clone());
+            });
+            let mut moved = 0;
+            // (an `x` is further away from the next one than its width says)
+            let folders = ["projects/pictures/", "x"];
+            let folders = folders.map(|folder| (5..110).map(move |count| (folder, count)));
+            for (folder, count) in folders.into_iter().flatten() {
+                let folder: String = folder.chars().cycle().take(count).collect();
+                let path = format!("/home/somebody/{folder}/{name}");
+                let mut last = String::new();
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    let room = ui.spacing().tooltip_width;
+                    let text = no_lone_word(ui.ctx(), &path);
+                    moved += usize::from(text.contains('\n'));
+                    let color = egui::Color32::WHITE;
+                    let text = ui.painter().layout(text, font.clone(), color, room);
+                    let row = text.rows.last().unwrap();
+                    last = row.glyphs.iter().map(|glyph| glyph.chr).collect();
+                });
+                output.textures_delta.clear();
+                let last = last.replace('\u{a0}', " ");
+                assert!(last.ends_with(name), "{size} {count}: {last}");
+            }
+            assert!((1..90).contains(&moved), "{size} {name}: {moved}");
         }
     }
 
