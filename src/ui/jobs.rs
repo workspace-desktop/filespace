@@ -2,7 +2,7 @@
 
 use crate::fs::ops::{Conflict, ConflictChoice, JobId, JobState, JobStatus, OpService};
 use crate::ui::Theme;
-use crate::ui::dialogs::{check_box, no_lone_word, no_lone_word_in};
+use crate::ui::dialogs::{check_box, no_lone_word_in};
 use crate::ui::palette::answered;
 use crate::ui::tips::Tip;
 use egui::{Color32, Id, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
@@ -240,7 +240,7 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                                         )
                                         .wrap(),
                                     )
-                                    .on_hover_text(no_lone_word(&p.display().to_string()));
+                                    .hover_text(&p.display().to_string());
                                 }
                             });
                     });
@@ -476,23 +476,23 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 if both_dirs {
                     let merge = ui.button(format!("{}  Merge", ph::FOLDER_OPEN));
                     let tip = "Combine the folders' contents";
-                    offer(merge.on_hover_text(no_lone_word(tip)), ConflictChoice::Merge);
+                    offer(merge.hover_text(tip), ConflictChoice::Merge);
                 }
                 let tip = if c.permanent {
                     "Delete the existing item permanently and put the incoming one in its place"
                 } else {
                     "Move the existing item to the Trash and put the incoming one in its place"
                 };
-                let overwrite = ui.button("Overwrite").on_hover_text(no_lone_word(tip));
+                let overwrite = ui.button("Overwrite").hover_text(tip);
                 offer(overwrite, ConflictChoice::Overwrite);
                 let both = ui.button("Keep Both");
                 let tip = "Give the incoming item a new name";
-                offer(both.on_hover_text(no_lone_word(tip)), ConflictChoice::KeepBoth);
+                offer(both.hover_text(tip), ConflictChoice::KeepBoth);
                 offer(ui.button("Skip"), ConflictChoice::Skip);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let cancel = ui.button(RichText::new("Cancel").color(t.error));
                     let tip = "Stop the whole operation";
-                    offer(cancel.on_hover_text(no_lone_word(tip)), ConflictChoice::Cancel);
+                    offer(cancel.hover_text(tip), ConflictChoice::Cancel);
                 });
             });
         });

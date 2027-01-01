@@ -7,7 +7,7 @@ use crate::config::{ClickMode, Config, DropChoice, InspectorDock, NewFolderView,
 use crate::fs::search::Fuzzy;
 use crate::fs::web::WebAccess;
 use crate::model::{GroupBy, SortKey};
-use crate::ui::dialogs::{no_lone_word, no_lone_word_in, no_lone_word_within};
+use crate::ui::dialogs::{no_lone_word_in, on_button};
 use crate::ui::folder_icon::FolderIcons;
 use crate::ui::tips::{Tip, name_all};
 use crate::ui::{Shared, Theme, chrome, glass, menu, palette};
@@ -868,13 +868,6 @@ pub fn date_example(fmt: &str) -> Result<String, ()> {
     Ok(s)
 }
 
-/// A text for a button as wide as there is room.
-fn on_button(ui: &Ui, text: &str) -> String {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let room = ui.available_width() - 2.0 * ui.spacing().button_padding.x;
-    no_lone_word_within(ui, text, &font, room)
-}
-
 fn places_control(ui: &mut Ui, c: &mut Config, _theme: &Theme) {
     const RESTORE: &str = "Restore default Places";
     let button = egui::Button::new(on_button(ui, RESTORE));
@@ -1572,7 +1565,7 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                     }
                     if ui
                         .button(format!("Move to {}", id.label()))
-                        .on_hover_text(no_lone_word("Remove it from the other commands"))
+                        .hover_text("Remove it from the other commands")
                         .clicked()
                     {
                         let want = Chord::parse(&chord).map(|c| c.display());
@@ -1627,7 +1620,7 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                         ui.set_width(w * 0.45);
                         let label = no_lone_word_in(ui, id.label(), egui::TextStyle::Body);
                         ui.label(RichText::new(label).color(theme.text))
-                            .on_hover_text(no_lone_word(id.description()));
+                            .hover_text(id.description());
                         ui.label(
                             RichText::new(no_lone_word_in(
                                 ui,
@@ -1681,10 +1674,8 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                             });
                         if !others.is_empty() && !r.inner {
                             let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
-                            r.response.on_hover_text(no_lone_word(&format!(
-                                "Also bound to: {}",
-                                names.join(", ")
-                            )));
+                            r.response
+                                .hover_text(&format!("Also bound to: {}", names.join(", ")));
                         }
                     }
                     if let Some(i) = remove {

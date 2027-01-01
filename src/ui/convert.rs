@@ -1,6 +1,6 @@
 //! Convert / Compress dialog. The probe worker also resolves name collisions for the
 //! live preview, so even a slow source directory never stalls dialog rendering.
-use super::{Shared, Theme, dialogs, palette};
+use super::{Shared, Theme, dialogs, palette, tips::Tip};
 use crate::commands::Action;
 use crate::fs::media_edit::{
     self as media, Audio, AudioCodec, Container, Encoders, Job, MediaInfo, Mode, Save, Video,
@@ -558,11 +558,12 @@ fn header(ui: &mut Ui, theme: &Theme, paths: &[PathBuf], infos: &[MediaInfo]) {
             }
             details.push(fields.join(" · "));
         }
-        r.on_hover_text(dialogs::no_lone_word(&details.join("\n")));
+        r.hover_text(&details.join("\n"));
     }
 }
 fn radio(ui: &mut Ui, value: &mut bool, choice: bool, label: &str) {
-    let r = ui.radio_value(value, choice, label);
+    let shown = dialogs::beside_icon(ui, label);
+    let r = ui.radio_value(value, choice, shown).called(label);
     if r.clicked() {
         r.surrender_focus();
     }
@@ -618,7 +619,7 @@ pub(super) fn segmented_row(
                 egui::Button::selectable(selected == i, *text),
             );
             if let Some(reason) = reason {
-                response.on_disabled_hover_text(dialogs::no_lone_word(reason));
+                response.disabled_hover_text(reason);
             } else if response.clicked() {
                 if response.clicked_by(egui::PointerButton::Primary) {
                     response.surrender_focus();

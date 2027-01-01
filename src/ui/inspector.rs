@@ -493,6 +493,8 @@ pub(crate) enum Content {
     Preview {
         title: &'static str,
         text: String,
+        /// The text says why there is nothing, and isn't out of the file.
+        is_message: bool,
         thumbnail: bool,
     },
     Text(TextDoc),
@@ -906,15 +908,17 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
         return Some(Content::Preview {
             title: "Document preview",
             text: String::new(),
+            is_message: false,
             thumbnail: true,
         });
     } else {
         return None;
     };
-    let text = match result {
+    let (text, is_message) = match result {
         Ok(result) => {
             let mut text = result.text;
-            if text.trim().is_empty() {
+            let is_empty = text.trim().is_empty();
+            if is_empty {
                 text = if mime == "application/pdf" || ext == "pdf" {
                     "No extractable text (this PDF may contain scanned pages)"
                 } else {
@@ -923,15 +927,17 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
                 .into();
             }
             if result.truncated {
-                text.push_str("\n… Preview truncated at 512 KB");
+                // (a no-break space, so that the unit isn't alone on the last line)
+                text.push_str("\n… Preview truncated at 512\u{a0}KB");
             }
-            text
+            (text, is_empty)
         }
-        Err(error) => error,
+        Err(error) => (error, true),
     };
     Some(Content::Preview {
         title,
         text,
+        is_message,
         thumbnail,
     })
 }
@@ -1773,8 +1779,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                 Content::Preview {
                     title,
                     text,
+                    is_message,
                     thumbnail,
-                } => preview_view(ui2, sh, &path, entry.as_ref(), title, text, *thumbnail),
+                } => {
+                    let text = (text.as_str(), *is_message);
+                    preview_view(ui2, sh, &path, entry.as_ref(), title, text, *thumbnail);
+                }
                 Content::Text(doc) if markdown && sh.cfg.inspector_markdown => {
                     markdown_view(ui2, state, sh, &key, &doc.text);
                 }
@@ -1929,10 +1939,9 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
                 .add(egui::Button::new("Try again").min_size(size))
                 .clicked();
         }
-        if ui
-            .add(egui::Button::new("Open in browser").min_size(size))
-            .clicked()
-        {
+        const OPEN: &str = "Open in browser";
+        let open = egui::Button::new(dialogs::on_button(ui, OPEN)).min_size(size);
+        if ui.add(open).called(OPEN).clicked() {
             sh.act(Action::OpenInBrowser(address.clone()));
         }
     });
@@ -2590,7 +2599,7 @@ fn toolbar(
         let globe = RichText::new(ph::GLOBE).size(17.0).color(t.accent);
         let globe = ui.add(egui::Label::new(globe).sense(Sense::hover()));
         globe.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, tip));
-        globe.on_hover_text(dialogs::no_lone_word(tip));
+        globe.hover_text(tip);
     }
     // file name, right-aligned
     let name = if collection {
@@ -2625,10 +2634,10 @@ fn toolbar(
                     .show_tooltip_when_elided(false),
             );
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
-            resp.on_hover_text(dialogs::no_lone_word(&match &web {
+            resp.hover_text(&match &web {
                 Some(address) => address.as_str().to_owned(),
                 None => path.display().to_string(),
-            }));
+            });
         });
     }
 }
@@ -2834,7 +2843,7 @@ fn hex_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, lines: &[String], t
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button(format!("{}  Open", ph::ARROW_SQUARE_OUT))
-                .on_hover_text(dialogs::no_lone_word("Open with the default application"))
+                .hover_text("Open with the default application")
                 .clicked()
             {
                 sh.act(Action::Open {
@@ -3084,7 +3093,7 @@ fn player_view(
         let mut keep = sh.cfg.inspector_keep_playing;
         const KEEP: &str = "Keep playing when switching files";
         let follow = dialogs::check_box(ui, &mut keep, KEEP)
-                .on_hover_text(dialogs::no_lone_word("While playing, start the next selected media file automatically. Pause to stop. Other files stop sound but preserve this play state."));
+                .hover_text("While playing, start the next selected media file automatically. Pause to stop. Other files stop sound but preserve this play state.");
         if follow.changed() {
             if follow.contains_pointer() {
                 follow.surrender_focus();
@@ -3211,7 +3220,7 @@ fn player_view(
                 let text = format!("Instruments: {label}");
                 let line = ui.label(RichText::new(text).small().color(t.text_dim));
                 if let Some(warning) = warning {
-                    line.on_hover_text(dialogs::no_lone_word(warning));
+                    line.hover_text(warning);
                 }
             });
             let rect = ui.available_rect_before_wrap();
@@ -3491,9 +3500,7 @@ fn player_view(
                                     sh.cfg.inspector_module_fit,
                                     RichText::new("Fit").font(font.clone()),
                                 )
-                                .on_hover_text(dialogs::no_lone_word(
-                                    "Squeeze all channels into the panel, dropping detail when they do not fit",
-                                ));
+                                .hover_text("Squeeze all channels into the panel, dropping detail when they do not fit");
                             if fit.clicked() {
                                 fit.surrender_focus();
                                 sh.run(CommandId::ToggleModuleFit);
@@ -3503,9 +3510,7 @@ fn player_view(
                                     sh.cfg.inspector_module_compact,
                                     RichText::new("Compact").font(font.clone()),
                                 )
-                                .on_hover_text(dialogs::no_lone_word(
-                                    "Show only notes and instruments, to fit more channels",
-                                ));
+                                .hover_text("Show only notes and instruments, to fit more channels");
                             if compact.clicked() {
                                 compact.surrender_focus();
                                 sh.run(CommandId::ToggleModuleCompact);
@@ -3969,7 +3974,7 @@ fn preview_view(
     path: &Path,
     entry: Option<&Entry>,
     title: &str,
-    text: &str,
+    (text, is_message): (&str, bool),
     thumbnail: bool,
 ) {
     note(ui, sh.theme, &[title.into()]);
@@ -4012,15 +4017,13 @@ fn preview_view(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(text)
-                                .monospace()
-                                .size(sh.cfg.inspector_font_size)
-                                .color(sh.theme.text),
-                        )
-                        .selectable(true),
-                    );
+                    let font = FontId::monospace(sh.cfg.inspector_font_size);
+                    let text = match is_message {
+                        true => dialogs::no_lone_word_within(ui, text, &font, ui.available_width()),
+                        false => text.to_owned(),
+                    };
+                    let text = RichText::new(text).font(font).color(sh.theme.text);
+                    ui.add(egui::Label::new(text).selectable(true));
                 });
             });
     }
@@ -4096,9 +4099,7 @@ fn unsupported(
                 b,
                 egui::Button::new(label).wrap_mode(egui::TextWrapMode::Truncate),
             )
-            .on_hover_text(dialogs::no_lone_word(
-                "Open in the default application for this file type",
-            ));
+            .hover_text("Open in the default application for this file type");
         if resp.clicked() {
             sh.act(Action::Open {
                 path: path.to_path_buf(),
@@ -4951,12 +4952,12 @@ mod tests {
                 let mut label_y = Vec::new();
                 let mut plot = None;
                 let mut message = false;
+                let expected_text = expected.err().map(|text| dialogs::no_lone_word(&ctx, text));
                 for shape in &out.shapes {
                     match &shape.shape {
                         egui::Shape::Text(t) => {
                             let text = t.galley.text();
-                            message |=
-                                expected.err().map(dialogs::no_lone_word).as_deref() == Some(text);
+                            message |= expected_text.as_deref() == Some(text);
                             if [
                                 "None",
                                 "Waveform",

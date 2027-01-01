@@ -1,5 +1,7 @@
 use super::*;
+use crate::fs::web::{Address, Fetched};
 use crate::model::{GroupBy, ViewMode};
+use crate::ui::web_media::Step;
 use crate::workspace::TabId;
 use egui::accesskit::{Action as Does, Node, NodeId, Role, Toggled, TreeUpdate};
 use egui::{Event, Id, Key, Modifiers, Rect, pos2, vec2};
@@ -137,6 +139,17 @@ impl Window {
             assert!(start.elapsed() < Duration::from_secs(60), "{inside}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Waits for a text that is only there to be read.
+    fn wait_for_text(&mut self, part: &str) {
+        let start = Instant::now();
+        let is_it = |node: &Node| node.value().is_some_and(|text| text.contains(part));
+        while !self.frame().nodes.iter().any(|(_, node)| is_it(node)) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{part}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.look(part);
     }
 }
 
@@ -462,7 +475,14 @@ fn no_text_ends_with_a_single_word() {
     let Some(profile) = own_profile("no_text_ends_with_a_single_word") else {
         return;
     };
-    for size in [(16., 300.), (20., 340.), (24., 240.), (32., 160.)] {
+    // (an Inspector on the right is never narrower than 240)
+    for size in [
+        (13., 300.),
+        (16., 270.),
+        (20., 340.),
+        (24., 240.),
+        (32., 240.),
+    ] {
         let mut lone = everywhere(&profile, Some(size)).lone;
         // (people copy what went wrong, so it is shown as it is)
         lone.retain(|text| !text.starts_with("Failed: "));
@@ -512,11 +532,12 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
     fs::write(dir.join("songs.m3u"), songs.collect::<String>()).unwrap();
     fs::write(dir.join("song.mid"), "damaged").unwrap();
     fs::write(dir.join("program.bin"), [0, 1, 255]).unwrap();
+    fs::write(dir.join("scan.pdf"), "damaged").unwrap();
     let cube = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
     fs::write(dir.join("cube.obj"), cube).unwrap();
     let picture = dir.join("picture.png");
     image::RgbaImage::new(8, 8).save(picture).unwrap();
-    let mut window = open(&dir, 8);
+    let mut window = open(&dir, 9);
     let ctx = window.ctx.clone();
     if let Some((letters, inspector)) = size {
         let cfg = &mut window.app.cfg;
@@ -576,7 +597,7 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
         prefs.free_placement = false;
     });
     window.app.run(&ctx, CommandId::ToggleExpand);
-    wait_for_files(&mut window.app, 8);
+    wait_for_files(&mut window.app, 9);
 
     window.width = 600.;
     let said = window.look("narrow");
@@ -628,6 +649,26 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
         tab.selection = [path].into();
         window.wait_for(inside);
     }
+    let path = dir.join("scan.pdf");
+    let tab = window.app.ws.tab_mut();
+    tab.cursor = Some(path.clone());
+    tab.selection = [path].into();
+    // (below it is why there is nothing to read)
+    window.wait_for_text("PDF · text from the first");
+    let page = Address::parse("https://example.test/page").unwrap();
+    window.app.inspector.web.open(page);
+    has(
+        &window.look("a web address"),
+        &["CheckBox: Never ask again, not ticked", "Button: Connect"],
+    );
+    for (answer, button) in [
+        (Ok(Fetched::Page), "Button: Open in browser"),
+        (Err("It did not answer".to_owned()), "Button: Try again"),
+    ] {
+        window.app.inspector.web.item.as_mut().unwrap().step = Step::Ready(answer);
+        has(&window.look("no media"), &[button]);
+    }
+    window.app.inspector.web.close();
     window.app.cfg.show_inspector = false;
     window.app.ws.tab_mut().query.show_folders = false;
     // (one that fails is shown until it is dismissed)
@@ -649,7 +690,7 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
     window.app.ws.tab_mut().query.show_folders = true;
 
     window.app.run(&ctx, CommandId::NewTab);
-    wait_for_files(&mut window.app, 8);
+    wait_for_files(&mut window.app, 9);
     has(&window.look("tabs"), &["Button: Close tab, folder"]);
     let path = dir.display().to_string();
     window.app.ws.tab_mut().location_edit = Some((path, true));

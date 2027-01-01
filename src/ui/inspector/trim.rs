@@ -15,7 +15,7 @@ use crate::{
         Shared,
         audio_visual::{DetailVisual, MAX_SECONDS, TimeZoom, VisualKey, fraction},
         convert,
-        dialogs::{no_lone_word, no_lone_word_in, no_lone_word_within},
+        dialogs::{no_lone_word_in, no_lone_word_within},
         media::{Player, Status},
         menu::{self, Row},
         theme::Theme,
@@ -889,7 +889,7 @@ impl Edit {
                 .small()
                 .color(theme.text_dim),
             )
-            .on_hover_text(no_lone_word(reason));
+            .hover_text(reason);
         } else if !self.exact && source_has_video {
             ui.label(
                 RichText::new(no_lone_word_in(
@@ -931,7 +931,9 @@ impl Edit {
         let orig_text = crate::query::format_size(est.original_bytes);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new(&est_text).strong().color(theme.text));
+            // (each goes to the next line as a whole)
+            let whole = |ui: &mut Ui, text: RichText| ui.add(egui::Label::new(text).extend());
+            whole(ui, RichText::new(&est_text).strong().color(theme.text));
             if est.original_bytes > 0 {
                 let pct = ((est.bytes as f64 - est.original_bytes as f64)
                     / est.original_bytes as f64
@@ -944,12 +946,9 @@ impl Edit {
                 } else {
                     ("same size".to_string(), theme.text_dim)
                 };
-                ui.label(RichText::new(delta).small().strong().color(color));
-                ui.label(
-                    RichText::new(format!("of {orig_text}"))
-                        .small()
-                        .color(theme.text_dim),
-                );
+                whole(ui, RichText::new(delta).small().strong().color(color));
+                let of = RichText::new(format!("of {orig_text}")).small();
+                whole(ui, of.color(theme.text_dim));
             }
         });
         if est.original_bytes > 0 {
@@ -2651,7 +2650,7 @@ fn draw_transport_row(
                 );
                 response
                     .clone()
-                    .on_hover_text(no_lone_word("Enter seconds, m:ss or h:mm:ss."));
+                    .hover_text("Enter seconds, m:ss or h:mm:ss.");
             }
             if response.lost_focus() {
                 let old = [edit.range.start, edit.range.end][idx];
@@ -2882,7 +2881,7 @@ fn draw_options_card(
                 sum_painter.galley(pos2(x, cy - size_g.size().y * 0.5), size_g, theme.text_dim);
             } else {
                 let combined = summary.plain_text();
-                bar_resp.on_hover_text(no_lone_word(&combined));
+                bar_resp.hover_text(&combined);
                 let elided = middle_elide(&combined, avail, |s| {
                     sum_painter
                         .layout_no_wrap(s.to_string(), sum_font.clone(), theme.text)
@@ -3009,7 +3008,7 @@ fn draw_footer(
     );
     go.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can_save, "Save"));
     if let Some(reason) = disabled_reason {
-        go = go.on_disabled_hover_text(no_lone_word(reason));
+        go = go.disabled_hover_text(reason);
     }
     if can_save {
         let (replace_tip, copy_tip) = match &content {
@@ -3112,7 +3111,7 @@ fn draw_footer(
                 None => copy_name,
             };
             ui.interact(left_rect, ui.id().with("trim-footer-name"), Sense::hover())
-                .on_hover_text(no_lone_word(&tip));
+                .hover_text(&tip);
         }
     }
 

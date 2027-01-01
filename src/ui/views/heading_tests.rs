@@ -50,7 +50,7 @@ fn the_heading_says_that_the_best_match_comes_first() {
             view.time = Some(time);
             output = Some(view.frame(vec![]));
         }
-        let tip = crate::ui::dialogs::no_lone_word(crate::query::BEST_MATCH_FIRST);
+        let tip = crate::ui::dialogs::no_lone_word(&view.ctx, crate::query::BEST_MATCH_FIRST);
         let tips = drawn(&output.unwrap(), &tip);
         assert_eq!(tips.len(), said, "{key:?} {filter}");
     }

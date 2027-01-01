@@ -188,7 +188,7 @@ pub fn show(
                     .truncate()
                     .show_tooltip_when_elided(false),
                 )
-                .on_hover_text(super::dialogs::no_lone_word(&repo.tooltip()));
+                .hover_text(&repo.tooltip());
             },
         );
     }
@@ -1390,7 +1390,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         let name = names.into_iter().find(|name| !name.is_empty());
         let resp = resp.named(name.unwrap_or_default());
         let resp = if sh.cfg.show_tooltips {
-            resp.on_hover_text(super::dialogs::no_lone_word(&s.path.display().to_string()))
+            resp.hover_text(&s.path.display().to_string())
         } else {
             resp
         };
@@ -2600,9 +2600,9 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         );
         if sh.cfg.show_tooltips {
             ui.interact(r, Id::new(("f_errs", tid)), Sense::hover())
-                .on_hover_text(super::dialogs::no_lone_word(
+                .hover_text(
                     "Some items could not be read (permission denied or vanished during the scan)",
-                ));
+                );
         }
     }
     let _ = focused;

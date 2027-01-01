@@ -170,7 +170,10 @@ fn navigate(
         {
             response
                 .on_hover_cursor(hit.cursor())
-                .on_hover_text_at_pointer(dialogs::no_lone_word(&hit.tooltip(state.orientation)));
+                .on_hover_text_at_pointer(dialogs::no_lone_word(
+                    ui.ctx(),
+                    &hit.tooltip(state.orientation),
+                ));
         }
         (gizmo, hovered)
     })

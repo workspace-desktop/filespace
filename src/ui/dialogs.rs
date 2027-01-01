@@ -160,27 +160,46 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
     }
 }
 
-/// The text with the last two words of each line in it kept together, so that it doesn't wrap right before the last one.
-/// Not if they are long, such as the name of a file: that could leave half of the line before empty. For a tooltip, which is
-/// wide enough for them. Not for what people can copy if there is a name or a path in it, as it gets other spaces.
-pub fn no_lone_word(text: &str) -> String {
-    keep_last_words(text, |_| true)
+/// The text of a tooltip with the last two words of each line in it kept together, so that it doesn't wrap right before the
+/// last one. Not if they are long, such as the name of a file: that could leave half of the line before empty. Nor if they
+/// would be cut in the middle together. [`Tip::hover_text`] does this.
+pub fn no_lone_word(ctx: &egui::Context, text: &str) -> String {
+    let style = ctx.global_style();
+    let font = egui::TextStyle::Body.resolve(&style);
+    keep_what_fits(ctx, text, &font, style.spacing.tooltip_width)
 }
 
-/// The same in a narrower place, where they stay apart if they would be cut in the middle together.
+/// The same for a text in `ui`. Not for what people can copy if there is a name or a path in it, as it gets other spaces.
 pub fn no_lone_word_in(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> String {
     no_lone_word_within(ui, text, &style.resolve(ui.style()), ui.available_width())
 }
 
 /// The same for a text that is painted `room` wide.
 pub fn no_lone_word_within(ui: &egui::Ui, text: &str, font: &egui::FontId, room: f32) -> String {
-    keep_last_words(text, |words| {
-        let width = |fonts: &mut egui::epaint::text::FontsView<'_>| -> f32 {
-            words.chars().map(|c| fonts.glyph_width(font, c)).sum()
-        };
-        // (the edges of letters are rounded)
-        ui.fonts_mut(width) + 2.0 <= room
-    })
+    keep_what_fits(ui.ctx(), text, font, room)
+}
+
+/// The same for a button as wide as there is room.
+pub fn on_button(ui: &egui::Ui, text: &str) -> String {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let room = ui.available_width() - 2.0 * ui.spacing().button_padding.x;
+    no_lone_word_within(ui, text, &font, room)
+}
+
+/// The same beside a check box or a radio button.
+pub fn beside_icon(ui: &egui::Ui, text: &str) -> String {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let icon = ui.spacing().icon_width + ui.spacing().icon_spacing;
+    no_lone_word_within(ui, text, &font, ui.available_width() - icon)
+}
+
+fn keep_what_fits(ctx: &egui::Context, text: &str, font: &egui::FontId, room: f32) -> String {
+    // (the edges of letters are rounded)
+    keep_last_words(text, |words| width_of(ctx, words, font) + 2.0 <= room)
+}
+
+fn width_of(ctx: &egui::Context, text: &str, font: &egui::FontId) -> f32 {
+    ctx.fonts_mut(|fonts| text.chars().map(|c| fonts.glyph_width(font, c)).sum())
 }
 
 fn keep_last_words(text: &str, fit: impl Fn(&str) -> bool) -> String {
@@ -216,9 +235,7 @@ fn last_two_words(line: &str) -> Option<std::ops::Range<usize>> {
 
 /// A check box with a sentence.
 pub fn check_box(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let icon = ui.spacing().icon_width + ui.spacing().icon_spacing;
-    let shown = no_lone_word_within(ui, text, &font, ui.available_width() - icon);
+    let shown = beside_icon(ui, text);
     ui.checkbox(on, shown).called(text)
 }
 
@@ -271,7 +288,8 @@ pub fn bad_last_lines(drawn: &[egui::epaint::ClippedShape]) -> Vec<String> {
     bad.map(|text| text.text().to_owned()).collect()
 }
 
-/// A text whose lines are about as long as each other, so that no single word is left for the last one.
+/// A text whose lines are about as long as each other, so that no single word is left for the last one. None is narrower than
+/// the longest word, or that would be cut.
 pub(super) fn even_text(
     ui: &egui::Ui,
     text: &str,
@@ -286,7 +304,9 @@ pub(super) fn even_text(
         job.halign = halign;
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
-    let (mut narrow, mut wide) = (0.0, ui.available_width());
+    let words = text.split([' ', '\n']);
+    let longest = words.map(|word| width_of(ui.ctx(), word, &font) + 2.0);
+    let (mut narrow, mut wide) = (longest.fold(0.0, f32::max), ui.available_width());
     let rows = lay_out(wide).rows.len();
     while rows > 1 && wide - narrow > 4.0 {
         let middle = (narrow + wide) / 2.0;
@@ -2075,10 +2095,9 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
                     egui::TextStyle::Body,
                 );
                 ui.label(RichText::new(how).color(theme.text_dim));
-                if ui
-                    .button(format!("{} Open Templates Folder", ph::FOLDER_OPEN))
-                    .clicked()
-                {
+                let open = format!("{} Open Templates Folder", ph::FOLDER_OPEN);
+                let shown = on_button(ui, &open);
+                if ui.button(shown).called(&open).clicked() {
                     open_folder = true;
                 }
             });
@@ -2125,6 +2144,10 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
 mod tests {
     use super::*;
 
+    fn together(text: &str) -> String {
+        keep_last_words(text, |_| true)
+    }
+
     #[test]
     fn the_last_two_words_of_a_line_stay_together() {
         for (text, kept) in [
@@ -2142,11 +2165,44 @@ mod tests {
                 "Show bookmarks/places/drives\u{a0}first",
             ),
         ] {
-            assert_eq!(no_lone_word(text), kept);
+            assert_eq!(together(text), kept);
         }
         // (they would need a line of their own, or be cut in the middle)
         let long = "Delete “the long name of a file-with-a-very-very-long-end.txt”";
-        assert_eq!(no_lone_word(long), long);
+        assert_eq!(together(long), long);
+    }
+
+    #[test]
+    fn words_wider_than_a_tooltip_stay_apart() {
+        let ctx = egui::Context::default();
+        let name = "one MMMMMMMMMM WWWWWWWWWW";
+        for (size, kept) in [(13., together(name)), (32., name.to_owned())] {
+            ctx.global_style_mut(|style| {
+                let body = egui::FontId::proportional(size);
+                style.text_styles.insert(egui::TextStyle::Body, body);
+            });
+            let mut shown = String::new();
+            let mut output = ctx.run_ui(Default::default(), |_| shown = no_lone_word(&ctx, name));
+            output.textures_delta.clear();
+            assert_eq!(shown, kept, "{size}");
+        }
+    }
+
+    #[test]
+    fn even_lines_have_no_cut_words() {
+        let ctx = egui::Context::default();
+        for width in 100..400 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_max_width(width as f32);
+                let text = "Filespace shows media only. A computer, another address.";
+                let text = even_text(ui, text, egui::TextStyle::Heading, egui::Color32::WHITE);
+                for rows in text.rows.windows(2) {
+                    let end = rows[0].glyphs.last().unwrap().chr;
+                    assert!(end == ' ', "{width}: cut after {end}");
+                }
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -2164,7 +2220,7 @@ mod tests {
         let widths = || (40..250).map(|width| width as f32);
         assert!(widths().any(|width| lone(text, width) == [text]));
         // (in the narrowest of them, they would be cut in the middle)
-        assert!(widths().any(|width| !lone(&no_lone_word(text), width).is_empty()));
+        assert!(widths().any(|width| !lone(&together(text), width).is_empty()));
         for width in widths() {
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 ui.set_max_width(width);
@@ -2175,11 +2231,11 @@ mod tests {
         }
         assert!(lone("one\ntwo", 200.).is_empty());
         // (the same if there are no other words)
-        let pair = no_lone_word("Delete permanently");
+        let pair = together("Delete permanently");
         assert!(lone(&pair, 250.).is_empty());
         assert_eq!(lone(&pair, 60.), [pair.as_str()]);
         // (a line may end at the dash)
-        let pair = no_lone_word("Left-handed people");
+        let pair = together("Left-handed people");
         assert!(widths().any(|width| !lone(&pair, width).is_empty()));
         assert!(lone(&pair, 90.).is_empty());
         // (in another paragraph than the last one)

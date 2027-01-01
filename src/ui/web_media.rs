@@ -6,7 +6,7 @@ use crate::fs::playlist::{HOST_LIMIT, Source};
 use crate::fs::web::{
     Address, Client, DOWNLOAD_LIMIT, Fetched, REDIRECT_LIMIT, Stop, WebAccess, keeps_redirecting,
 };
-use crate::ui::{Shared, Theme, dialogs};
+use crate::ui::{Shared, Theme, dialogs, tips::Tip};
 use egui::{Rect, RichText, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::HashSet;
@@ -373,9 +373,7 @@ impl WebState {
             if gate == Gate::Ask {
                 const NEVER: &str = "Never ask again";
                 dialogs::check_box(ui, &mut self.never_ask, NEVER)
-                    .on_hover_text(dialogs::no_lone_word(
-                        "Web addresses you open connect at once from now on. Files that lead to the web still wait for you to press Play. You can change this in Options.",
-                    ));
+                    .hover_text("Web addresses you open connect at once from now on. Files that lead to the web still wait for you to press Play. You can change this in Options.");
                 ui.add_space(4.0);
             }
             if !off {
@@ -461,9 +459,7 @@ pub fn pictures_bar(ui: &mut egui::Ui, t: &Theme, count: usize, hosts: &[String]
             ui.allocate_ui_with_layout(row, right, |ui| {
                 clicked = ui
                     .button("Load")
-                    .on_hover_text(dialogs::no_lone_word(
-                        "Get them from the web. The servers will see your IP address.",
-                    ))
+                    .hover_text("Get them from the web. The servers will see your IP address.")
                     .clicked();
                 let left = egui::Layout::left_to_right(egui::Align::Center);
                 ui.with_layout(left, |ui| {
@@ -513,7 +509,9 @@ pub fn card(
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             if rect.height() > 180.0 {
-                ui.label(RichText::new(ph::GLOBE).size(34.0).color(theme.accent));
+                let globe = RichText::new(ph::GLOBE).size(34.0).color(theme.accent);
+                // (or a screen reader says that there is something to click)
+                ui.add(egui::Label::new(globe).selectable(false));
             }
             let font = egui::FontId::proportional(16.0);
             let title = dialogs::no_lone_word_within(ui, title, &font, ui.available_width());

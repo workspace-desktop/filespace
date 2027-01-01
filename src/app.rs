@@ -14,6 +14,7 @@ use crate::fs::{launch, mounts, templates};
 use crate::model::{GroupBy, Mount, ScanState, SortKey, ViewMode};
 use crate::ui::dialogs::{Dialog, PromptKind};
 use crate::ui::inspector::InspectorState;
+use crate::ui::tips::Tip;
 use crate::ui::{self, Popup, Shared, Theme};
 use crate::workspace::{Axis, Destination, Edge, Field, PanelId, Tab, TabId, Workspace};
 use std::collections::HashSet;
@@ -3858,7 +3859,7 @@ impl eframe::App for FilespaceApp {
                             }
                         })
                         .response
-                        .on_hover_text(ui::dialogs::no_lone_word(ui::diagnostics::EXPLANATION));
+                        .hover_text(ui::diagnostics::EXPLANATION);
                 });
             ctx.request_repaint_after(Duration::from_secs(1));
         }
