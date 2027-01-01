@@ -545,6 +545,66 @@ fn a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file() {
     assert!(selected.exists());
 }
 
+/// Nor does a press right beside the row, which egui takes for one on it, lead to a click when the row is back. (With a
+/// touch screen, what is under the pointer there is the list.)
+#[test]
+fn a_click_beside_the_cursor_that_gets_lost_opens_nothing() {
+    let Some(profile) = own_profile("a_click_beside_the_cursor_that_gets_lost_opens_nothing")
+    else {
+        return;
+    };
+    let dir = profile.join("files");
+    let cursor = &dir.join("folder");
+    fs::create_dir_all(cursor).unwrap();
+    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let mut screen = Screen::new(dir.clone());
+    screen.ctx.enable_accesskit();
+    screen.app.cfg.animations = false;
+    screen.app.cfg.click_mode = crate::config::ClickMode::SingleFolders;
+    // (or the button is held for too long to be a click)
+    screen.step = 0.01;
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::ViewColumns);
+    screen.shows(&[cursor].into_iter().chain(&files).collect::<Vec<_>>());
+    let touch = |phase| Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase,
+        pos: egui::Pos2::ZERO,
+        force: None,
+    };
+    screen.frame(vec![touch(egui::TouchPhase::Start)]);
+    screen.frame(vec![touch(egui::TouchPhase::End)]);
+    for is_lost in [false, true] {
+        let tab = screen.app.ws.tab_mut();
+        tab.cursor = Some(cursor.clone());
+        tab.jump = Some(Edge::Top);
+        (0..4).for_each(|_| drop(screen.frame(vec![])));
+        let row = screen.row(cursor).unwrap();
+        let [there, press, release] = click(row.center_bottom() + egui::vec2(0., 1.));
+        screen.take(&[there, press], 0);
+        if is_lost {
+            screen.app.ws.tab_mut().jump = Some(Edge::Bottom);
+            (0..4).for_each(|_| drop(screen.frame(vec![])));
+            assert!(screen.row(cursor).is_none_or(|row| !row.is_positive()));
+            screen.app.ws.tab_mut().jump = Some(Edge::Top);
+            (0..4).for_each(|_| drop(screen.frame(vec![])));
+            assert!(screen.row(cursor).is_some_and(|row| row.is_positive()));
+        }
+        screen.frame(release);
+        screen.frame(vec![]);
+        let location = &screen.app.ws.tab().location;
+        assert_eq!(location, if is_lost { &dir } else { cursor });
+        screen
+            .app
+            .navigate(None, dir.clone(), Destination::CurrentTab);
+        screen.shows(&[cursor].into_iter().chain(&files).collect::<Vec<_>>());
+    }
+}
+
 /// The button that jumps to the bottom is still there then, but it does nothing any more.
 #[test]
 fn files_stay_selected_when_a_key_does_what_the_held_button_would() {
