@@ -330,9 +330,12 @@ pub fn tree_rows(
 }
 
 /// Only in the Details view and with Expand: nobody could open a group that is collapsed without its heading.
+pub fn can_collapse(tab: &Tab) -> bool {
+    tab.query.flatten || tab.prefs.mode == ViewMode::Details
+}
+
 pub fn is_collapsed(tab: &Tab, group: &str) -> bool {
-    let has_headings = tab.query.flatten || tab.prefs.mode == ViewMode::Details;
-    has_headings && tab.collapsed_groups.contains(group)
+    can_collapse(tab) && tab.collapsed_groups.contains(group)
 }
 
 /// Whether Expand has found this in a folder below. (What is starred or recent has a whole path there.)

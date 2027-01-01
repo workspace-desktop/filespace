@@ -93,7 +93,13 @@ impl Filespace {
                 Row::Group(label, count) => {
                     let label = label.clone();
                     let tab = this.core.ws.panel(id).unwrap().tab();
-                    let collapsed = crate::query::is_collapsed(tab, &label);
+                    // The other views have headings only in this edition, and what they show is the same in both.
+                    let can_collapse = crate::query::can_collapse(tab);
+                    let arrow = match crate::query::is_collapsed(tab, &label) {
+                        _ if !can_collapse => "",
+                        true => "▸ ",
+                        false => "▾ ",
+                    };
                     div()
                         .id(("group", row))
                         .h(px(32.))
@@ -101,23 +107,22 @@ impl Filespace {
                         .flex()
                         .items_center()
                         .bg(color(this.core.theme.surface))
-                        .child(format!(
-                            "{} {label}  ·  {count}",
-                            if collapsed { "▸" } else { "▾" }
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let groups = &mut this
-                                .core
-                                .ws
-                                .panel_mut(id)
-                                .unwrap()
-                                .tab_mut()
-                                .collapsed_groups;
-                            if !groups.remove(&label) {
-                                groups.insert(label.clone());
-                            }
-                            cx.notify();
-                        }))
+                        .child(format!("{arrow}{label}  ·  {count}"))
+                        .when(can_collapse, |heading| {
+                            heading.on_click(cx.listener(move |this, _, _, cx| {
+                                let groups = &mut this
+                                    .core
+                                    .ws
+                                    .panel_mut(id)
+                                    .unwrap()
+                                    .tab_mut()
+                                    .collapsed_groups;
+                                if !groups.remove(&label) {
+                                    groups.insert(label.clone());
+                                }
+                                cx.notify();
+                            }))
+                        })
                         .into_any_element()
                 }
                 Row::Items(range) => {
