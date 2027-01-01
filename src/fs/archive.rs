@@ -2929,8 +2929,9 @@ fn look_through_tar<T: ?Sized>(
                     b'L' => Some(until_zero(&text)),
                     _ => name,
                 };
-                // (one name for all files: GNU tar goes by it, and others don't; nor do they agree which of two counts)
-                names.are_unsure |= name.is_some() && (kind == b'g' || long_name.is_some());
+                // (one name for all files: GNU tar goes by it, and others don't. Nor do they agree which of two headers
+                // counts, even if the second one has no name.)
+                names.are_unsure |= long_name.is_some() || name.is_some() && kind == b'g';
                 long_name = name.map(<[u8]>::to_vec).or(long_name);
                 if kind == b'x' {
                     let number = |value| std::str::from_utf8(value).ok()?.parse().ok();
@@ -4826,6 +4827,15 @@ mod tests {
             ),
             (
                 &[("l", "L", "b"), ("x", "x", "10 path=a\n"), ("n", file, "")],
+                0,
+            ),
+            // (GNU tar forgets the first of them, and with it the name)
+            (
+                &[
+                    ("x", "x", "10 path=a\n"),
+                    ("x", "x", "13 comment=a\n"),
+                    ("n", file, ""),
+                ],
                 0,
             ),
             (
