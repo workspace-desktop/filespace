@@ -19,7 +19,7 @@ All recipes and the AppImage call `stage.sh`, which puts the same files in the s
 | `/usr/bin/filespace` | the program |
 | `/usr/share/applications/filespace.desktop` | the entry in the menu (`StartupWMClass=filespace`) |
 | `/usr/share/icons/hicolor/scalable/apps/filespace.svg` | the icon |
-| `/usr/share/icons/hicolor/scalable/apps/filespace-<accent>.svg` | the icon in `blue`, `teal`, `green`, `yellow`, `orange`, `red`, `pink`, `purple` and `slate`, for a desktop that takes the one with its accent color. `scripts/accent-icons.py` writes them |
+| `/usr/share/icons/hicolor/scalable/apps/filespace-<accent>.svg` | the icon in `blue`, `teal`, `green`, `yellow`, `orange`, `red`, `pink`, `purple` and `slate`, for a desktop that takes the one with its accent color. Workspace does so because of `X-Workspace-AccentIcons=true` in the entry of the menu. `scripts/accent-icons.py` writes them |
 | `/usr/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml` | what app stores show |
 | `/usr/share/licenses/filespace` | our license, and those of all crates in the program. In a `.deb` it is `/usr/share/doc/filespace` |
 
