@@ -239,8 +239,12 @@ fn stays_whole(
         .is_some_and(|row| rows.all(|other| other == row))
 }
 
+/// How wide `text` is on one line, with spaces that don't break. It is laid out for that, as some letters are closer together
+/// or further apart than the sum of their widths says.
 fn width_of(ctx: &egui::Context, text: &str, font: &egui::FontId) -> f32 {
-    ctx.fonts_mut(|fonts| text.chars().map(|c| fonts.glyph_width(font, c)).sum())
+    let (text, color) = (text.replace(' ', "\u{a0}"), egui::Color32::WHITE);
+    let drawn = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, font.clone(), color));
+    drawn.size().x
 }
 
 /// `line` with spaces that don't break in these words.
@@ -2254,8 +2258,11 @@ mod tests {
                     .insert(egui::TextStyle::Body, font.clone());
             });
             let mut moved = 0;
-            for count in 5..110 {
-                let folder: String = "projects/pictures/".chars().cycle().take(count).collect();
+            // (an `x` is further away from the next one than its width says)
+            let folders = ["projects/pictures/", "x"];
+            let folders = folders.map(|folder| (5..110).map(move |count| (folder, count)));
+            for (folder, count) in folders.into_iter().flatten() {
+                let folder: String = folder.chars().cycle().take(count).collect();
                 let path = format!("/home/somebody/{folder}/{name}");
                 let mut last = String::new();
                 let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -2271,7 +2278,7 @@ mod tests {
                 let last = last.replace('\u{a0}', " ");
                 assert!(last.ends_with(name), "{size} {count}: {last}");
             }
-            assert!((1..50).contains(&moved), "{size} {name}: {moved}");
+            assert!((1..90).contains(&moved), "{size} {name}: {moved}");
         }
     }
 
