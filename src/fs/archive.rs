@@ -4748,7 +4748,10 @@ mod tests {
                     }
                     Err(e) => {
                         assert!(e.ends_with("only 1 of its 2 files came out"), "{e}");
-                        assert!(tools.tar.is_none() && by_bsdtar == 1, "{both:?}: {e}");
+                        // (on some systems, `tar` is bsdtar)
+                        let tar = tools.tar.as_ref();
+                        let has_gnu_tar = tar.is_some_and(|tar| is_gnu_tar(tar.as_os_str()));
+                        assert!(!has_gnu_tar && by_bsdtar == 1, "{both:?}: {e}");
                     }
                 }
                 assert!(names(&out).is_empty());
