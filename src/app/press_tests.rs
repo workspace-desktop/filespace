@@ -2992,6 +2992,52 @@ fn a_scroll_bar_can_be_grabbed_beside_it_and_covers_no_file() {
     }
 }
 
+/// Down in the filter goes to the files, and stays at the one that is selected, also in a folder of the tree.
+#[test]
+fn down_in_the_filter_keeps_what_is_selected() {
+    let Some(profile) = own_profile("down_in_the_filter_keeps_what_is_selected") else {
+        return;
+    };
+    let dir = profile.join("files");
+    let folder = dir.join("a");
+    fs::create_dir_all(&folder).unwrap();
+    let [inside, below] = ["a/inside", "below"].map(|name| dir.join(name));
+    fs::write(&inside, "").unwrap();
+    fs::write(&below, "").unwrap();
+    let mut screen = Screen::new(dir);
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::ViewTree);
+    screen.app.ws.tab_mut().tree_expanded.insert(folder.clone());
+    screen.app.run(&ctx, CommandId::Refresh);
+    screen.shows(&[&folder, &inside, &below]);
+    // (what the filter hides can't stay)
+    let filtered = [
+        ("", &inside, &inside),
+        ("", &below, &below),
+        ("below", &inside, &below),
+    ];
+    let keys = [Key::ArrowDown, Key::Enter];
+    for (pressed, (text, from, to)) in keys.iter().flat_map(|k| filtered.map(|f| (*k, f))) {
+        let tab = screen.app.ws.tab_mut();
+        tab.query.text.clear();
+        tab.visible_dirty = true;
+        screen.shows(&[&folder, &inside, &below]);
+        screen.frame(screen.click(from).concat());
+        assert_eq!(screen.app.ws.tab().targets(), std::slice::from_ref(from));
+        screen.app.run(&ctx, CommandId::Filter);
+        screen.frame(vec![]);
+        if !text.is_empty() {
+            screen.frame(vec![Event::Text(text.into())]);
+            screen.shows(&[&below]);
+        }
+        screen.frame(key(pressed, Modifiers::NONE));
+        screen.frame(vec![]);
+        let tab = screen.app.ws.tab();
+        let now = (tab.cursor.as_ref(), tab.targets());
+        assert_eq!(now, (Some(to), vec![to.clone()]), "{pressed:?} {text}");
+    }
+}
+
 /// Icons that were put somewhere only flow while there is a filter, whatever is chosen meanwhile.
 #[test]
 fn a_filter_keeps_where_icons_were_put() {
