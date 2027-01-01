@@ -535,7 +535,7 @@ mod tests {
                     let shapes = layers.filter_map(|layer| all.get(*layer));
                     for shape in shapes.flat_map(|layer| layer.all_entries()) {
                         if let Shape::Text(text) = &shape.shape {
-                            tips[0].push_str(text.galley.text());
+                            tips[0].push_str(&text.galley.text().replace('\u{a0}', " "));
                         }
                     }
                 });

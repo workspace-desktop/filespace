@@ -27,6 +27,11 @@ struct Window {
 /// The tooltips of each item.
 type Tips = HashMap<Id, Vec<String>>;
 
+/// Without the no-break spaces of `dialogs::no_lone_word`.
+fn plain(text: &str) -> String {
+    text.replace('\u{a0}', " ")
+}
+
 fn texts_in(shape: &egui::Shape, to: &mut impl FnMut(&egui::epaint::TextShape)) {
     match shape {
         egui::Shape::Text(text) => to(text),
@@ -93,7 +98,9 @@ impl Window {
                 let texts = (0..count).map(|n| {
                     let mut all = String::new();
                     let layer = egui::LayerId::new(egui::Order::Tooltip, id.with(n));
-                    texts_of(layer, &mut |text, _| all.push_str(text.galley.text()));
+                    texts_of(layer, &mut |text, _| {
+                        all.push_str(&plain(text.galley.text()))
+                    });
                     all
                 });
                 tips.insert(id, texts.collect());
@@ -105,7 +112,7 @@ impl Window {
                     continue;
                 }
                 texts_of(layer, &mut |text, clip| {
-                    let all = text.galley.text();
+                    let all = &plain(text.galley.text());
                     if let Some(part) = text.galley.job.sections.first() {
                         colors.insert(all.to_owned(), part.format.color);
                     }

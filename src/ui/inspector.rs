@@ -4543,7 +4543,9 @@ mod tests {
             out.textures_delta.clear();
             let text = |shape: &egui::Shape| match shape {
                 egui::Shape::Text(t) => {
-                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                    // (without the no-break spaces of `dialogs::no_lone_word`)
+                    let text = t.galley.text().replace('\u{a0}', " ");
+                    Some((text, t.visual_bounding_rect()))
                 }
                 _ => None,
             };
@@ -4911,7 +4913,8 @@ mod tests {
                     match &shape.shape {
                         egui::Shape::Text(t) => {
                             let text = t.galley.text();
-                            message |= expected.err() == Some(text);
+                            message |=
+                                expected.err().map(dialogs::no_lone_word).as_deref() == Some(text);
                             if [
                                 "None",
                                 "Waveform",
