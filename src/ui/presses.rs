@@ -11,11 +11,21 @@
 
 use egui::{
     AreaState, Context, DragAndDrop, Event, FullOutput, Id, LayerId, PointerButton, RawInput,
+    WidgetRect,
 };
 use std::num::NonZeroUsize;
 
-/// What was on the screen where a button was pressed or let go, and which folders were shown.
-type There = (Option<Id>, u64);
+use super::TabDrag;
+
+/// What was on the screen where a button was pressed or let go, see [`under`], and which folders were shown.
+type There = (Option<Under>, u64);
+
+#[derive(Clone, Copy, PartialEq)]
+struct Under {
+    id: Id,
+    /// The pointer isn't on it, but so near that a click is for it.
+    beside: bool,
+}
 
 /// Enough for five clicks. What is still left then comes with the next frame.
 const MAX_PASSES: NonZeroUsize = NonZeroUsize::new(16).unwrap();
@@ -121,7 +131,8 @@ impl egui::Plugin for Presses {
         }
         self.changed = kind.is_some();
         if let Some((press, (there, _))) = self.waiting[..count].iter().rfind(|e| presses(e)) {
-            (self.pressed_on, self.gone, self.by_side) = (*there, false, is_side(press));
+            self.pressed_on = there.map(|on| on.id);
+            (self.gone, self.by_side) = (false, is_side(press));
         }
         self.aimed = match kind {
             Some(Kind::Click | Kind::Command) => true,
@@ -301,8 +312,9 @@ impl Presses {
         }
         let could_click =
             ctx.input(|i| i.pointer.could_any_button_be_click() && !i.pointer.button_down(*button));
+        let on = there.map(|on| on.id);
         let ignored =
-            could_click && !self.together && self.pressed_on.is_some_and(|on| *there != Some(on));
+            could_click && !self.together && self.pressed_on.is_some_and(|id| on != Some(id));
         if ignored {
             self.ignored.push(*button);
         }
@@ -314,7 +326,10 @@ impl Presses {
     fn moved_away(&self, ctx: &Context, (event, (there, folders)): &(Event, There)) -> bool {
         let is_drop =
             DragAndDrop::has_any_payload(ctx) && matches!(event, Event::PointerButton { .. });
-        let is_there = under(ctx, event) == *there || is_side(event);
+        let (now, id) = (under(ctx, event), |on: Under| on.id);
+        // (files are only dropped on what the pointer is on, while a tab also goes to an edge of the panel)
+        let on_it = is_drop && !DragAndDrop::has_payload_of_type::<TabDrag>(ctx);
+        let is_there = now.map(id) == there.map(id) && (!on_it || now == *there) || is_side(event);
         !is_there && (is_press(event) || is_drop) || is_drop && self.folders != *folders
     }
 
@@ -373,27 +388,45 @@ fn is_side(event: &Event) -> bool {
     matches!(event, Event::PointerButton { button, .. } if [Extra1, Extra2].contains(button))
 }
 
-/// What is under the pointer when its button is pressed or let go, or else the nearest that egui
-/// takes for it.
-fn under(ctx: &Context, event: &Event) -> Option<Id> {
-    let Event::PointerButton { pos, .. } = event else {
+/// What egui gives the button to that is pressed or let go: what is under the pointer, or else the nearest.
+fn under(ctx: &Context, event: &Event) -> Option<Under> {
+    let Event::PointerButton { pos, pressed, .. } = event else {
         return None;
     };
     let mut layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
     // (clicks go through messages)
     layers.retain(|l| AreaState::load(ctx, l.id).is_none_or(|area| area.interactable));
-    let (mut far, mut nearest) = (ctx.global_style().interaction.interact_radius, None);
+    let radius = ctx.global_style().interaction.interact_radius;
     ctx.viewport(|v| {
         let widgets = |layer: &LayerId| v.prev_pass.widgets.get_layer(*layer);
-        for widget in layers.iter().flat_map(widgets) {
-            let away = widget.interact_rect.distance_to_pos(*pos);
-            // (the last one is on top)
-            if widget.enabled && widget.sense.interactive() && away <= far {
-                (far, nearest) = (away, Some(widget.id));
-            }
+        let near = || {
+            let widgets = layers.iter().flat_map(widgets);
+            let widgets = widgets.filter(|w| w.enabled && w.sense.interactive());
+            let widgets = widgets.map(|w| (w.interact_rect.distance_to_pos(*pos), w));
+            widgets.filter(|(away, _)| *away <= radius)
+        };
+        // (the last one is on top)
+        let nearer = |a: &(f32, &WidgetRect), b: &(f32, &WidgetRect)| b.0.total_cmp(&a.0);
+        let (away, nearest) = near().max_by(nearer)?;
+        let on = Under {
+            id: nearest.id,
+            beside: away > 0.,
+        };
+        if !pressed || on.beside || nearest.sense.senses_click() {
+            return Some(on);
         }
-    });
-    nearest
+        // A list that is scrolled by touch is under its rows. A click between two of them is for the nearer one.
+        let clicks = near().filter(|(_, w)| w.sense.senses_click());
+        let row = clicks.max_by(nearer).filter(|(away, w)| {
+            *away > 0.
+                && w.layer_id == nearest.layer_id
+                && nearest.interact_rect.contains_rect(w.interact_rect)
+        });
+        Some(row.map_or(on, |(_, w)| Under {
+            id: w.id,
+            beside: true,
+        }))
+    })
 }
 
 /// Whether all events of a frame go `together` to one pass, as egui does it: for a question or a
@@ -541,6 +574,61 @@ mod tests {
             passes.push(if seen.is_empty() { "-".into() } else { seen });
         });
         passes.join(" ")
+    }
+
+    /// A list that is scrolled by touch, which can only be dragged, with two rows, and things on it and beside it.
+    #[test]
+    fn a_press_is_on_what_egui_clicks() {
+        let [list, one, two, handle, button_below] = [
+            (50., 50.0..=100., 200.),
+            (50., 52.0..=70., 200.),
+            (50., 74.0..=92., 200.),
+            // (on the first row)
+            (120., 52.0..=70., 130.),
+            (50., 104.0..=120., 200.),
+        ]
+        .map(|(left, y, right)| Rect::from_x_y_ranges(left..=right, y));
+        let things = [
+            ("list", list, Sense::drag()),
+            ("one", one, Sense::click_and_drag()),
+            ("two", two, Sense::click_and_drag()),
+            ("handle", handle, Sense::drag()),
+            ("button", button_below, Sense::click()),
+        ];
+        for (x, y) in [60., 125., 202.]
+            .into_iter()
+            .flat_map(|x| (44..126).map(move |y| (x, y as f32)))
+        {
+            let ctx = Context::default();
+            let clicked = Cell::new(None);
+            let draw = |events| {
+                frame(&ctx, events, |ui| {
+                    for (name, rect, sense) in things {
+                        if ui.interact(rect, Id::new(name), sense).clicked() {
+                            clicked.set(Some(name));
+                        }
+                    }
+                });
+            };
+            (0..3).for_each(|_| draw(vec![]));
+            let at = pos2(x, y);
+            let on = |pressed| {
+                let on = under(&ctx, &button(at, pressed))?;
+                let thing = things.iter().find(|(name, ..)| on.id == Id::new(name))?;
+                assert_eq!(on.beside, !thing.1.contains(at), "{at}");
+                Some(thing)
+            };
+            let (press, _) = (on(true), on(false));
+            draw(vec![Event::PointerMoved(at), button(at, true)]);
+            draw(vec![button(at, false)]);
+            match clicked.get() {
+                Some(name) => assert_eq!(press.unwrap().0, name, "{at}"),
+                None => assert!(
+                    press.is_none_or(|(.., sense)| !sense.senses_click()),
+                    "{at}"
+                ),
+            }
+        }
     }
 
     #[test]

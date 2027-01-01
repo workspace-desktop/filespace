@@ -21,6 +21,7 @@ All notable changes to this project are documented here. The format follows
 
 - `filespace FILE` opens the folder that the file is in and selects it. It said that the folder can't
   be read.
+- In the Workspace desktop, the app icon has the accent color of the desktop. It was always red.
 - The view options stay where they are while you change something in them. Going from "Free
   placement" to "Flowing" moved them to the side of their button if there was too little room below.
 - Screen readers say the names of all buttons, fields and lists in the window, in the options and in
@@ -36,14 +37,26 @@ All notable changes to this project are documented here. The format follows
   very large folders follow "Sort by" as well if free placement is the usual view.
 - Groups that are collapsed in the Details view no longer hide their files in the other views, which
   have no headings to open them again.
+- In the Tree view, Down or Enter in the filter no longer selects the first file if the selected one is
+  in an expanded folder.
+- The headings of the groups stay when all of them are collapsed. The folder looked empty then, and
+  nothing could be opened again.
 - Large videos play smoothly in the Inspector, such as 4K with 60 pictures per second. Options →
   Layout → "Decode videos on the graphics card" takes the work off the processor. It is off at
   first, as some drivers show broken pictures.
 - If the player crashes, the Inspector says so instead of showing a still picture.
 - Screen readers notice Filespace on current systems (with at-spi2-core 2.61 or newer, since autumn
   2026). They said nothing at all there.
+- Filespace could end suddenly while a screen reader was running, such as after Escape in "Go to" with
+  the list of types open behind it.
+- On a computer with a touch screen, a click right beside a file that is lost, as the list scrolls away
+  under the button, no longer leaves another file selected for Delete.
+- Files that are dropped right beside a folder while the list scrolls no longer go into that folder.
 - Screen readers say which file or folder the arrow keys are at, its place among the others and
   whether it is selected. They also say the chosen row in the command palette and other lists.
+- Two files of a `.tar` whose names become the same one when it is extracted, such as `A: x.txt` and
+  `B: x.txt`, both come out if GNU tar is there and the drive can hold both. Otherwise Filespace says
+  that files are missing. One replaced the other without a word.
 
 ## 1 Alpha 3 (1-alpha.3) - 2026-12-31
 

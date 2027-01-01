@@ -2015,7 +2015,9 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
 
 /// Draws an explanatory empty state when there is nothing to list. Returns true if drawn.
 fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect: Rect) -> bool {
-    if !tab.visible.order.is_empty() || (tab.tree_active() && !tab.tree_rows.is_empty()) {
+    // (if all groups are collapsed, there are still their headings)
+    let has_rows = !tab.visible.order.is_empty() || !tab.visible.groups.is_empty();
+    if has_rows || (tab.tree_active() && !tab.tree_rows.is_empty()) {
         return false;
     }
     // no view runs its keyboard handling: forget the previous listing's neighbors
@@ -2635,16 +2637,12 @@ fn mode_icon(m: ViewMode) -> &'static str {
 
 /// Put the cursor on the first visible item if it is not on a visible one (filter → list).
 fn put_cursor_on_first(tab: &mut Tab) {
-    let entries = &tab.listing.entries;
-    let visible_has_cursor = tab.cursor.as_deref().is_some_and(|c| {
-        tab.visible
-            .order
-            .iter()
-            .any(|&i| entries.get(i).is_some_and(|e| e.path == c))
-    });
-    if !visible_has_cursor && let Some(e) = tab.visible.order.first().and_then(|&i| entries.get(i))
-    {
-        let p = e.path.clone();
+    let is_visible = |cursor| tab.visible_paths().any(|path| path == cursor);
+    let first = match tab.cursor.as_ref().is_some_and(is_visible) {
+        true => None,
+        false => tab.visible_paths().next().cloned(),
+    };
+    if let Some(p) = first {
         tab.cursor = Some(p.clone());
         tab.selection = [p.clone()].into_iter().collect();
         tab.anchor = Some(p);

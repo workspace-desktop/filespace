@@ -104,6 +104,19 @@ impl Screen {
         texts.collect()
     }
 
+    /// From now on, this is a computer with a touch screen.
+    fn touch(&mut self) {
+        for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+            self.frame(vec![Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos: Pos2::ZERO,
+                force: None,
+            }]);
+        }
+    }
+
     /// Draw frames until all of the folder and nothing else is shown.
     fn shows(&mut self, files: &[&PathBuf]) {
         let start = Instant::now();
@@ -696,6 +709,75 @@ fn files_stay_selected_when_a_key_does_what_the_held_button_would() {
     assert_eq!(screen.app.ws.tab().targets(), &files[3..4]);
 }
 
+/// A press right beside the row with the cursor is one on it for egui, also if it gets lost. (On a touch screen, what is
+/// under the pointer there is the list.)
+#[test]
+fn a_click_beside_the_cursor_that_gets_lost_does_not_delete_another_file() {
+    let name = "a_click_beside_the_cursor_that_gets_lost_does_not_delete_another_file";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let dir = profile.join("files");
+    let cursor = &dir.join("folder");
+    fs::create_dir_all(cursor).unwrap();
+    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let all: Vec<_> = [cursor].into_iter().chain(&files).collect();
+    let selected = &files[3];
+    for has_reader in [false, true] {
+        let mut screen = Screen::new(dir.clone());
+        if has_reader {
+            screen.ctx.enable_accesskit();
+        }
+        screen.app.cfg.animations = false;
+        screen.app.cfg.click_mode = crate::config::ClickMode::SingleFolders;
+        // (or the button is held for too long to be a click)
+        screen.step = 0.01;
+        let ctx = screen.ctx.clone();
+        screen.app.run(&ctx, CommandId::ViewColumns);
+        screen.shows(&all);
+        screen.touch();
+        let press_beside = |screen: &mut Screen| {
+            let tab = screen.app.ws.tab_mut();
+            tab.selection = [selected.clone()].into();
+            tab.cursor = Some(cursor.clone());
+            tab.jump = Some(Edge::Top);
+            (0..4).for_each(|_| drop(screen.frame(vec![])));
+            let row = screen.row(cursor).unwrap();
+            let [there, press, release] = click(row.center_bottom() + egui::vec2(0., 1.));
+            screen.take(&[there, press], 0);
+            release
+        };
+        for (ends, is_back) in [(0, false), (1, false), (0, true), (1, true)] {
+            let release = press_beside(&mut screen);
+            screen.app.ws.tab_mut().jump = Some(Edge::Bottom);
+            for n in 0..6 {
+                screen.frame(vec![]);
+                // (it stays away for as long as the button is held)
+                assert!(n < 3 || screen.row(cursor).is_none(), "{n}");
+            }
+            if is_back {
+                screen.app.ws.tab_mut().jump = Some(Edge::Top);
+                (0..4).for_each(|_| drop(screen.frame(vec![])));
+                assert!(screen.row(cursor).is_some_and(|row| row.is_positive()));
+            }
+            screen.take(&[release, key(Key::Delete, Modifiers::NONE)], ends);
+            let tab = screen.app.ws.tab();
+            assert_eq!(tab.location, dir, "{has_reader} {ends} {is_back}");
+            assert!(tab.targets().is_empty(), "{has_reader} {ends} {is_back}");
+        }
+        // (if it stays where it is, the folder opens)
+        let release = press_beside(&mut screen);
+        screen.frame(release);
+        screen.frame(vec![]);
+        assert_eq!(&screen.app.ws.tab().location, cursor);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(selected.exists());
+}
+
 /// As above, but a key that is held has opened the other tab, or the list scrolls after the click.
 #[test]
 fn a_click_that_gets_lost_later_does_not_delete_another_file_either() {
@@ -1208,6 +1290,122 @@ fn dropped(screen: &Screen, files: &[PathBuf; 2]) -> (Option<PathBuf>, [bool; 2]
     let menu = screen.app.drop_menu.as_ref();
     let menu = menu.map(|menu| menu.sources.paths()[0].clone());
     (menu, files.each_ref().map(|file| !file.exists()))
+}
+
+/// A key can scroll a folder to where the files are dropped, in the same moment.
+#[test]
+fn files_are_not_dropped_in_a_folder_that_was_beside_them() {
+    let Some(profile) = own_profile("files_are_not_dropped_in_a_folder_that_was_beside_them")
+    else {
+        return;
+    };
+    let dir = profile.join("files");
+    let folders: Vec<PathBuf> = (0..8).map(|n| dir.join(format!("folder {n}"))).collect();
+    let files: Vec<PathBuf> = (100..200).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for folder in &folders {
+        fs::create_dir_all(folder).unwrap();
+    }
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let (folder, file) = (&folders[6], &files[0]);
+    for by_touch in [false, true] {
+        let mut screen = Screen::new(dir.clone());
+        screen.app.cfg.animations = false;
+        let ctx = screen.ctx.clone();
+        screen.app.run(&ctx, CommandId::ViewColumns);
+        screen.shows(&folders.iter().chain(&files).collect::<Vec<_>>());
+        if by_touch {
+            screen.touch();
+        }
+        for (is_beside, scrolls) in [(false, false), (true, false), (true, true)] {
+            let tab = screen.app.ws.tab_mut();
+            tab.selection.clear();
+            tab.cursor = Some(file.clone());
+            tab.jump = Some(Edge::Top);
+            (0..4).for_each(|_| drop(screen.frame(vec![])));
+            let start = screen.row(file).unwrap().left_center() + vec2(16., 0.);
+            let scroll = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -2.),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            };
+            screen.frame(vec![Event::PointerMoved(start), scroll]);
+            (0..9).for_each(|_| drop(screen.frame(vec![])));
+            let row = screen.row(folder).unwrap();
+            let to = match is_beside {
+                true => row.center_bottom() + vec2(0., 1.),
+                false => row.center(),
+            };
+            let [_, press, _] = click(start);
+            let [_, _, release] = click(to);
+            screen.frame(press);
+            screen.frame(vec![Event::PointerMoved(start - vec2(0., 20.))]);
+            screen.frame(vec![Event::PointerMoved(to)]);
+            assert!(egui::DragAndDrop::has_any_payload(&screen.ctx));
+            let home = match scrolls {
+                true => key(Key::Home, Modifiers::NONE),
+                false => vec![],
+            };
+            screen.take(&[home, release], 0);
+            (0..4).for_each(|_| drop(screen.frame(vec![])));
+            let now = screen.row(folder).unwrap();
+            assert_eq!(now.contains(to), !is_beside || scrolls, "{now} {to}");
+            // (it asks what to do with them)
+            let asks = screen.app.drop_menu.take().is_some();
+            assert_eq!(asks, !is_beside, "{by_touch} {scrolls}");
+            assert!(!egui::DragAndDrop::has_any_payload(&screen.ctx));
+        }
+    }
+}
+
+/// A tab goes to the edge of a panel, whatever is right there.
+#[test]
+fn a_tab_still_splits_the_panel_when_a_row_comes_under_it() {
+    let Some(profile) = own_profile("a_tab_still_splits_the_panel_when_a_row_comes_under_it")
+    else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let mut screen = Screen::new(dir);
+    screen.app.cfg.animations = false;
+    let ctx = screen.ctx.clone();
+    for command in [CommandId::NewTab, CommandId::ViewColumns] {
+        screen.app.run(&ctx, command);
+    }
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    let tab = screen.app.ws.tab_mut();
+    (tab.cursor, tab.jump) = (Some(files[0].clone()), Some(Edge::Top));
+    (0..4).for_each(|_| drop(screen.frame(vec![])));
+    let to = screen.row(&files[9]).unwrap().left_bottom() + vec2(20., 1.);
+    let scroll = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0., -2.),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    screen.frame(vec![Event::PointerMoved(to), scroll]);
+    (0..9).for_each(|_| drop(screen.frame(vec![])));
+    let to = screen.row(&files[9]).unwrap().left_bottom() + vec2(20., 1.);
+    let id = egui::Id::new(("tab", screen.app.ws.focused, screen.app.ws.tab().id));
+    let start = screen.ctx.read_response(id).unwrap().rect.center();
+    let ([_, press, _], [_, _, release]) = (click(start), click(to));
+    screen.frame(vec![Event::PointerMoved(start)]);
+    screen.frame(press);
+    screen.frame(vec![Event::PointerMoved(start + vec2(20., 0.))]);
+    screen.frame(vec![Event::PointerMoved(to)]);
+    assert!(egui::DragAndDrop::has_any_payload(&screen.ctx));
+    assert_eq!(screen.app.ws.panels.len(), 1);
+    let row = screen.row(&files[9]).unwrap();
+    assert!(!row.contains(to));
+    screen.take(&[key(Key::Home, Modifiers::NONE), release], 0);
+    assert_eq!(screen.app.ws.panels.len(), 2);
 }
 
 /// If files are dropped twice, the second menu comes right after an answer to the first.
@@ -3110,6 +3308,52 @@ fn a_scroll_bar_can_be_grabbed_beside_it_and_covers_no_file() {
     }
 }
 
+/// Down in the filter goes to the files, and stays at the one that is selected, also in a folder of the tree.
+#[test]
+fn down_in_the_filter_keeps_what_is_selected() {
+    let Some(profile) = own_profile("down_in_the_filter_keeps_what_is_selected") else {
+        return;
+    };
+    let dir = profile.join("files");
+    let folder = dir.join("a");
+    fs::create_dir_all(&folder).unwrap();
+    let [inside, below] = ["a/inside", "below"].map(|name| dir.join(name));
+    fs::write(&inside, "").unwrap();
+    fs::write(&below, "").unwrap();
+    let mut screen = Screen::new(dir);
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::ViewTree);
+    screen.app.ws.tab_mut().tree_expanded.insert(folder.clone());
+    screen.app.run(&ctx, CommandId::Refresh);
+    screen.shows(&[&folder, &inside, &below]);
+    // (what the filter hides can't stay)
+    let filtered = [
+        ("", &inside, &inside),
+        ("", &below, &below),
+        ("below", &inside, &below),
+    ];
+    let keys = [Key::ArrowDown, Key::Enter];
+    for (pressed, (text, from, to)) in keys.iter().flat_map(|k| filtered.map(|f| (*k, f))) {
+        let tab = screen.app.ws.tab_mut();
+        tab.query.text.clear();
+        tab.visible_dirty = true;
+        screen.shows(&[&folder, &inside, &below]);
+        screen.frame(screen.click(from).concat());
+        assert_eq!(screen.app.ws.tab().targets(), std::slice::from_ref(from));
+        screen.app.run(&ctx, CommandId::Filter);
+        screen.frame(vec![]);
+        if !text.is_empty() {
+            screen.frame(vec![Event::Text(text.into())]);
+            screen.shows(&[&below]);
+        }
+        screen.frame(key(pressed, Modifiers::NONE));
+        screen.frame(vec![]);
+        let tab = screen.app.ws.tab();
+        let now = (tab.cursor.as_ref(), tab.targets());
+        assert_eq!(now, (Some(to), vec![to.clone()]), "{pressed:?} {text}");
+    }
+}
+
 /// Icons that were put somewhere only flow while there is a filter, whatever is chosen meanwhile.
 #[test]
 fn a_filter_keeps_where_icons_were_put() {
@@ -3186,6 +3430,49 @@ fn a_filter_keeps_where_icons_were_put() {
     screen.shows(&placed);
     screen.app.run(&ctx, CommandId::SortByName);
     screen.shows(&[&ab, &b, &bc, &x]);
+}
+
+/// Also the last one, after which no file is left.
+#[test]
+fn every_group_can_be_collapsed_and_opened_again() {
+    let Some(profile) = own_profile("every_group_can_be_collapsed_and_opened_again") else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let [md, png] = ["a.md", "b.png"].map(|name| dir.join(name));
+    fs::write(&md, "").unwrap();
+    fs::write(&png, "").unwrap();
+    let mut screen = Screen::new(dir);
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::GroupByType);
+    screen.shows(&[&md, &png]);
+    let click_heading = |screen: &mut Screen, label: &str| {
+        let texts = screen.frame(vec![]);
+        let heading = texts.iter().find(|(text, _)| text == label);
+        let at = heading.unwrap_or_else(|| panic!("{texts:?}")).1;
+        screen.take(&click(at), 0b111);
+    };
+    for (label, left) in [("MD", vec![&png]), ("PNG", vec![])] {
+        click_heading(&mut screen, label);
+        screen.shows(&left);
+    }
+    screen.app.run(&ctx, CommandId::SelectAll);
+    screen.frame(key(Key::ArrowDown, Modifiers::NONE));
+    assert!(screen.app.ws.tab().targets().is_empty());
+    for (label, back) in [("PNG", vec![&png]), ("MD", vec![&md, &png])] {
+        click_heading(&mut screen, label);
+        screen.shows(&back);
+    }
+    // (what the filter hides has no heading)
+    screen.app.ws.tab_mut().query.text = "none".into();
+    screen.app.ws.tab_mut().visible_dirty = true;
+    screen.shows(&[]);
+    let texts = screen.frame(vec![]);
+    assert!(
+        texts.iter().any(|(text, _)| text == "No matching items"),
+        "{texts:?}"
+    );
 }
 
 /// The files in the folders below come later, but those that are there already are in the new order at once.

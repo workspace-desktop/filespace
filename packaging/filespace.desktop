@@ -5,6 +5,7 @@ GenericName=File Manager
 Comment=Fast, keyboard- and mouse-friendly file manager
 Exec=filespace %U
 Icon=filespace
+X-Workspace-AccentIcons=true
 Terminal=false
 Categories=System;FileTools;FileManager;Utility;Core;
 MimeType=inode/directory;
