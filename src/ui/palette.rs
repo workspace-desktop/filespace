@@ -85,6 +85,51 @@ pub fn answered(button: &egui::Response) -> bool {
     button.clicked() && !again && !button.ctx.input(|i| i.events.iter().any(held))
 }
 
+/// Scrolls to this when the keyboard comes here. (If an arrow key led here, egui takes it for having been here before, so
+/// `gained_focus` alone isn't enough.)
+pub fn follow_keyboard(row: &egui::Response) {
+    if row.has_focus() {
+        let last = Id::new("the last one that had the keyboard");
+        let before = row.ctx.data_mut(|d| {
+            let last = d.get_temp_mut_or(last, Id::NULL);
+            std::mem::replace(last, row.id)
+        });
+        if row.gained_focus() || before != row.id {
+            row.scroll_to_me(None);
+        }
+    }
+}
+
+/// How high a list in a dialog can be, so that all of the dialog stays in the window. What is around the list depends on
+/// the font. It was measured in the pass before.
+pub struct ListRoom {
+    around: Id,
+    pub height: f32,
+}
+
+impl ListRoom {
+    pub fn new(ctx: &egui::Context, dialog: Id) -> Self {
+        let around = dialog.with("around the list");
+        let taken = ctx.data(|d| d.get_temp(around)).unwrap_or(150.0);
+        // (the edge of the dialog, and some of what is behind it)
+        let height = (ctx.content_rect().height() - 80.0 - taken).max(80.0);
+        Self { around, height }
+    }
+
+    /// At the end: `ui` has all of the dialog in it, and the list is this high.
+    pub fn measure(self, ui: &Ui, list: f32) {
+        let taken = ui.min_rect().height() - list;
+        let before = ui.data_mut(|d| {
+            let before = d.get_temp::<f32>(self.around);
+            d.insert_temp(self.around, taken);
+            before
+        });
+        if before != Some(taken) {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// Frame used by every popup.
 pub fn popup_frame(theme: &Theme) -> egui::Frame {
     egui::Frame::new()
@@ -1060,6 +1105,13 @@ pub(super) mod smoke {
                 places: vec![("Home".into(), dir.to_path_buf())],
                 screen: egui::vec2(1280.0, 800.0),
             }
+        }
+
+        /// With text of this size.
+        pub(in crate::ui) fn use_font(&mut self, size: f32) {
+            self.cfg.ui_font_size = size;
+            self.cfg.ui_font_follow_system = false;
+            self.theme = crate::ui::theme::apply(&self.ctx, &self.cfg, &Default::default());
         }
 
         /// Run one frame with `events`; `f` gets a Shared and the workspace.

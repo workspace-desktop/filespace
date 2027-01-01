@@ -320,9 +320,7 @@ impl<'a> Row<'a> {
                 icon_color,
             );
         }
-        if row.gained_focus() {
-            row.scroll_to_me(None);
-        }
+        super::palette::follow_keyboard(&row);
         let response = row.response.called(&name).described(&more.join(", "));
         match open {
             true => response.tip_beside_menu(about),

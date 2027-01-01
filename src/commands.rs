@@ -368,6 +368,8 @@ impl Chord {
                 "ctrl" | "control" => c.ctrl = true,
                 "shift" => c.shift = true,
                 "alt" => c.alt = true,
+                // (so it was recorded up to 1 Alpha 3)
+                "questionmark" => c.key = "?".into(),
                 _ => c.key = part.to_string(),
             }
         }
@@ -566,5 +568,16 @@ mod tests {
             let [with, without] = ["Shift+", ""].map(|shift| format!("Ctrl+{shift}{key}"));
             assert_eq!(Chord::parse(&with), Chord::parse(&without), "{key}");
         }
+    }
+
+    #[test]
+    fn a_question_mark_from_an_older_version_is_the_same_key() {
+        let mut k = Keymap::default();
+        let old = "Ctrl+Shift+Questionmark";
+        k.overrides.insert(CommandId::NewTab, vec![old.into()]);
+        let keys = CommandId::KeyboardShortcuts;
+        assert_eq!(k.conflicts(CommandId::NewTab), [("Ctrl+?".into(), keys)]);
+        assert!(k.working_keys(keys).is_empty());
+        assert_eq!(k.working_keys(CommandId::NewTab), [old]);
     }
 }

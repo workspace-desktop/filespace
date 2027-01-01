@@ -3919,6 +3919,7 @@ impl eframe::App for FilespaceApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         ui::chrome::release_after_grab(ctx, raw_input);
         crate::window::return_keys(raw_input);
+        crate::window::pair_keys(ctx, raw_input);
         ui::views::end_wheel_turn(ctx, raw_input);
         if let Some(dnd) = &self.native_dnd {
             dnd.inject(ctx, raw_input);

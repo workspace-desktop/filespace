@@ -1275,6 +1275,7 @@ pub fn show(
                         if ui.add(egui::Button::selectable(selected, rt)).clicked() {
                             state.category = cat;
                             state.search.clear();
+                            state.reveal = None;
                         }
                     }
                 },
@@ -1642,7 +1643,7 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                                     .add(egui::Button::new(x).frame(false))
                                     .tip("Remove binding")
                                     .described(&format!("{k}, {}", id.label()));
-                                if x.clicked() {
+                                if palette::answered(&x) {
                                     remove = Some(i);
                                 }
                                 x.contains_pointer()
@@ -1681,11 +1682,11 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                         }
                     }
                     if state.draft.keymap.overrides.contains_key(&id)
-                        && ui
-                            .small_button(ph::ARROW_COUNTER_CLOCKWISE)
-                            .tip("Reset to default bindings")
-                            .described(id.label())
-                            .clicked()
+                        && palette::answered(
+                            &ui.small_button(ph::ARROW_COUNTER_CLOCKWISE)
+                                .tip("Reset to default bindings")
+                                .described(id.label()),
+                        )
                     {
                         state.draft.keymap.overrides.remove(&id);
                     }

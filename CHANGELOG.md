@@ -25,6 +25,8 @@ All notable changes to this project are documented here. The format follows
   placement" to "Flowing" moved them to the side of their button if there was too little room below.
 - Screen readers say the names of all buttons, fields and lists in the window, in the options and in
   the Inspector. Most buttons are only an icon, and had none.
+- A single letter that is set as the key for a command is no longer typed into the field as well.
+- A key that is still held, such as Enter, isn't taken for the new key of a command in the options.
 - After ejecting a drive, the message that it can be removed also shows while the sidebar is hidden.
 - While the best match comes first, as the filter has text, the heading "Name" shows a magnifying glass
   instead of the arrow for A to Z, and a click on it no longer turns the order around for later.

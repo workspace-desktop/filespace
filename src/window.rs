@@ -215,6 +215,30 @@ pub fn return_keys(raw: &mut egui::RawInput) {
     }
 }
 
+/// Lets go of each key under the name that it was pressed with. Call from `App::raw_input_hook`.
+///
+/// If Shift is let go before it, "?" ends as "/". For egui, "?" would be held from then on, and the next one a repeat.
+pub fn pair_keys(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let id = egui::Id::new("the names of the keys that are down");
+    let mut names: HashMap<Key, Key> = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    for event in &mut raw.events {
+        match event {
+            Event::Key {
+                key,
+                physical_key: Some(place),
+                pressed,
+                ..
+            } => match pressed {
+                true => drop(names.insert(*place, *key)),
+                false => *key = names.remove(place).unwrap_or(*key),
+            },
+            Event::WindowFocused(false) => names.clear(),
+            _ => {}
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(id, names));
+}
+
 /// What stands in for the key, if egui keeps it for itself.
 fn kept(logical: &WinitKey, physical: PhysicalKey, held: ModifiersState) -> Option<NamedKey> {
     let WinitKey::Character(c) = logical else {

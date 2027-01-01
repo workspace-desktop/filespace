@@ -75,13 +75,6 @@ pub fn details() -> String {
     format!("Filespace {version}\nSystem: {name}\nDesktop: {desktop} ({screen})")
 }
 
-/// In a low window, Tab can lead to a row that is out of view.
-fn follow_keyboard(row: &egui::Response) {
-    if row.gained_focus() {
-        row.scroll_to_me(None);
-    }
-}
-
 /// Returns false when the window should close.
 pub fn show(ctx: &egui::Context, sh: &mut Shared, copied: &mut bool) -> bool {
     // (Tab leads to a button, which Enter is for then)
@@ -96,9 +89,9 @@ pub fn show(ctx: &egui::Context, sh: &mut Shared, copied: &mut bool) -> bool {
     let id = Id::new("filespace_about");
     let (_, outside) = palette::dialog_shell(ctx, id, &theme, 430.0, |ui| {
         // (the buttons stay in view, however low the window is)
-        let room = ctx.content_rect().height() - 110.0;
+        let room = palette::ListRoom::new(ctx, id);
         let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
-        area.max_height(room.max(80.0)).show(ui, |ui| {
+        let texts = area.max_height(room.height).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(6.0);
                 let (place, _) = ui.allocate_exact_size(vec2(88.0, 88.0), Sense::hover());
@@ -120,8 +113,7 @@ pub fn show(ctx: &egui::Context, sh: &mut Shared, copied: &mut bool) -> bool {
             for (icon, label, url) in LINKS {
                 let row = Row::new(icon, label).trailing(ph::ARROW_SQUARE_OUT);
                 let row = ui.add(row.tip(url));
-                follow_keyboard(&row);
-                if row.clicked()
+                if palette::answered(&row)
                     && let Some(address) = Address::parse(url)
                 {
                     sh.act(Action::OpenInBrowser(address));
@@ -129,9 +121,7 @@ pub fn show(ctx: &egui::Context, sh: &mut Shared, copied: &mut bool) -> bool {
             }
             let keys = Row::new(ph::KEYBOARD, CommandId::KeyboardShortcuts.label());
             let keys = keys.trailing(sh.shortcut(CommandId::KeyboardShortcuts));
-            let keys = ui.add(keys);
-            follow_keyboard(&keys);
-            if keys.clicked() {
+            if palette::answered(&ui.add(keys)) {
                 sh.run(CommandId::KeyboardShortcuts);
                 close = true;
             }
@@ -157,6 +147,7 @@ pub fn show(ctx: &egui::Context, sh: &mut Shared, copied: &mut bool) -> bool {
                 *copied = true;
             }
         });
+        room.measure(ui, texts.inner_rect.height());
     });
     !(close || outside)
 }
@@ -181,11 +172,11 @@ mod tests {
     fn enter_opens_the_link_that_tab_leads_to() {
         let mut env = Env::new(std::path::Path::new("/"));
         let mut copied = false;
-        let mut press = |key: Option<Key>| {
+        let mut send = |key: Option<Key>, pressed| {
             let event = key.map(|key| Event::Key {
                 key,
                 physical_key: None,
-                pressed: true,
+                pressed,
                 repeat: false,
                 modifiers: Modifiers::NONE,
             });
@@ -193,16 +184,22 @@ mod tests {
             let stays = env.frame(events, |ctx, sh, _| show(ctx, sh, &mut copied));
             (stays, std::mem::take(&mut env.actions))
         };
-        press(None);
+        send(None, true);
         for (_, _, url) in LINKS {
-            assert!(press(Some(Key::Tab)).0);
-            let (stays, actions) = press(Some(Key::Enter));
+            assert!(send(Some(Key::Tab), true).0);
+            let (stays, actions) = send(Some(Key::Enter), true);
             assert!(stays);
             assert!(
                 matches!(&actions[..], [Action::OpenInBrowser(to)] if to.as_str() == url),
                 "{url}: {actions:?}"
             );
+            // (as long as it is held, and when it is let go)
+            for pressed in [true, true, false] {
+                let (stays, actions) = send(Some(Key::Enter), pressed);
+                assert!(stays && actions.is_empty(), "{url}: {actions:?}");
+            }
         }
+        let mut press = |key| send(key, true);
         press(Some(Key::Tab));
         let (stays, actions) = press(Some(Key::Enter));
         assert!(!stays, "the other window opens instead");
@@ -237,17 +234,18 @@ mod tests {
     }
 
     #[test]
-    fn it_fits_into_a_low_window() {
-        let mut env = Env::new(std::path::Path::new("/"));
-        for height in [800.0, 480.0, 300.0] {
-            env.screen.y = height;
-            for _ in 0..3 {
+    fn it_fits_into_a_low_window_with_any_font() {
+        for (font, height) in [(13.0, 800.0), (13.0, 480.0), (13.0, 300.0), (32.0, 480.0)] {
+            let mut env = Env::new(std::path::Path::new("/"));
+            env.use_font(font);
+            env.screen = vec2(800.0, height);
+            for _ in 0..5 {
                 env.frame(vec![], |ctx, sh, _| show(ctx, sh, &mut false));
             }
             let area = env.ctx.memory(|m| m.area_rect("filespace_about")).unwrap();
             assert!(
                 area.top() >= 0.0 && area.bottom() <= height,
-                "{height}: {area}"
+                "{font} {height}: {area}"
             );
         }
     }

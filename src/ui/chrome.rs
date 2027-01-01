@@ -58,13 +58,16 @@ pub fn rounded_supported() -> bool {
 
 /// Whether the window is on Wayland, and not on X11.
 pub fn on_wayland() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
     // (as winit takes them)
     let has = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    has("WAYLAND_DISPLAY") || has("WAYLAND_SOCKET")
+    *V.get_or_init(|| has("WAYLAND_DISPLAY") || has("WAYLAND_SOCKET"))
 }
 
 /// Viewport options for the main window (used by `main.rs`).
 pub fn viewport(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    // (the connection takes `WAYLAND_SOCKET` away)
+    on_wayland();
     builder
         .with_decorations(!csd())
         .with_transparent(rounded_supported())

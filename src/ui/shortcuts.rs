@@ -4,17 +4,19 @@
 use crate::commands::{Chord, CommandId};
 use crate::config::Config;
 use crate::ui::options::{Category, OptionsState};
-use crate::ui::palette::{chip_width, paint_chip, plain_job, search_field, take_key};
+use crate::ui::palette::{
+    ListRoom, chip_width, follow_keyboard, paint_chip, plain_job, search_field, take_key,
+};
 use crate::ui::tips::{Tip, with_cut};
 use crate::ui::{Popup, Shared, Theme, dialogs, glass};
 use egui::{
-    Align2, FocusDirection, Id, Key, RichText, Sense, Stroke, Ui, WidgetInfo, WidgetType, vec2,
+    Align2, FocusDirection, Id, Key, RichText, Sense, Stroke, TextStyle, Ui, WidgetInfo,
+    WidgetType, vec2,
 };
 use egui_phosphor::regular as ph;
 
-const ROW: f32 = 26.0;
-/// The name of a section, and the room below it.
-const HEADING: f32 = 42.0;
+/// The name of a section and the room around it are about as high as this many lines.
+const HEADING: f32 = 1.6;
 /// With less room than this, one column is easier to read.
 const TWO_COLUMNS: f32 = 680.0;
 
@@ -57,9 +59,16 @@ struct Section {
 }
 
 impl Section {
+    /// In lines.
     fn height(&self) -> f32 {
-        HEADING + self.lines.len() as f32 * ROW
+        HEADING + self.lines.len() as f32
     }
+}
+
+fn line_height(ctx: &egui::Context) -> f32 {
+    let font = TextStyle::Body.resolve(&ctx.global_style());
+    let text = ctx.fonts_mut(|fonts| fonts.row_height(&font));
+    (text.ceil() + 4.0).max(26.0)
 }
 
 /// The keys that there are for `search`: each of its words is in the name, the section or the keys.
@@ -134,16 +143,18 @@ pub fn show(ctx: &egui::Context, state: &mut State, sh: &mut Shared) -> bool {
     let theme = sh.theme.clone();
     let id = Id::new("filespace_shortcuts");
     let field = id.with("search");
-    let room = ctx.content_rect().size() - vec2(48.0, 80.0);
-    let list_height = (room.y - 130.0).clamp(80.0, 620.0);
+    let width = (ctx.content_rect().width() - 48.0).min(880.0);
+    let room = ListRoom::new(ctx, id);
+    let list_height = room.height.min(620.0);
+    let line = line_height(ctx);
     // (the keyboard stays in the field, so these are free; on a row they lead to the next one)
     let mut scroll = 0.0;
     if ctx.memory(|m| m.has_focus(field)) {
         for (key, by) in [
-            (Key::ArrowDown, ROW * 2.0),
-            (Key::ArrowUp, ROW * -2.0),
-            (Key::PageDown, list_height - ROW),
-            (Key::PageUp, ROW - list_height),
+            (Key::ArrowDown, line * 2.0),
+            (Key::ArrowUp, line * -2.0),
+            (Key::PageDown, list_height - line),
+            (Key::PageUp, line - list_height),
         ] {
             scroll += take_key(ctx, key).len() as f32 * by;
         }
@@ -159,7 +170,7 @@ pub fn show(ctx: &egui::Context, state: &mut State, sh: &mut Shared) -> bool {
     let all = sections(sh.cfg, &state.search);
     let mut close = false;
     let mut chosen = None;
-    let (_, outside) = super::palette::dialog_shell(ctx, id, &theme, room.x.min(880.0), |ui| {
+    let (_, outside) = super::palette::dialog_shell(ctx, id, &theme, width, |ui| {
         dialogs::title_row(ui, &theme, ph::KEYBOARD, "Keyboard Shortcuts", theme.accent);
         let first = !std::mem::replace(&mut state.opened, true);
         let hint = "Search shortcuts…";
@@ -210,6 +221,7 @@ pub fn show(ctx: &egui::Context, state: &mut State, sh: &mut Shared) -> bool {
                 ui.add(egui::Label::new(hint.color(theme.text_dim)).truncate());
             });
         });
+        room.measure(ui, list_height);
     });
     if let Some(id) = chosen {
         change(sh, id);
@@ -249,10 +261,9 @@ fn show_line(ui: &mut Ui, theme: &Theme, line: &Line) -> bool {
         true => Sense::click(),
         false => Sense::hover(),
     };
-    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), sense);
-    if row.gained_focus() {
-        row.scroll_to_me(None);
-    }
+    let size = vec2(ui.available_width(), line_height(ui.ctx()));
+    let (rect, row) = ui.allocate_exact_size(size, sense);
+    follow_keyboard(&row);
     if can_change && (row.hovered() || row.has_focus()) {
         let round = theme.round(5.0);
         ui.painter().rect_filled(rect, round, theme.hover);
@@ -276,7 +287,7 @@ fn show_line(ui: &mut Ui, theme: &Theme, line: &Line) -> bool {
         right = paint_chip(ui, theme, right, rect.center().y, key, theme.text_dim) - 4.0;
     }
     let left = rect.left() + 8.0;
-    let font = egui::TextStyle::Body.resolve(ui.style());
+    let font = TextStyle::Body.resolve(ui.style());
     let mut job = plain_job(line.label, font, theme.text);
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - left - 4.0).max(0.0));
     let label = ui.painter().layout_job(job);
@@ -383,6 +394,65 @@ mod tests {
         let highest = all.iter().map(Section::height).fold(0.0, f32::max);
         assert!((height(left) - height(right)).abs() <= highest);
         assert_eq!(first_column(&[]), 0);
+    }
+
+    #[test]
+    fn it_fits_into_a_low_window_with_any_font() {
+        for (font, height) in [(13.0, 800.0), (13.0, 480.0), (24.0, 480.0), (32.0, 480.0)] {
+            let mut env = Env::new(std::path::Path::new("/"));
+            env.use_font(font);
+            env.screen = vec2(800.0, height);
+            let mut state = State::default();
+            for _ in 0..5 {
+                env.frame(vec![], |ctx, sh, _| show(ctx, &mut state, sh));
+            }
+            let id = "filespace_shortcuts";
+            let area = env.ctx.memory(|m| m.area_rect(id)).unwrap();
+            assert!(
+                area.top() >= 0.0 && area.bottom() <= height,
+                "{font} {height}: {area}"
+            );
+            let text = env
+                .ctx
+                .fonts_mut(|f| f.row_height(&egui::FontId::proportional(font)));
+            assert!(line_height(&env.ctx) > text);
+        }
+    }
+
+    #[test]
+    fn the_arrow_keys_never_lead_out_of_view() {
+        let mut env = Env::new(std::path::Path::new("/"));
+        env.screen = vec2(800.0, 480.0);
+        let at_once = egui::style::ScrollAnimation::none();
+        env.ctx
+            .all_styles_mut(|style| style.scroll_animation = at_once);
+        let mut state = State::default();
+        let mut press = |key: Option<Key>| {
+            let event = key.map(|key| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            let events = event.into_iter().collect();
+            env.frame(events, |ctx, sh, _| show(ctx, &mut state, sh));
+            let at = env.ctx.memory(|m| m.focused())?;
+            env.ctx.read_response(at)
+        };
+        press(None);
+        press(Some(Key::Tab));
+        let mut rows = std::collections::HashSet::new();
+        for (way, times) in [(Key::ArrowDown, 30), (Key::ArrowUp, 20)] {
+            for _ in 0..times {
+                press(Some(way));
+                let row = (0..5).filter_map(|_| press(None)).last().unwrap();
+                let (shown, all) = (row.interact_rect.height(), row.rect.height());
+                assert!(shown > all - 1.0, "{row:?}");
+                rows.insert(row.id);
+            }
+        }
+        assert!(rows.len() > 25);
     }
 
     #[test]
