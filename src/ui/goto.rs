@@ -409,9 +409,6 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
     if !follow_text(ctx, state, sh) && state.poll_completions(Duration::ZERO) {
         recompute(state, sh);
     }
-    if state.pending.is_some() {
-        ctx.request_repaint_after(Duration::from_millis(100));
-    }
 
     let keys = palette::list_keys(ctx, &mut state.selected, state.items.len());
     if keys.moved {
@@ -424,6 +421,9 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
         complete(state, sh);
         // (screen readers would say a row for the text before)
         follow_text(ctx, state, sh);
+    }
+    if state.pending.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
     if let Some(m) = keys.accept
         && accept(state, sh, m)
