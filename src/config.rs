@@ -315,7 +315,7 @@ impl Default for Config {
             wide_scroll_bars: false,
             inspector_font_size: 13.0,
             inspector_keep_playing: false,
-            inspector_graphics_card: true,
+            inspector_graphics_card: false,
             inspector_markdown: true,
             web_access: Default::default(),
             inspector_keep_view: true,

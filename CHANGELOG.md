@@ -12,9 +12,9 @@ All notable changes to this project are documented here. The format follows
 - Screen readers say the names of all buttons, fields and lists in the window, in the options and in
   the Inspector. Most buttons are only an icon, and had none.
 - After ejecting a drive, the message that it can be removed also shows while the sidebar is hidden.
-- Large videos play smoothly in the Inspector, such as 4K with 60 pictures per second. The graphics
-  card decodes them if it can (with Vulkan), and the processor with more threads if not. Options →
-  Layout → "Decode videos on the graphics card" turns the graphics card off.
+- Large videos play smoothly in the Inspector, such as 4K with 60 pictures per second. Options →
+  Layout → "Decode videos on the graphics card" takes the work off the processor. It is off at
+  first, as some drivers show broken pictures.
 - If the player crashes, the Inspector says so instead of showing a still picture.
 - Screen readers notice Filespace on current systems (with at-spi2-core 2.61 or newer, since autumn
   2026). They said nothing at all there.

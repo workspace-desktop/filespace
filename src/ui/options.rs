@@ -722,7 +722,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Layout,
             "Decode videos on the graphics card",
-            "Play large videos in the Inspector smoothly and with less work for the processor. Turn it off if videos look wrong or don't play. Takes effect with the next video.",
+            "Less work for the processor with large videos in the Inspector. With some graphics cards, videos look wrong or don't play. Takes effect with the next video.",
             Kind::Bool(
                 |c| c.inspector_graphics_card,
                 |c, v| c.inspector_graphics_card = v,

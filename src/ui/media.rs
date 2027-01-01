@@ -195,7 +195,11 @@ impl Player {
                     }
                 });
                 if let Err(error) = res {
-                    out.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
+                    let mut status = out.lock().unwrap_or_else(|e| e.into_inner());
+                    status.error = Some(error);
+                    // (or a waveform that follows it is drawn again and again)
+                    status.paused = true;
+                    drop(status);
                     crate::ui::wake::request(&ctx);
                 }
             })
@@ -595,7 +599,7 @@ impl Engine {
             }
         }
         let hwdec = if options.graphics_card {
-            "vulkan-copy"
+            "auto-copy-safe"
         } else {
             "no"
         };
@@ -611,9 +615,8 @@ impl Engine {
             ("load-select", "no"),
             ("load-positioning", "no"),
             ("load-context-menu", "no"),
-            // Large videos can be too much for the processor. What the graphics card can't decode stays
-            // with the processor. Only Vulkan: VA-API took so long to hand over 4K pictures with 10 bits
-            // that every second one was lost, where the processor managed all of them.
+            // Only what the developers of mpv trust: they took Vulkan out again, as it showed broken
+            // pictures or crashed with some drivers. The rest stays with the processor.
             ("hwdec", hwdec),
             // If it is still too slow, leave out pictures before they are decoded, so that the video
             // falls behind the sound less.
@@ -1041,7 +1044,12 @@ fn run_via_helper(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => {
-            // Fall back to in-process playback if spawning the helper fails.
+            // Fall back to in-process playback if spawning the helper fails. A driver that crashes
+            // must not take the window down.
+            let options = StartOptions {
+                graphics_card: false,
+                ..options
+            };
             return run(ctx, path, options, rx, output, stop);
         }
     };
