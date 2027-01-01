@@ -7,7 +7,7 @@ Name:           filespace
 Version:        @RPM_VERSION@
 Release:        1%{?dist}
 Summary:        File manager with split panels, tabs and an Inspector for every file
-License:        Apache-2.0
+License:        GPL-3.0-only
 URL:            https://github.com/workspace-desktop/filespace
 Source0:        filespace-v%{upstream}.tar.zst
 ExclusiveArch:  x86_64 aarch64
