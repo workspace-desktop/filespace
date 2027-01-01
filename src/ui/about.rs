@@ -91,7 +91,10 @@ pub fn show(ctx: &egui::Context, sh: &mut Shared, copied: &mut bool) -> bool {
         // (the buttons stay in view, however low the window is)
         let room = palette::ListRoom::new(ctx, id);
         let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
-        let texts = area.max_height(room.height).show(ui, |ui| {
+        let area = area
+            .max_height(room.height)
+            .min_scrolled_height(room.height);
+        let texts = area.show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(6.0);
                 let (place, _) = ui.allocate_exact_size(vec2(88.0, 88.0), Sense::hover());
@@ -147,7 +150,9 @@ pub fn show(ctx: &egui::Context, sh: &mut Shared, copied: &mut bool) -> bool {
                 *copied = true;
             }
         });
-        room.measure(ui, texts.inner_rect.height());
+        // (`inner_rect` is from before it was made smaller for a short text)
+        let height = texts.inner_rect.height().min(texts.content_size.y);
+        room.measure(ui, height);
     });
     !(close || outside)
 }

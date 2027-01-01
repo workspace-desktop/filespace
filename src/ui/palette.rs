@@ -119,12 +119,10 @@ impl ListRoom {
     /// At the end: `ui` has all of the dialog in it, and the list is this high.
     pub fn measure(self, ui: &Ui, list: f32) {
         let taken = ui.min_rect().height() - list;
-        let before = ui.data_mut(|d| {
-            let before = d.get_temp::<f32>(self.around);
-            d.insert_temp(self.around, taken);
-            before
-        });
-        if before != Some(taken) {
+        let before = ui.data(|d| d.get_temp::<f32>(self.around));
+        // (the layout rounds, so it can differ by less from one pass to the next)
+        if before.is_none_or(|before| (before - taken).abs() > 0.1) {
+            ui.data_mut(|d| d.insert_temp(self.around, taken));
             ui.ctx().request_repaint();
         }
     }

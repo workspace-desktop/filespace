@@ -10,7 +10,7 @@ use crate::ui::palette::{
 use crate::ui::tips::{Tip, with_cut};
 use crate::ui::{Popup, Shared, Theme, dialogs, glass};
 use egui::{
-    Align2, FocusDirection, Id, Key, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui,
+    Align2, Event, FocusDirection, Id, Key, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui,
     WidgetInfo, WidgetType, vec2,
 };
 use egui_phosphor::regular as ph;
@@ -19,6 +19,9 @@ use egui_phosphor::regular as ph;
 const HEADING: f32 = 1.6;
 /// With less room than this, one column is easier to read.
 const TWO_COLUMNS: f32 = 680.0;
+
+/// All four of them.
+const ARROWS: &str = "Arrow keys";
 
 /// What the keys do in the list of files, unless they are set for a command. These can't be changed.
 const IN_FILES: &[(&str, &str, &[&str])] = &[
@@ -91,19 +94,30 @@ fn sections(cfg: &Config, search: &str) -> Vec<Section> {
         }
     };
     let used = cfg.keymap.bindings();
-    let is_free = |key: &&&str| {
+    let is_free = |key: &str| {
         let chord = Chord::parse(key);
         !used.iter().any(|(used, _)| Some(used) == chord.as_ref())
+    };
+    let free = |key: &&str| {
+        let arrows = key.strip_suffix(ARROWS);
+        let mut all = match arrows {
+            Some(held) => ["Up", "Down", "Left", "Right"]
+                .map(|key| format!("{held}{key}"))
+                .to_vec(),
+            None => vec![key.to_string()],
+        };
+        let number = all.len();
+        all.retain(|key| is_free(key));
+        match arrows {
+            Some(_) if all.len() == number => vec![key.to_string()],
+            _ => all,
+        }
     };
     for &(label, about, keys) in IN_FILES {
         let line = Line {
             label,
             about,
-            keys: keys
-                .iter()
-                .filter(is_free)
-                .map(|key| key.to_string())
-                .collect(),
+            keys: keys.iter().flat_map(free).collect(),
             id: None,
         };
         add("In the list of files", line);
@@ -143,23 +157,42 @@ fn next_row(rows: &[(Id, Rect)], from: Rect, way: Key) -> Option<Id> {
     Some(there.min_by(|a, b| far(a).total_cmp(&far(b)))?.0)
 }
 
+/// The next press of an arrow key, if none for the button comes before it.
+fn take_arrow(ctx: &egui::Context) -> Option<Key> {
+    ctx.input_mut(|i| {
+        let pressed = |event: &Event| match event {
+            Event::Key {
+                key:
+                    key @ (Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::Enter
+                    | Key::Space),
+                pressed: true,
+                ..
+            } => Some(*key),
+            _ => None,
+        };
+        let mut all = i.events.iter().enumerate();
+        let (at, key) = all.find_map(|(at, event)| Some((at, pressed(event)?)))?;
+        if matches!(key, Key::Enter | Key::Space) {
+            return None;
+        }
+        i.events.remove(at);
+        Some(key)
+    })
+}
+
 /// The arrow keys lead from one shortcut to the next. (egui would also go to what is behind the window, if that is nearer,
 /// and nothing there can have the keyboard.)
 fn arrow_keys(ctx: &egui::Context, rows: &[(Id, Rect)], field: Id) {
-    let ways = [
-        Key::ArrowUp,
-        Key::ArrowDown,
-        Key::ArrowLeft,
-        Key::ArrowRight,
-    ];
-    for way in ways {
+    loop {
         let now = ctx.memory(|m| m.focused());
         let Some(&(_, from)) = rows.iter().find(|(id, _)| Some(*id) == now) else {
             return;
         };
-        if take_key(ctx, way).is_empty() {
-            continue;
-        }
+        let Some(way) = take_arrow(ctx) else { return };
         let above = (way == Key::ArrowUp).then_some(field);
         let to = next_row(rows, from, way).or(above);
         ctx.memory_mut(|m| {
@@ -385,7 +418,7 @@ pub fn text(cfg: &Config) -> String {
 mod tests {
     use super::*;
     use crate::ui::palette::smoke::Env;
-    use egui::{Event, Modifiers};
+    use egui::Modifiers;
 
     fn labels(cfg: &Config, search: &str) -> Vec<&'static str> {
         let lines = sections(cfg, search).into_iter().flat_map(|s| s.lines);
@@ -412,20 +445,37 @@ mod tests {
         assert!(has("Select None") && !has("Quit") && !has("Duplicate"));
     }
 
+    /// Those of a line that can't be changed.
+    fn keys(cfg: &Config, name: &str) -> Option<Vec<String>> {
+        let lines = sections(cfg, "").into_iter().flat_map(|s| s.lines);
+        let mut lines = lines.filter(|line| line.id.is_none() && line.label == name);
+        lines.next().map(|line| line.keys)
+    }
+
     #[test]
     fn a_key_that_is_set_for_a_command_only_has_that_meaning() {
         let mut cfg = Config::default();
-        let keys = |cfg: &Config, name| {
-            let lines = sections(cfg, "").into_iter().flat_map(|s| s.lines);
-            let mut lines = lines.filter(|line| line.id.is_none() && line.label == name);
-            lines.next().map(|line| line.keys)
-        };
         let ends = "First and last item";
         assert_eq!(keys(&cfg, ends).unwrap(), ["Home", "End"]);
         let own = &mut cfg.keymap.overrides;
         own.insert(CommandId::GoHome, vec!["Home".into(), "Escape".into()]);
         assert_eq!(keys(&cfg, ends).unwrap(), ["End"]);
         assert!(keys(&cfg, "Clear the filter, then the selection").is_none());
+
+        let arrows = ["Go to another item", "Select several"];
+        assert_eq!(keys(&cfg, arrows[0]).unwrap(), ["Arrow keys"]);
+        assert_eq!(keys(&cfg, arrows[1]).unwrap(), ["Shift+Arrow keys"]);
+        let mut set = |own: &[&str]| {
+            let own = own.iter().map(|key| key.to_string()).collect();
+            cfg.keymap.overrides.insert(CommandId::Quit, own);
+            arrows.map(|name| keys(&cfg, name))
+        };
+        let left = |keys: &[&str]| Some(keys.iter().map(|key| key.to_string()).collect::<Vec<_>>());
+        let some = set(&["Down", "Shift+Up", "Shift+Left"]);
+        assert_eq!(some[0], left(&["Up", "Left", "Right"]));
+        assert_eq!(some[1], left(&["Shift+Down", "Shift+Right"]));
+        let all = set(&["Up", "Down", "Left", "Right"]);
+        assert_eq!(all, [None, left(&["Shift+Arrow keys"])]);
     }
 
     #[test]
@@ -556,6 +606,39 @@ mod tests {
                 assert_eq!(show(Some(true)).1, id);
             }
             _ => panic!("no options"),
+        }
+    }
+
+    #[test]
+    fn keys_that_come_at_once_work_one_after_the_other() {
+        let keys = |keys: &[Key]| {
+            let event = |&key: &Key| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            keys.iter().map(event).collect::<Vec<_>>()
+        };
+        let (up, down, enter) = (Key::ArrowUp, Key::ArrowDown, Key::Enter);
+        for (pressed, command) in [
+            (&[enter][..], CommandId::GoBack),
+            (&[down, enter], CommandId::GoForward),
+            (&[down, down, enter], CommandId::GoUp),
+            (&[down, down, up, enter], CommandId::GoForward),
+            (&[down, up, down, down, enter], CommandId::GoUp),
+            (&[down, enter, down], CommandId::GoForward),
+        ] {
+            let mut env = Env::new(std::path::Path::new("/"));
+            let mut state = State::default();
+            for events in [vec![], vec![], keys(&[Key::Tab]), vec![], keys(pressed)] {
+                env.frame(events, |ctx, sh, _| show(ctx, &mut state, sh));
+            }
+            match env.open_popup.take() {
+                Some(Popup::Options(options)) => assert_eq!(options.reveal, Some(command)),
+                _ => panic!("no options after {pressed:?}"),
+            }
         }
     }
 }

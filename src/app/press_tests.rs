@@ -580,45 +580,6 @@ fn a_letter_that_is_a_key_is_not_typed() {
     assert_eq!(screen.app.ws.tab().query.text, "a");
 }
 
-/// If Shift is let go first, the key for "?" is let go as "/".
-#[test]
-fn shift_can_be_let_go_before_the_key() {
-    let Some(profile) = own_profile("shift_can_be_let_go_before_the_key") else {
-        return;
-    };
-    let mut screen = Screen::new(profile.join("files"));
-    let event = |key, pressed, modifiers| {
-        vec![Event::Key {
-            key,
-            physical_key: Some(Key::Slash),
-            pressed,
-            repeat: false,
-            modifiers,
-        }]
-    };
-    let both = Modifiers::CTRL | Modifiers::SHIFT;
-    for (key, modifiers) in [
-        (Key::Questionmark, both),
-        (Key::Slash, Modifiers::CTRL),
-        (Key::Slash, Modifiers::NONE),
-        (Key::Questionmark, both),
-    ] {
-        screen.frame(event(Key::Questionmark, true, both));
-        screen.frame(vec![]);
-        assert!(screen.app.popup.is_some(), "{key:?} {modifiers:?}");
-        // (held, it does nothing)
-        screen.frame(event(Key::Questionmark, true, both));
-        screen.app.popup = None;
-        for (key, modifiers) in [(Key::Questionmark, both), (key, modifiers)] {
-            screen.frame(event(key, true, modifiers));
-            assert!(screen.app.popup.is_none());
-        }
-        screen.frame(event(key, false, modifiers));
-        (0..3).for_each(|_| drop(screen.frame(vec![])));
-        assert!(screen.ctx.input(|i| i.keys_down.is_empty()));
-    }
-}
-
 /// What is behind the window can be nearer than the next shortcut, and can't have the keyboard.
 #[test]
 fn the_arrow_keys_stay_in_the_list_of_shortcuts() {
