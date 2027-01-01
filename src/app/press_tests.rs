@@ -3070,6 +3070,7 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
         (&[b], b, Some(c)),
         (&[b, b2], b2, Some(c)),
         (&[b], b1, Some(c)),
+        (&[b, b1], c, Some(c)),
         (&[b, c, d], d, Some(a)),
         (&[a, b, c, d], a, None),
     ] {
@@ -3085,6 +3086,16 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
         let targets = screen.app.ws.tab().targets();
         assert_eq!(targets, next.cloned().into_iter().collect::<Vec<_>>());
     }
+
+    // what is still shown, as the folder wasn't read again yet, isn't next
+    all_again(&mut screen);
+    let tab = screen.app.ws.tab_mut();
+    tab.selection = [b.clone()].into();
+    tab.cursor = Some(b.clone());
+    let delete = key(Key::Delete, Modifiers::NONE);
+    screen.frame([delete.clone(), delete.clone(), delete].concat());
+    screen.shows(&[a]);
+    assert_eq!(screen.app.ws.tab().targets(), std::slice::from_ref(a));
 
     // the cursor is in a folder that was collapsed since
     all_again(&mut screen);

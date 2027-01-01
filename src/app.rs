@@ -2099,13 +2099,13 @@ impl FilespaceApp {
     /// Design doc 6.4: deleting the current item moves the cursor to the nearest survivor.
     fn move_cursor_off(&mut self, removed: &[PathBuf]) {
         let t = self.ws.tab_mut();
-        let Some(cur) = t.cursor.clone() else { return };
-        let gone: HashSet<&Path> = removed.iter().map(PathBuf::as_path).collect();
+        t.going.extend(removed.iter().cloned());
         // (in the tree, what is in a folder goes with it)
-        let is_gone = |path: &Path| path.ancestors().any(|path| gone.contains(path));
-        if !is_gone(&cur) {
+        let is_gone = |path: &Path| path.ancestors().any(|path| t.going.contains(path));
+        t.selection.retain(|path| !is_gone(path));
+        let Some(cur) = t.cursor.clone().filter(|cur| is_gone(cur)) else {
             return;
-        }
+        };
         let order: Vec<&PathBuf> = t.visible_paths().collect();
         // (deleting one of these would also delete what the filter hides)
         let only_around = crate::query::only_around(t);
@@ -2118,7 +2118,6 @@ impl FilespaceApp {
             next.map(|p| (*p).clone())
         });
         t.cursor = next;
-        t.selection.retain(|path| !is_gone(path));
     }
 
     // ------------------------------------------------------------------ background events
@@ -2175,6 +2174,8 @@ impl FilespaceApp {
                         );
                     }
                     ui::trim_heap();
+                    let is_here = |p: &Path| t.query.flatten || p.parent() == Some(&path);
+                    t.going.retain(|p| p.starts_with(&path) && !is_here(p));
                     let present: HashSet<&Path> =
                         t.listing.entries.iter().map(|e| e.path.as_path()).collect();
                     // items inside expanded Tree folders are reconciled when their children arrive
@@ -2273,6 +2274,7 @@ impl FilespaceApp {
                                 t.new_files.replacing(&dir, old, &listing);
                             }
                             t.arrangement_scan = true;
+                            t.going.retain(|p| p.parent() != Some(&dir));
                             t.tree_children.insert(dir.clone(), listing);
                             t.visible_dirty = true;
                             self.rewatch_if_lost(done, &dir);
