@@ -3213,6 +3213,8 @@ fn only_what_is_left_is_next_in_the_tree() {
     let paths = ["a", "b", "b/1", "b/2", "c"].map(|name| dir.join(name));
     let [a, b, b1, b2, c] = &paths;
     let all_again = |screen: &mut Screen| {
+        // (or the last one could still delete what is written now)
+        screen.wait(&|app| app.ops.jobs().iter().all(|j| j.state.is_finished()));
         fs::create_dir_all(a).unwrap();
         fs::create_dir_all(b).unwrap();
         for file in [b1, b2, c] {
