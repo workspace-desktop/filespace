@@ -1277,7 +1277,9 @@ pub fn item_interact(
         say_file(node, sh, tab, e);
         say_place(node, tab, e, pos);
     });
-    tab.nav_neighbors.cursor_drawn |= tab.cursor.as_ref() == Some(&e.path);
+    // (not `tab.cursor`: a click on this file has moved it, but `say_cursor` is still at the one before)
+    let at = tab.nav_neighbors.cursor.as_ref();
+    tab.nav_neighbors.cursor_drawn |= at.is_some_and(|(cursor, _)| cursor.path == e.path);
     out
 }
 
@@ -1299,8 +1301,9 @@ pub fn say_cursor(ui: &Ui, sh: &Shared, tab: &mut Tab, focused: bool) {
     let (Some(()), Some((e, pos))) = (told, &tab.nav_neighbors.cursor) else {
         return;
     };
-    // (a field or a menu with the keyboard is said instead. Without this, closing it would say the whole title)
-    if !focused || behind_dialog(ui) {
+    // (a field or a menu with the keyboard is said instead. Without this, closing it would say the whole title.
+    // While a folder opens, the files are still those of the one before, but the title has changed.)
+    if !focused || tab.listing_before || behind_dialog(ui) {
         return;
     }
     let row = Id::new(("row", tab.id, &e.path));

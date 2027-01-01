@@ -493,6 +493,51 @@ fn a_click_that_gets_lost_does_not_delete_another_file() {
     }
 }
 
+/// Screen readers still find the file with the cursor when it isn't on the screen any more.
+#[test]
+fn a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file() {
+    let name = "a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let mut screen = Screen::new(dir);
+    screen.ctx.enable_accesskit();
+    screen.app.cfg.animations = false;
+    // (or the button is held for too long to be a click)
+    screen.step = 0.01;
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    let (selected, cursor) = (&files[0], &files[3]);
+    // (Delete comes in the same frame or in the next one)
+    for ends in [0, 1] {
+        let tab = screen.app.ws.tab_mut();
+        tab.selection = [selected.clone()].into();
+        tab.cursor = Some(cursor.clone());
+        tab.jump = Some(Edge::Top);
+        (0..4).for_each(|_| drop(screen.frame(vec![])));
+        let [there, press, release] = screen.click(cursor);
+        screen.take(&[there, press], 0);
+        screen.app.ws.tab_mut().jump = Some(Edge::Bottom);
+        (0..4).for_each(|_| drop(screen.frame(vec![])));
+        let place = screen.row(cursor).expect("screen readers don't find it");
+        assert!(!place.is_positive(), "it is still on the screen");
+        assert_eq!(
+            screen.app.ws.tab().targets(),
+            std::slice::from_ref(selected)
+        );
+        screen.take(&[release, key(Key::Delete, Modifiers::NONE)], ends);
+        assert!(screen.app.ws.tab().targets().is_empty(), "{ends}");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(screen.app.ops.jobs().is_empty());
+    assert!(selected.exists());
+}
+
 /// As above, but a key that is held has opened the other tab, or the list scrolls after the click.
 #[test]
 fn a_click_that_gets_lost_later_does_not_delete_another_file_either() {

@@ -257,8 +257,8 @@ pub fn search_field_with_icon(
 ) -> Response {
     if focus {
         set_text_cursor(ui.ctx(), id, text, false);
-        let now = ui.ctx().cumulative_frame_nr();
-        ui.data_mut(|data| data.insert_temp(id.with(OPENED), now));
+        let opened: Opened = (ui.ctx().cumulative_frame_nr(), text.clone());
+        ui.data_mut(|data| data.insert_temp(id.with(OPENED), opened));
     }
     let field = if let Some(parts) = &theme.parts {
         let typing = focus || ui.memory(|m| m.has_focus(id));
@@ -299,6 +299,14 @@ pub fn search_field_with_icon(
         .inner
     };
     let resp = field.show(ui, row).inner;
+    let opened = ui.data(|data| data.get_temp::<Opened>(id.with(OPENED)));
+    if opened.is_some_and(|(_, before)| before != *text) {
+        ui.data_mut(|data| data.remove::<Opened>(id.with(OPENED)));
+    }
+    if resp.changed() {
+        // (the rows below are still those for the text before, and screen readers would say one of them)
+        ui.ctx().request_discard("other rows below the field");
+    }
     if focus || ui.ctx().memory(|m| m.focused().is_none()) {
         resp.request_focus();
     }
@@ -335,7 +343,7 @@ pub fn row_colors(theme: &Theme, selected: bool) -> (Color32, Color32) {
 /// Allocate one full-width list row, paint its highlight (selected / hovered) and scroll it into
 /// view when `scroll` is set. The caller paints the contents inside the returned rect. The `name`
 /// is for screen readers, and so is the `key` of what the row is for: they only notice that there
-/// is another row now if it has another id.
+/// is another row now if it has another id. (That has the place in the list in it, too, so two rows can have one key.)
 pub fn list_row(
     ui: &mut Ui,
     theme: &Theme,
@@ -373,22 +381,25 @@ pub fn list_row(
     (resp, rect)
 }
 
-/// In which frame a field above a list got the keyboard, until the keys have been used.
+/// What is kept for a field above a list from when it gets the keyboard until the keys are used or its text changes.
 const OPENED: &str = "opened";
+/// In which frame that was, and the text then.
+type Opened = (u64, String);
 
 /// Tells screen readers which row the keys are at, as the keyboard stays in the field above the list. They say the name
-/// of the field first, so this waits until the keys have `moved` to another row, or something was typed.
+/// of the field first, so this waits until the keys have `moved` to another row, or the text is another one. The rows for
+/// that can come later.
 fn say_row(ui: &Ui, row: &Response, moved: bool) {
     let Some(field) = ui.memory(|memory| memory.focused()) else {
         return;
     };
     let key = field.with(OPENED);
-    if let Some(opened) = ui.data(|data| data.get_temp::<u64>(key)) {
+    if let Some((opened, _)) = ui.data(|data| data.get_temp::<Opened>(key)) {
         // (a list that opens scrolls, too)
         if !moved || opened == ui.ctx().cumulative_frame_nr() {
             return;
         }
-        ui.data_mut(|data| data.remove::<u64>(key));
+        ui.data_mut(|data| data.remove::<Opened>(key));
     }
     let at = row.id.accesskit_id();
     ui.ctx()
@@ -1059,6 +1070,37 @@ pub(super) mod smoke {
     }
     fn text(s: &str) -> Event {
         Event::Text(s.into())
+    }
+
+    /// The rows for a text can come some frames after it, and then none of the keys has moved to them.
+    #[test]
+    fn a_row_that_comes_late_is_said() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (theme, field) = (Theme::filespace_dark(), egui::Id::new("field"));
+        let mut typed = String::new();
+        let mut said = |events, opens, row: Option<&str>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                palette::search_field(ui, &theme, field, &mut typed, "Find", opens);
+                if let Some(name) = row {
+                    palette::list_row(ui, &theme, (name, name), true, 24.0, false);
+                }
+            });
+            let tree = output.platform_output.accesskit_update.take().unwrap();
+            output.drop_without_applying_deltas();
+            let node = |at| &tree.nodes.iter().find(|(id, _)| *id == at).unwrap().1;
+            let row = node(tree.focus).active_descendant();
+            row.map(|row| node(row).label().unwrap().to_owned())
+        };
+        assert_eq!(said(vec![], true, Some("before")), None);
+        assert_eq!(said(vec![], false, Some("before")), None);
+        assert_eq!(said(vec![text("x")], false, None), None);
+        assert_eq!(said(vec![], false, None), None);
+        assert_eq!(said(vec![], false, Some("late")).unwrap(), "late");
     }
 
     fn tmp(name: &str) -> PathBuf {

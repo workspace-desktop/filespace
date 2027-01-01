@@ -274,6 +274,32 @@ fn the_keys_say_where_they_are() {
         assert!(place.is_positive(), "{mode:?}: the pointer can't reach it");
     }
 
+    // (the keys are still at the last file when another one is clicked, which isn't on the screen then)
+    window.press(Key::Home);
+    let row = |file: &str| Id::new(("row", window.app.ws.tab().id, dir.join(file)));
+    let (clicked, last) = (row("03.txt"), row("99.txt"));
+    let pos = ctx.read_response(clicked).unwrap().rect.center();
+    window.app.ws.tab_mut().cursor = Some(dir.join("99.txt"));
+    window.frame();
+    assert!(!ctx.read_response(last).unwrap().rect.is_positive());
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    window.frame_with(vec![Event::PointerMoved(pos), button(true)]);
+    // (a click is shorter than the time between two frames here)
+    window.time -= 0.9;
+    let tree = window.frame_with(vec![button(false)]);
+    assert!(said_at_keys(&tree).starts_with("ListItem: 99.txt"));
+    assert_eq!(window.now_at(), "ListItem: 03.txt, selected, 4 of 100");
+
+    // (the files of the folder before are still shown while the next one opens)
+    window.app.ws.tab_mut().listing_before = true;
+    assert_eq!(window.now_at(), title);
+    window.app.ws.tab_mut().listing_before = false;
+
     window.press(Key::Home);
     window.frame_with(vec![key(Key::ArrowRight, true)]);
     let open = "ListItem: inside, Folder, expanded, selected, 1 of 100";
@@ -300,8 +326,9 @@ fn the_keys_say_where_they_are() {
     ] {
         let field = window.ctx.memory(|memory| memory.focused()).unwrap();
         egui::TextEdit::load_state(&ctx, field).unwrap();
-        window.frame_with(vec![Event::Text(typed.into())]);
+        let tree = window.frame_with(vec![Event::Text(typed.into())]);
         let found = format!("ListBoxOption: {found}, selected");
+        assert_eq!(said_at_keys(&tree), found);
         assert_eq!(window.now_at(), found);
         rows.push(window.row());
     }
