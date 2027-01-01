@@ -8,7 +8,7 @@ use crate::model::{DirStats, Entry, GroupBy, SortKey, SortSpec, ViewMode};
 use crate::workspace::{Query, Tab, VisibleItems};
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -344,6 +344,30 @@ fn is_from_below(e: &Entry) -> bool {
     !parent.is_empty() && Path::new(parent).is_relative()
 }
 
+/// What the tree only shows for what is in it: folders that don't pass the filter themselves.
+pub fn only_around(tab: &Tab) -> HashSet<&Path> {
+    if !tab.tree_active() {
+        return HashSet::new();
+    }
+    let (mut fz, text) = (Fuzzy::default(), tab.query.text.trim());
+    let rows = tab.tree_rows.iter().map(|(_, e)| e);
+    rows.filter(|e| !self_passes(&tab.query, &mut fz, text, e))
+        .map(|e| e.path.as_path())
+        .collect()
+}
+
+fn self_passes(q: &Query, fz: &mut Fuzzy, text: &str, e: &Entry) -> bool {
+    if e.is_dir() && !q.show_folders || !e.is_dir() && !q.show_files {
+        return false;
+    }
+    if let Some(t) = &q.types
+        && !t.contains(&type_key(e))
+    {
+        return false;
+    }
+    text.is_empty() || fz.score(text, &e.name).is_some()
+}
+
 struct TreeCtx<'a> {
     arrangements: &'a Arrangements,
     tab: &'a Tab,
@@ -355,19 +379,6 @@ struct TreeCtx<'a> {
 }
 
 impl TreeCtx<'_> {
-    fn self_passes(&mut self, e: &Entry) -> bool {
-        let q = &self.tab.query;
-        if e.is_dir() && !q.show_folders || !e.is_dir() && !q.show_files {
-            return false;
-        }
-        if let Some(t) = &q.types
-            && !t.contains(&type_key(e))
-        {
-            return false;
-        }
-        self.text.is_empty() || self.fz.score(&self.text, &e.name).is_some()
-    }
-
     /// Emit rows for one level; returns whether anything was emitted.
     fn level(&mut self, dir: &Path, entries: &[Entry], depth: usize) -> bool {
         if depth > 256 {
@@ -401,7 +412,7 @@ impl TreeCtx<'_> {
         let mut any = false;
         for it in items {
             let e = &entries[it.idx];
-            let passes = self.self_passes(e);
+            let passes = self_passes(&self.tab.query, &mut self.fz, &self.text, e);
             if e.is_dir() {
                 let start = self.out.len();
                 self.out.push((depth, e.clone()));

@@ -291,6 +291,8 @@ pub struct Tab {
     /// Visible index the cursor had before its item vanished; the cursor moves to the
     /// nearest surviving neighbor (design doc 6.4).
     pub cursor_hint: Option<usize>,
+    /// What was deleted, but is shown until its folder has been read again. It can't be next.
+    pub deleted: HashSet<PathBuf>,
     /// Cursor last used in each visited folder, restored on Back/Forward and re-entry.
     pub remembered_cursor: std::collections::HashMap<PathBuf, PathBuf>,
     /// Tree view rows (depth, entry) after filtering/sorting; recomputed with `visible`.
@@ -386,6 +388,7 @@ impl Tab {
             revealed_at: None,
             pending_rename: false,
             cursor_hint: None,
+            deleted: Default::default(),
             remembered_cursor: Default::default(),
             tree_rows: Default::default(),
             nav_neighbors: Default::default(),
