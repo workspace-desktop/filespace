@@ -505,15 +505,17 @@ fn run_or_open(
         ui.scope(|ui| {
             // (a command can be long; the bar shows that there is more)
             ui.spacing_mut().scroll = theme::scroll_style(true);
-            let warning = no_lone_word_in(ui, &run_warning(file), egui::TextStyle::Body);
-            let warning = RichText::new(warning).color(theme.text);
             let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
             let mut area = area.max_height(260.0);
             if std::mem::take(just_opened) {
                 // (wherever the question before was left)
                 area = area.vertical_scroll_offset(0.0);
             }
-            area.show(ui, |ui| ui.label(warning));
+            area.show(ui, |ui| {
+                // (the bar takes some of the width)
+                let warning = no_lone_word_in(ui, &run_warning(file), egui::TextStyle::Body);
+                ui.label(RichText::new(warning).color(theme.text))
+            });
         });
         ui.add_space(8.0);
         if let Some(terminal) = terminal {

@@ -470,6 +470,36 @@ fn no_text_ends_with_a_single_word() {
     }
 }
 
+/// The bar beside a long one takes some of the width.
+#[test]
+fn the_last_words_of_a_long_command_are_not_cut() {
+    let Some(profile) = own_profile("the_last_words_of_a_long_command_are_not_cut") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let script = dir.join("script.sh");
+    fs::write(&script, "#!/bin/sh\n").unwrap();
+    let mut window = open(&dir, 1);
+    window.app.cfg.ui_font_follow_system = false;
+    window.app.cfg.ui_font_size = 24.;
+    window.app.apply_config(&window.ctx.clone());
+    window.app.cfg.ask_scripts = true;
+    window.app.open_file(&script, true);
+    window.app.next_prompt();
+    // (one of these pairs fits without the bar only)
+    for (wide, thin) in (17..=19).flat_map(|wide| (1..=6).map(move |thin| (wide, thin))) {
+        let Some(Popup::Dialog(Dialog::Run { file, .. })) = &mut window.app.popup else {
+            panic!("no question");
+        };
+        let long = "word ".repeat(200);
+        let command = format!("{long}{} {}", "m".repeat(wide), "i".repeat(thin));
+        file.kind = launch::Kind::Launcher(command);
+        window.frame();
+    }
+    assert!(window.lone.is_empty(), "{:#?}", window.lone);
+}
+
 /// Opens one thing after the other. `size`: how large the letters are, and how wide the Inspector is.
 fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
     let dir = profile.join("one/two with a long name/three with a long name/folder");
