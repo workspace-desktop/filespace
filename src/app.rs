@@ -136,6 +136,8 @@ pub struct FilespaceApp {
     /// Wayland drag and drop with other applications (None on X11 or if unavailable).
     native_dnd: Option<crate::native_dnd::NativeDnd>,
     window_title: String,
+    /// The field that had the keyboard at the end of the last pass.
+    keyboard_was_at: Option<egui::Id>,
     started: Instant,
     reported_ready: bool,
 }
@@ -303,6 +305,7 @@ impl FilespaceApp {
             },
             native_dnd: None,
             window_title: String::new(),
+            keyboard_was_at: None,
             started: Instant::now(),
             reported_ready: false,
         };
@@ -3686,15 +3689,24 @@ impl eframe::App for FilespaceApp {
 
         // only on change: every viewport command also schedules a repaint
         let title = format!("{} — Filespace", self.ws.tab().location.display());
-        let said_in = self.ws.tab().nav_neighbors.said_in;
+        let tab = self.ws.tab();
+        let said = &tab.nav_neighbors;
         // (a click on a tab may just have shown another one, or a key another folder)
-        let is_new = self.window_title != title || said_in != Some(ctx.cumulative_pass_nr());
-        ctx.accesskit_node_builder(egui::accesskit_root_id(), |window| {
+        let is_new = self.window_title != title || said.said_in != Some(ctx.cumulative_pass_nr());
+        // What gives the keyboard back to the files can move the cursor after they are drawn, such as Down in the filter.
+        let field = ctx.memory(|memory| memory.focused());
+        let is_back = std::mem::replace(&mut self.keyboard_was_at, field).is_some() && field.is_none();
+        let said = said.cursor.as_ref().map(|(file, _)| &file.path);
+        let is_late = is_back && tab.cursor.is_some() && tab.cursor.as_ref() != said;
+        let told = ctx.accesskit_node_builder(egui::accesskit_root_id(), |window| {
             window.set_label(title.as_str());
-            if is_new {
+            if is_new || is_late {
                 window.clear_active_descendant();
             }
         });
+        if is_late && told.is_some() {
+            ctx.request_discard("the cursor moved after the files were drawn");
+        }
         if self.window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;

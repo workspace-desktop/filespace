@@ -218,6 +218,10 @@ pub fn list_keys(ctx: &egui::Context, selected: &mut usize, len: usize) -> ListK
     if len > 0 && *selected >= len {
         *selected = len - 1;
     }
+    if out.moved {
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|data| data.insert_temp(Id::new(MOVED), pass));
+    }
     out.accept = take_key(ctx, Key::Enter).into_iter().next();
     out.tab = take_key(ctx, Key::Tab).into_iter().any(|m| !m.any());
     out.escape = !take_key(ctx, Key::Escape).is_empty();
@@ -263,7 +267,11 @@ pub fn search_field_with_icon(
 ) -> Response {
     if focus {
         set_text_cursor(ui.ctx(), id, text, false);
-        let opened: Opened = (ui.ctx().cumulative_frame_nr(), text.clone());
+        let opened = Opened {
+            frame: ui.ctx().cumulative_frame_nr(),
+            pass: ui.ctx().cumulative_pass_nr(),
+            text: text.clone(),
+        };
         ui.data_mut(|data| data.insert_temp(id.with(OPENED), opened));
     }
     let field = if let Some(parts) = &theme.parts {
@@ -306,7 +314,15 @@ pub fn search_field_with_icon(
     };
     let resp = field.show(ui, row).inner;
     let opened = ui.data(|data| data.get_temp::<Opened>(id.with(OPENED)));
-    if opened.is_some_and(|(_, before)| before != *text) {
+    let now = ui.ctx().cumulative_frame_nr();
+    if opened
+        .as_ref()
+        .is_some_and(|opened| now <= opened.frame + 1)
+    {
+        // (egui only keeps the arrow keys for a field that had the keyboard before; they would lead to the file below it)
+        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+    if opened.is_some_and(|opened| opened.text != *text) {
         ui.data_mut(|data| data.remove::<Opened>(id.with(OPENED)));
     }
     let is_said = || ui.ctx().accesskit_node_builder(resp.id, |_| ()).is_some();
@@ -390,8 +406,15 @@ pub fn list_row(
 
 /// What is kept for a field above a list from when it gets the keyboard until the keys are used or its text changes.
 const OPENED: &str = "opened";
-/// In which frame that was, and the text then.
-type Opened = (u64, String);
+/// When that was, and the text then.
+#[derive(Clone)]
+struct Opened {
+    frame: u64,
+    pass: u64,
+    text: String,
+}
+/// The pass in which the keys were last used for the rows of a list.
+const MOVED: &str = "moved in a list";
 
 /// Tells screen readers which row the keys are at, as the keyboard stays in the field above the list. They say the name
 /// of the field first, so this waits until the keys have `moved` to another row, or the text is another one. The rows for
@@ -401,9 +424,11 @@ fn say_row(ui: &Ui, row: &Response, moved: bool) {
         return;
     };
     let key = field.with(OPENED);
-    if let Some((opened, _)) = ui.data(|data| data.get_temp::<Opened>(key)) {
-        // (a list that opens scrolls, too)
-        if !moved || opened == ui.ctx().cumulative_frame_nr() {
+    if let Some(opened) = ui.data(|data| data.get_temp::<Opened>(key)) {
+        // (a list that opens scrolls, too, and a key can already come in that frame)
+        let keys = ui.data(|data| data.get_temp::<u64>(Id::new(MOVED)));
+        let moved = moved || keys.is_some_and(|pass| pass >= opened.pass);
+        if !moved || opened.frame == ui.ctx().cumulative_frame_nr() {
             return;
         }
         ui.data_mut(|data| data.remove::<Opened>(key));

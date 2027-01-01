@@ -42,6 +42,19 @@ impl Window {
         said
     }
 
+    fn click(&mut self, pos: egui::Pos2) -> TreeUpdate {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame_with(vec![Event::PointerMoved(pos), button(true)]);
+        // (a click is shorter than the time between two frames here)
+        self.time -= 0.9;
+        self.frame_with(vec![button(false)])
+    }
+
     /// What the keys are at in the list below a field.
     fn row(&mut self) -> Option<NodeId> {
         let tree = self.frame();
@@ -295,16 +308,7 @@ fn the_keys_say_where_they_are() {
     window.app.ws.tab_mut().cursor = Some(dir.join("99.txt"));
     window.frame();
     assert!(!ctx.read_response(last).unwrap().rect.is_positive());
-    let button = |pressed| Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::NONE,
-    };
-    window.frame_with(vec![Event::PointerMoved(pos), button(true)]);
-    // (a click is shorter than the time between two frames here)
-    window.time -= 0.9;
-    let tree = window.frame_with(vec![button(false)]);
+    let tree = window.click(pos);
     assert!(said_at_keys(&tree).starts_with("ListItem: 99.txt"));
     assert_eq!(window.now_at(), "ListItem: 03.txt, selected, 4 of 100");
 
@@ -327,6 +331,48 @@ fn the_keys_say_where_they_are() {
         let none_is_there = window.now_at() == title;
         assert_eq!(none_is_there, !filter.is_empty());
     }
+
+    // (the key that leaves the filter goes to the first file if the cursor isn't on one, and a click to another one)
+    let filter = Id::new(("filter", window.app.ws.tab().id));
+    let clicked = Id::new(("row", window.app.ws.tab().id, dir.join("97.txt")));
+    let pos = ctx.read_response(clicked).unwrap().rect.center();
+    let first = "ListItem: inside, Folder, collapsed, selected, 1 of 100";
+    let clicked = "ListItem: 97.txt, selected, 98 of 100";
+    for (cursor, by_click, said) in [
+        ("gone.txt", false, first),
+        ("99.txt", false, "ListItem: 99.txt, 100 of 100"),
+        ("99.txt", true, clicked),
+    ] {
+        window.app.ws.tab_mut().cursor = Some(dir.join(cursor));
+        ctx.memory_mut(|memory| memory.request_focus(filter));
+        assert_eq!(window.now_at(), "TextInput: Filter");
+        let tree = match by_click {
+            false => window.frame_with(vec![key(Key::ArrowDown, true), key(Key::ArrowDown, false)]),
+            true => window.click(pos),
+        };
+        assert_eq!(said_at_keys(&tree), said);
+        assert_eq!(window.now_at(), said);
+    }
+    window.press(Key::End);
+
+    // (the frame after the key that opens the list is the first one with it, and can already have Down)
+    window.app.run(&ctx, CommandId::GoTo);
+    let field = window.now_at();
+    let second = window.press(Key::ArrowDown);
+    assert!(field.starts_with("TextInput: ") && second.starts_with("ListBoxOption: "));
+    window.app.popup = None;
+    window.now_at();
+    let mut open = key(Key::L, true);
+    if let Event::Key { modifiers, .. } = &mut open {
+        *modifiers = Modifiers::CTRL.plus(Modifiers::COMMAND);
+    }
+    window.frame_with(vec![open]);
+    let tree = window.frame_with(vec![key(Key::ArrowDown, true)]);
+    let now = said_at_keys(&tree);
+    assert!(now.starts_with(&field), "{now}");
+    assert_eq!(window.now_at(), second);
+    window.app.popup = None;
+    window.now_at();
 
     window.app.run(&ctx, CommandId::CommandPalette);
     assert_eq!(window.now_at(), "TextInput: Run a command");
@@ -364,15 +410,7 @@ fn the_keys_say_where_they_are() {
     assert_eq!(window.now_at(), "TextInput: Filter");
     let tab_before = ctx.read_response(Id::new(("tab", pane, tab))).unwrap();
     let pos = tab_before.rect.left_center() + vec2(12., 0.);
-    let button = |pressed| Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::NONE,
-    };
-    window.frame_with(vec![Event::PointerMoved(pos), button(true)]);
-    window.time -= 0.9;
-    let tree = window.frame_with(vec![button(false)]);
+    let tree = window.click(pos);
     assert_eq!(window.app.ws.tab().id, tab, "the click did nothing");
     assert_eq!(said_at_keys(&tree), title);
     assert_eq!(window.now_at(), "ListItem: 99.txt, selected, 100 of 100");
