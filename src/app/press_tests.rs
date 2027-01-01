@@ -3097,6 +3097,37 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
     screen.shows(&[a]);
     assert_eq!(screen.app.ws.tab().targets(), std::slice::from_ref(a));
 
+    // what is left, as that was canceled before it began, can be next again
+    all_again(&mut screen);
+    let [other, elsewhere] = ["c", "elsewhere"].map(|name| profile.join(name));
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(&other, "").unwrap();
+    fs::write(elsewhere.join("c"), "another one").unwrap();
+    // (it has to ask first, and the others wait for it)
+    let copy = screen.app.ops.submit(OpRequest::Copy {
+        sources: vec![other],
+        dest_dir: elsewhere,
+    });
+    screen.app.ws.tab_mut().cursor = Some(c.clone());
+    let delete = Action::DeletePaths(SelectedSources::capture(vec![c.clone()]));
+    screen.app.execute(&ctx, delete);
+    assert_eq!(screen.app.ws.tab().cursor.as_ref(), Some(d));
+    let job = screen.app.ws.tab().going[c];
+    screen.app.ops.cancel(job);
+    screen.app.ops.cancel(copy);
+    let start = Instant::now();
+    while !screen.app.ops.jobs().iter().all(|j| j.state.is_finished()) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // (a second frame could have read the folder again)
+    screen.frame(vec![]);
+    assert!(screen.app.ws.tab().going.is_empty());
+    let delete = Action::DeletePaths(SelectedSources::capture(vec![d.clone()]));
+    screen.app.execute(&ctx, delete);
+    assert_eq!(screen.app.ws.tab().cursor.as_ref(), Some(c));
+    screen.shows(&[a, b, b1, b2, c]);
+
     // the cursor is in a folder that was collapsed since
     all_again(&mut screen);
     screen.app.ws.tab_mut().tree_expanded.clear();

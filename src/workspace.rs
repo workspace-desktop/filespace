@@ -1,10 +1,11 @@
 //! Workspace model: split tree of panels, each panel holding tabs; each tab owns
 //! navigation, view, filter, and selection state. No I/O happens here.
 
+use crate::fs::ops::JobId;
 use crate::model::{Listing, ViewPrefs};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -291,8 +292,8 @@ pub struct Tab {
     /// Visible index the cursor had before its item vanished; the cursor moves to the
     /// nearest surviving neighbor (design doc 6.4).
     pub cursor_hint: Option<usize>,
-    /// What is being deleted, until its folder has been read again. It is still shown, but can't be next.
-    pub going: HashSet<PathBuf>,
+    /// What is being deleted by which job, until its folder has been read again. It is still shown, but can't be next.
+    pub going: HashMap<PathBuf, JobId>,
     /// Cursor last used in each visited folder, restored on Back/Forward and re-entry.
     pub remembered_cursor: std::collections::HashMap<PathBuf, PathBuf>,
     /// Tree view rows (depth, entry) after filtering/sorting; recomputed with `visible`.

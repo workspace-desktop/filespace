@@ -1865,14 +1865,10 @@ impl FilespaceApp {
                 self.ops.submit(OpRequest::Link { sources, dest_dir });
             }
             Action::TrashPaths(paths) => {
-                self.move_cursor_off(paths.paths());
-                self.ops
-                    .submit_selected(paths, |paths| OpRequest::Trash { paths });
+                self.delete(paths, |paths| OpRequest::Trash { paths });
             }
             Action::DeletePaths(paths) => {
-                self.move_cursor_off(paths.paths());
-                self.ops
-                    .submit_selected(paths, |paths| OpRequest::Delete { paths });
+                self.delete(paths, |paths| OpRequest::Delete { paths });
             }
             Action::RenameMany(items) => {
                 let items: Vec<_> = items
@@ -2097,11 +2093,17 @@ impl FilespaceApp {
     }
 
     /// Design doc 6.4: deleting the current item moves the cursor to the nearest survivor.
-    fn move_cursor_off(&mut self, removed: &[PathBuf]) {
+    fn delete(
+        &mut self,
+        removed: SelectedSources,
+        request: impl FnOnce(Vec<PathBuf>) -> OpRequest,
+    ) {
+        let paths = removed.paths().to_vec();
+        let job = self.ops.submit_selected(removed, request);
         let t = self.ws.tab_mut();
-        t.going.extend(removed.iter().cloned());
+        t.going.extend(paths.into_iter().map(|path| (path, job)));
         // (in the tree, what is in a folder goes with it)
-        let is_gone = |path: &Path| path.ancestors().any(|path| t.going.contains(path));
+        let is_gone = |path: &Path| path.ancestors().any(|path| t.going.contains_key(path));
         t.selection.retain(|path| !is_gone(path));
         let Some(cur) = t.cursor.clone().filter(|cur| is_gone(cur)) else {
             return;
@@ -2175,7 +2177,7 @@ impl FilespaceApp {
                     }
                     ui::trim_heap();
                     let is_here = |p: &Path| t.query.flatten || p.parent() == Some(&path);
-                    t.going.retain(|p| p.starts_with(&path) && !is_here(p));
+                    t.going.retain(|p, _| p.starts_with(&path) && !is_here(p));
                     let present: HashSet<&Path> =
                         t.listing.entries.iter().map(|e| e.path.as_path()).collect();
                     // items inside expanded Tree folders are reconciled when their children arrive
@@ -2274,7 +2276,7 @@ impl FilespaceApp {
                                 t.new_files.replacing(&dir, old, &listing);
                             }
                             t.arrangement_scan = true;
-                            t.going.retain(|p| p.parent() != Some(&dir));
+                            t.going.retain(|p, _| p.parent() != Some(&dir));
                             t.tree_children.insert(dir.clone(), listing);
                             t.visible_dirty = true;
                             self.rewatch_if_lost(done, &dir);
@@ -2398,6 +2400,11 @@ impl FilespaceApp {
             }
             for d in &touched_dirs {
                 self.dirs.invalidate_stats(d);
+            }
+            // (canceled before it started, it deleted nothing, and no folder is read again)
+            let is_touched = |p: &Path| touched_dirs.iter().any(|d| p.parent() == Some(d));
+            for t in self.ws.all_tabs_mut() {
+                t.going.retain(|p, job| *job != id || is_touched(p));
             }
             // Reload affected tabs right away (inotify would catch it too, but this is immediate).
             let ids: Vec<TabId> = self
