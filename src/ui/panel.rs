@@ -2635,16 +2635,12 @@ fn mode_icon(m: ViewMode) -> &'static str {
 
 /// Put the cursor on the first visible item if it is not on a visible one (filter → list).
 fn put_cursor_on_first(tab: &mut Tab) {
-    let entries = &tab.listing.entries;
-    let visible_has_cursor = tab.cursor.as_deref().is_some_and(|c| {
-        tab.visible
-            .order
-            .iter()
-            .any(|&i| entries.get(i).is_some_and(|e| e.path == c))
-    });
-    if !visible_has_cursor && let Some(e) = tab.visible.order.first().and_then(|&i| entries.get(i))
-    {
-        let p = e.path.clone();
+    let is_visible = |cursor| tab.visible_paths().any(|path| path == cursor);
+    let first = match tab.cursor.as_ref().is_some_and(is_visible) {
+        true => None,
+        false => tab.visible_paths().next().cloned(),
+    };
+    if let Some(p) = first {
         tab.cursor = Some(p.clone());
         tab.selection = [p.clone()].into_iter().collect();
         tab.anchor = Some(p);
