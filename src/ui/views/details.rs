@@ -259,7 +259,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 node.remove_action(accesskit::Action::Click);
             });
         }
-        let resp = resp.described(match (active, tab.prefs.sort.ascending) {
+        // (free placement has an order of its own, also for the files in subfolders)
+        let sorted = active && !tab.free_requested();
+        let resp = resp.described(match (sorted, tab.prefs.sort.ascending) {
             (false, _) => "",
             _ if crate::query::best_match_first(tab) => "Sorted, best match first",
             (true, true) => "Sorted, ascending",

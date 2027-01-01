@@ -219,6 +219,15 @@ fn everything_has_a_name() {
     // (nothing sorts by the folder that a file is in)
     window.app.run(&ctx, CommandId::ToggleExpand);
     has(&window.look("subfolders"), &["ColumnHeader: Folder"]);
+    window.app.set_view(|prefs| {
+        prefs.mode = ViewMode::Grid;
+        prefs.free_placement = true;
+    });
+    has(&window.look("free placement"), &["Button: Name"]);
+    window.app.set_view(|prefs| {
+        prefs.mode = ViewMode::Details;
+        prefs.free_placement = false;
+    });
     window.app.run(&ctx, CommandId::ToggleExpand);
     wait_for_files(&mut window.app);
 
