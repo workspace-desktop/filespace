@@ -1,7 +1,7 @@
 use super::*;
 use crate::fs::web::{Address, Fetched};
 use crate::model::{GroupBy, ViewMode};
-use crate::ui::batch_rename::{CaseMode, DateSource, InsertAt, Step};
+use crate::ui::batch_rename::{BatchRenameState, CaseMode, DateSource, InsertAt, Step};
 use crate::ui::web_media;
 use crate::workspace::TabId;
 use egui::accesskit::{Action as Does, Node, NodeId, Role, Toggled, TreeUpdate};
@@ -850,6 +850,23 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
     };
     batch.steps.truncate(1);
     has(&window.look("Batch Rename"), &["TextInput: Text to insert"]);
+    // (the same name in two folders)
+    let folders = [dir.clone(), dir.join("inside")];
+    let files = folders.each_ref().map(|folder| folder.join("notes.md"));
+    let mut batch = BatchRenameState::new(files.to_vec()).unwrap();
+    batch.manual = vec![Some("new.md".into()); 2];
+    window.app.popup = Some(Popup::BatchRename(batch));
+    let said = window.look("two files with the same name");
+    for folder in &folders {
+        let file = format!("notes.md in {}", crate::ui::goto::display_path(folder));
+        has(
+            &said,
+            &[
+                &format!("TextInput: New name for {file}"),
+                &format!("Button: Discard the new name for {file}"),
+            ],
+        );
+    }
     let convert = crate::ui::convert::Dialog::of_video(
         dir.join("video.mp4"),
         window.app.cfg.media_convert,

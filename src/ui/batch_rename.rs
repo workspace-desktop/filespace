@@ -14,12 +14,14 @@
 
 use crate::commands::Action;
 use crate::ui::dialogs::no_lone_word_in;
+use crate::ui::goto::display_path;
 use crate::ui::menu;
 use crate::ui::palette;
 use crate::ui::tips::{Tip, name_all, tell_apart};
 use crate::ui::{Shared, Theme};
 use egui::{Id, Key, RichText, vec2};
 use egui_phosphor::regular as ph;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -369,6 +371,8 @@ struct ItemMeta {
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
     id: u64,
+    /// The folder it is in, if another one has the same name. For screen readers.
+    folder: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -400,7 +404,7 @@ impl BatchRenameState {
     /// Fails if a drive doesn't answer.
     pub fn new(paths: Vec<PathBuf>) -> Result<BatchRenameState, String> {
         let found = crate::fs::mounts::look(&paths, |p| std::fs::metadata(p).ok())?;
-        let meta: Vec<ItemMeta> = paths
+        let mut meta: Vec<ItemMeta> = paths
             .iter()
             .zip(found)
             .map(|(p, m)| ItemMeta {
@@ -413,8 +417,18 @@ impl BatchRenameState {
                 modified: m.as_ref().and_then(|m| m.modified().ok()),
                 created: m.as_ref().and_then(|m| m.created().ok()),
                 id: stable_hash(p.as_os_str().as_encoded_bytes()),
+                folder: None,
             })
             .collect();
+        let mut named = HashMap::<String, usize>::new();
+        for m in &meta {
+            *named.entry(m.original.clone()).or_default() += 1;
+        }
+        for (m, p) in meta.iter_mut().zip(&paths) {
+            if named[&m.original] > 1 {
+                m.folder = p.parent().map(display_path);
+            }
+        }
         let items: Vec<(PathBuf, String)> = paths
             .into_iter()
             .zip(meta.iter())
@@ -1049,7 +1063,11 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                     .desired_width(col_name)
                                     .text_color(tc),
                             );
-                            let r = r.named(&format!("New name for {original}"));
+                            let called = match &state.meta[i].folder {
+                                Some(folder) => format!("{original} in {folder}"),
+                                None => original.clone(),
+                            };
+                            let r = r.named(&format!("New name for {called}"));
                             let r = r.described(err.as_deref().unwrap_or_default());
                             if r.changed() {
                                 state.manual[i] = Some(name.clone());
@@ -1058,7 +1076,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                             if state.manual[i].is_some()
                                 && ui
                                     .small_button(ph::ARROW_COUNTER_CLOCKWISE)
-                                    .named(&format!("Discard the new name for {original}"))
+                                    .named(&format!("Discard the new name for {called}"))
                                     .tip("Discard manual edit (use the steps)")
                                     .clicked()
                             {
