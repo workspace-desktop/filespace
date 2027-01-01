@@ -328,6 +328,12 @@ pub fn tree_rows(
     ctx.out
 }
 
+/// Whether Expand has found this in a folder below. (What is starred or recent has a whole path there.)
+fn is_from_below(e: &Entry) -> bool {
+    let parent = e.rel_parent.as_deref().unwrap_or_default();
+    !parent.is_empty() && Path::new(parent).is_relative()
+}
+
 struct TreeCtx<'a> {
     arrangements: &'a Arrangements,
     tab: &'a Tab,
@@ -362,6 +368,8 @@ impl TreeCtx<'_> {
             .iter()
             .enumerate()
             .filter(|(_, e)| self.cfg.show_hidden || !e.hidden)
+            // (Until the folder is read again after Expand, those are still there. They are in the folders, too.)
+            .filter(|(_, e)| depth > 0 || !is_from_below(e))
             .map(|(idx, e)| Item {
                 idx,
                 group: 0,

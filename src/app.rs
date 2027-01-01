@@ -1240,9 +1240,9 @@ impl FilespaceApp {
                 t.query.flatten = !t.query.flatten;
                 if t.query.flatten {
                     t.type_in(Field::Filter);
-                    // (the tree has another order, and the files below this folder take a while to come)
-                    t.visible_dirty = true;
                 }
+                // (the tree has another order, and the files take a while to come)
+                t.visible_dirty = true;
                 let id = t.id;
                 self.load_tab(id);
             }

@@ -3010,14 +3010,16 @@ fn expanding_a_filtered_tree_sorts_it_at_once() {
         screen.app.recompute_visible();
         screen.app.ws.tab().visible_paths().cloned().collect()
     };
+    let tree = [folder.clone(), inside.clone(), b.clone()];
+    // (also if the files from the folders below haven't come yet)
     screen.app.run(&ctx, CommandId::ToggleExpand);
     assert_eq!(now(&mut screen), [b.clone(), folder.clone()]);
-    let all = [&b, &folder, &inside];
-    screen.shows(&all);
-    // The way back, the files from the folders below aren't in the tree twice until this folder is read again.
     screen.app.run(&ctx, CommandId::ToggleExpand);
-    let shown = now(&mut screen);
-    let once: HashSet<_> = shown.iter().collect();
-    assert_eq!(shown.len(), once.len(), "{shown:?}");
+    assert_eq!(now(&mut screen), tree);
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    screen.shows(&[&b, &folder, &inside]);
+    // The way back, those files aren't in the tree twice until this folder is read again.
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    assert_eq!(now(&mut screen), tree);
     screen.shows(&[&folder, &inside, &b]);
 }
