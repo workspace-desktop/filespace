@@ -841,6 +841,7 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
         &[
             "Slider: Quality",
             "RadioButton: Replace the original, not pressed",
+            "Button: Remove, Audio, not pressed",
         ],
     );
     window.app.popup = None;

@@ -67,9 +67,7 @@ pub fn name_all<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R
 /// The names of everything in `add` say at the end which of several alike it belongs to.
 pub fn tell_apart<R>(ui: &mut Ui, which: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     for_all(ui, add, |node| {
-        let name = node.label().filter(|name| says_something(name));
-        // (an item can be there twice)
-        if let Some(name) = name.filter(|name| !name.ends_with(which)) {
+        if let Some(name) = node.label().filter(|name| says_something(name)) {
             node.set_label(format!("{name}, {which}"));
         }
     })

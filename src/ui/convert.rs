@@ -625,42 +625,45 @@ pub(super) fn segmented_row(
     disabled: &[Option<String>],
 ) -> Option<usize> {
     section(ui, t, label);
-    if ui.available_width()
-        >= if super::panel::compact_media_controls(ui) {
-            200.
-        } else {
-            400.
-        }
-    {
-        return super::panel::segmented(
-            ui,
-            t,
-            ui.id().with(label),
-            items,
-            Some(selected),
-            false,
-            disabled,
-        );
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(5., 4.);
-        let mut clicked = None;
-        for (i, (_, text)) in items.iter().enumerate() {
-            let reason = disabled.get(i).and_then(Option::as_ref);
-            let button = egui::Button::selectable(selected == i, dialogs::on_button(ui, text));
-            let response = ui.add_enabled(reason.is_none(), button).called(text);
-            if let Some(reason) = reason {
-                response.disabled_hover_text(reason);
-            } else if response.clicked() {
-                if response.clicked_by(egui::PointerButton::Primary) {
-                    response.surrender_focus();
-                }
-                clicked = Some(i);
+    // (screen readers only say "Remove" otherwise, and not what)
+    super::tips::tell_apart(ui, label, |ui| {
+        if ui.available_width()
+            >= if super::panel::compact_media_controls(ui) {
+                200.
+            } else {
+                400.
             }
+        {
+            return super::panel::segmented(
+                ui,
+                t,
+                ui.id().with(label),
+                items,
+                Some(selected),
+                false,
+                disabled,
+            );
         }
-        clicked
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5., 4.);
+            let mut clicked = None;
+            for (i, (_, text)) in items.iter().enumerate() {
+                let reason = disabled.get(i).and_then(Option::as_ref);
+                let button = egui::Button::selectable(selected == i, dialogs::on_button(ui, text));
+                let response = ui.add_enabled(reason.is_none(), button).called(text);
+                if let Some(reason) = reason {
+                    response.disabled_hover_text(reason);
+                } else if response.clicked() {
+                    if response.clicked_by(egui::PointerButton::Primary) {
+                        response.surrender_focus();
+                    }
+                    clicked = Some(i);
+                }
+            }
+            clicked
+        })
+        .inner
     })
-    .inner
 }
 
 pub(super) fn format_controls(
