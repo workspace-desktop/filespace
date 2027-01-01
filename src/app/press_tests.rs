@@ -1242,6 +1242,54 @@ fn files_are_not_dropped_in_a_folder_that_was_beside_them() {
     }
 }
 
+/// A tab goes to the edge of a panel, whatever is right there.
+#[test]
+fn a_tab_still_splits_the_panel_when_a_row_comes_under_it() {
+    let Some(profile) = own_profile("a_tab_still_splits_the_panel_when_a_row_comes_under_it")
+    else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let mut screen = Screen::new(dir);
+    screen.app.cfg.animations = false;
+    let ctx = screen.ctx.clone();
+    for command in [CommandId::NewTab, CommandId::ViewColumns] {
+        screen.app.run(&ctx, command);
+    }
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    let tab = screen.app.ws.tab_mut();
+    (tab.cursor, tab.jump) = (Some(files[0].clone()), Some(Edge::Top));
+    (0..4).for_each(|_| drop(screen.frame(vec![])));
+    let to = screen.row(&files[9]).unwrap().left_bottom() + vec2(20., 1.);
+    let scroll = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0., -2.),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    screen.frame(vec![Event::PointerMoved(to), scroll]);
+    (0..9).for_each(|_| drop(screen.frame(vec![])));
+    let to = screen.row(&files[9]).unwrap().left_bottom() + vec2(20., 1.);
+    let id = egui::Id::new(("tab", screen.app.ws.focused, screen.app.ws.tab().id));
+    let start = screen.ctx.read_response(id).unwrap().rect.center();
+    let ([_, press, _], [_, _, release]) = (click(start), click(to));
+    screen.frame(vec![Event::PointerMoved(start)]);
+    screen.frame(press);
+    screen.frame(vec![Event::PointerMoved(start + vec2(20., 0.))]);
+    screen.frame(vec![Event::PointerMoved(to)]);
+    assert!(egui::DragAndDrop::has_any_payload(&screen.ctx));
+    assert_eq!(screen.app.ws.panels.len(), 1);
+    let row = screen.row(&files[9]).unwrap();
+    assert!(!row.contains(to));
+    screen.take(&[key(Key::Home, Modifiers::NONE), release], 0);
+    assert_eq!(screen.app.ws.panels.len(), 2);
+}
+
 /// If files are dropped twice, the second menu comes right after an answer to the first.
 #[test]
 fn the_next_menu_for_a_drop_is_not_answered_unseen() {

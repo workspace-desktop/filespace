@@ -15,8 +15,17 @@ use egui::{
 };
 use std::num::NonZeroUsize;
 
-/// What was on the screen where a button was pressed or let go, and which folders were shown.
-type There = (Option<Id>, u64);
+use super::TabDrag;
+
+/// What was on the screen where a button was pressed or let go, see [`under`], and which folders were shown.
+type There = (Option<Under>, u64);
+
+#[derive(Clone, Copy, PartialEq)]
+struct Under {
+    id: Id,
+    /// The pointer isn't on it, but so near that a click is for it.
+    beside: bool,
+}
 
 /// Enough for five clicks. What is still left then comes with the next frame.
 const MAX_PASSES: NonZeroUsize = NonZeroUsize::new(16).unwrap();
@@ -122,7 +131,8 @@ impl egui::Plugin for Presses {
         }
         self.changed = kind.is_some();
         if let Some((press, (there, _))) = self.waiting[..count].iter().rfind(|e| presses(e)) {
-            (self.pressed_on, self.gone, self.by_side) = (*there, false, is_side(press));
+            self.pressed_on = there.map(|on| on.id);
+            (self.gone, self.by_side) = (false, is_side(press));
         }
         self.aimed = match kind {
             Some(Kind::Click | Kind::Command) => true,
@@ -302,8 +312,9 @@ impl Presses {
         }
         let could_click =
             ctx.input(|i| i.pointer.could_any_button_be_click() && !i.pointer.button_down(*button));
+        let on = there.map(|on| on.id);
         let ignored =
-            could_click && !self.together && self.pressed_on.is_some_and(|on| *there != Some(on));
+            could_click && !self.together && self.pressed_on.is_some_and(|id| on != Some(id));
         if ignored {
             self.ignored.push(*button);
         }
@@ -315,7 +326,10 @@ impl Presses {
     fn moved_away(&self, ctx: &Context, (event, (there, folders)): &(Event, There)) -> bool {
         let is_drop =
             DragAndDrop::has_any_payload(ctx) && matches!(event, Event::PointerButton { .. });
-        let is_there = under(ctx, event) == *there || is_side(event);
+        let (now, id) = (under(ctx, event), |on: Under| on.id);
+        // (files are only dropped on what the pointer is on, while a tab also goes to an edge of the panel)
+        let on_it = is_drop && !DragAndDrop::has_payload_of_type::<TabDrag>(ctx);
+        let is_there = now.map(id) == there.map(id) && (!on_it || now == *there) || is_side(event);
         !is_there && (is_press(event) || is_drop) || is_drop && self.folders != *folders
     }
 
@@ -374,9 +388,8 @@ fn is_side(event: &Event) -> bool {
     matches!(event, Event::PointerButton { button, .. } if [Extra1, Extra2].contains(button))
 }
 
-/// What egui gives the button to that is pressed or let go: what is under the pointer, or else the nearest. (Files are
-/// only dropped on what is under it, so there it isn't the same.)
-fn under(ctx: &Context, event: &Event) -> Option<Id> {
+/// What egui gives the button to that is pressed or let go: what is under the pointer, or else the nearest.
+fn under(ctx: &Context, event: &Event) -> Option<Under> {
     let Event::PointerButton { pos, pressed, .. } = event else {
         return None;
     };
@@ -395,11 +408,12 @@ fn under(ctx: &Context, event: &Event) -> Option<Id> {
         // (the last one is on top)
         let nearer = |a: &(f32, &WidgetRect), b: &(f32, &WidgetRect)| b.0.total_cmp(&a.0);
         let (away, nearest) = near().max_by(nearer)?;
-        if !pressed && away > 0. {
-            return Some(nearest.id.with("beside"));
-        }
-        if !pressed || away > 0. || nearest.sense.senses_click() {
-            return Some(nearest.id);
+        let on = Under {
+            id: nearest.id,
+            beside: away > 0.,
+        };
+        if !pressed || on.beside || nearest.sense.senses_click() {
+            return Some(on);
         }
         // A list that is scrolled by touch is under its rows. A click between two of them is for the nearer one.
         let clicks = near().filter(|(_, w)| w.sense.senses_click());
@@ -408,7 +422,10 @@ fn under(ctx: &Context, event: &Event) -> Option<Id> {
                 && w.layer_id == nearest.layer_id
                 && nearest.interact_rect.contains_rect(w.interact_rect)
         });
-        Some(row.map_or(nearest.id, |(_, w)| w.id))
+        Some(row.map_or(on, |(_, w)| Under {
+            id: w.id,
+            beside: true,
+        }))
     })
 }
 
@@ -596,12 +613,12 @@ mod tests {
             (0..3).for_each(|_| draw(vec![]));
             let at = pos2(x, y);
             let on = |pressed| {
-                let on = under(&ctx, &button(at, pressed));
-                things.iter().find(|(name, ..)| on == Some(Id::new(name)))
+                let on = under(&ctx, &button(at, pressed))?;
+                let thing = things.iter().find(|(name, ..)| on.id == Id::new(name))?;
+                assert_eq!(on.beside, !thing.1.contains(at), "{at}");
+                Some(thing)
             };
-            let (press, release) = (on(true), on(false));
-            // (files are dropped on what is right there)
-            assert!(release.is_none_or(|(_, rect, _)| rect.contains(at)), "{at}");
+            let (press, _) = (on(true), on(false));
             draw(vec![Event::PointerMoved(at), button(at, true)]);
             draw(vec![button(at, false)]);
             match clicked.get() {

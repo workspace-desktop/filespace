@@ -37,6 +37,7 @@ All notable changes to this project are documented here. The format follows
   the list of types open behind it.
 - On a computer with a touch screen, a click right beside a file that is lost, as the list scrolls away
   under the button, no longer leaves another file selected for Delete.
+- Files that are dropped right beside a folder while the list scrolls no longer go into that folder.
 - Screen readers say which file or folder the arrow keys are at, its place among the others and
   whether it is selected. They also say the chosen row in the command palette and other lists.
 
