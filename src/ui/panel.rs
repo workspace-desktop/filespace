@@ -1800,9 +1800,10 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                     (ph::CIRCLE, theme.text_dim)
                 };
                 let row = Row::new(glyph, *label).icon_color(color);
-                let response =
-                    cols[i % 2].add_enabled(reason.is_none(), row.tip(reason.unwrap_or_default()));
+                let reason = reason.unwrap_or_default();
+                let response = cols[i % 2].add_enabled(reason.is_empty(), row.tip(reason));
                 let response = response.shows(Role::RadioButton, is_chosen);
+                let response = response.described(reason);
                 if response.clicked() && !is_chosen {
                     picked = Some(*k);
                 }

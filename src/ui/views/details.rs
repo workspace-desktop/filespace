@@ -261,6 +261,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         }
         let resp = resp.described(match (active, tab.prefs.sort.ascending) {
             (false, _) => "",
+            _ if crate::query::best_match_first(tab) => "Sorted, best match first",
             (true, true) => "Sorted, ascending",
             (true, false) => "Sorted, descending",
         });

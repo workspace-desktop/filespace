@@ -30,7 +30,7 @@ impl Window {
 
     /// Notes what can be clicked, changed or typed into, and has no name that a screen reader could say, or one with the
     /// keys in it. Returns the others: "role: name, description", with "pressed" or "not pressed" for buttons that stay
-    /// pressed, and "off" for what is switched off.
+    /// pressed, "ticked" or "not ticked" for check boxes, and "off" for what is switched off.
     fn look(&mut self, place: &str) -> Vec<String> {
         // (what just opened isn't there at once)
         self.frame();
@@ -110,6 +110,8 @@ fn spoken(node: &Node) -> String {
     match (node.role(), node.toggled()) {
         (Role::Button | Role::RadioButton, Some(Toggled::True)) => said += ", pressed",
         (Role::Button | Role::RadioButton, Some(Toggled::False)) => said += ", not pressed",
+        (Role::CheckBox, Some(Toggled::True)) => said += ", ticked",
+        (Role::CheckBox, Some(Toggled::False)) => said += ", not ticked",
         _ => {}
     }
     if node.is_disabled() {
@@ -201,10 +203,14 @@ fn everything_has_a_name() {
         prefs.mode = ViewMode::Details;
         prefs.group = GroupBy::Type;
     });
+    has(
+        &window.look("Details"),
+        &["Button: Name, Sorted, ascending", "Button: Size"],
+    );
     window.app.ws.tab_mut().query.text = "s".into();
     window.app.ws.tab_mut().visible_dirty = true;
-    let said = window.look("Details");
-    has(&said, &["Button: Name, Sorted, ascending", "Button: Size"]);
+    let said = window.look("filter");
+    has(&said, &["Button: Name, Sorted, best match first"]);
     has(
         &said,
         &["Button: Clear the filter", "Button: Folders, Expanded"],
@@ -226,19 +232,26 @@ fn everything_has_a_name() {
     let tab = window.app.ws.tab().id;
     egui::Popup::open_id(&ctx, view_options(tab));
     let said = window.look("view options");
-    has(&said, &["CheckBox: Show hidden files", "Slider: Icon size"]);
+    has(
+        &said,
+        &[
+            "CheckBox: Show hidden files, not ticked",
+            "Slider: Icon size",
+        ],
+    );
     has(
         &said,
         &[
             "RadioButton: Name, pressed",
             "RadioButton: Size, not pressed",
+            "RadioButton: Manual, Clear the filters and turn off Expand to arrange items., not pressed, off",
             "Button: Reset, Forget the saved view for this folder",
         ],
     );
     egui::Popup::open_id(&ctx, types(tab));
     let said = window.look("types");
     has(&said, &["TextInput: Filter types"]);
-    let is_type = |said: &String| said.starts_with("CheckBox: ") && said.contains(".md");
+    let is_type = |said: &String| said.contains(".md") && said.ends_with(", ticked");
     assert!(said.iter().any(is_type), "no types: {said:#?}");
     egui::Popup::close_all(&ctx);
 
@@ -310,7 +323,7 @@ fn everything_has_a_name() {
     }
     window.app.ws.tab_mut().rename = None;
     window.app.run(&ctx, CommandId::Properties);
-    window.wait_for("CheckBox: Owner: Read");
+    window.wait_for("CheckBox: Owner: Read, ticked");
     window.app.popup = None;
     window.app.run(&ctx, CommandId::Options);
     let mut said = vec![];
@@ -323,7 +336,10 @@ fn everything_has_a_name() {
     }
     has(
         &said,
-        &["CheckBox: Folders first", "ComboBox: Dark color scheme"],
+        &[
+            "CheckBox: Folders first, ticked",
+            "ComboBox: Dark color scheme",
+        ],
     );
     has(
         &said,

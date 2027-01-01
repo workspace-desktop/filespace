@@ -2260,7 +2260,8 @@ fn named_tool_button(
 ) -> egui::Response {
     let (rect, _) =
         ui.allocate_exact_size(vec2(TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE), Sense::hover());
-    let id = ui.id().with(tip);
+    // (the tooltip changes when it is pressed, and it would be another button then)
+    let id = ui.id().with(name);
     let button = chrome::header_button(ui, rect, id, glyph, true, selected, t);
     button.named(name).tip(tip)
 }

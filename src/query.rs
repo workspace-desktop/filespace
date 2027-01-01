@@ -16,6 +16,11 @@ use std::time::SystemTime;
 /// Above this many entries filtering/sorting runs on the rayon pool.
 const PAR_THRESHOLD: usize = 8_000;
 
+/// Whether the files that match the filter best come first, instead of the order of their names.
+pub fn best_match_first(tab: &Tab) -> bool {
+    tab.prefs.sort.key == SortKey::Name && !tab.query.text.trim().is_empty()
+}
+
 /// Recompute `VisibleItems` for a tab.
 /// - hidden entries are dropped unless `cfg.show_hidden` (also applies to flattened descendants)
 /// - `query.show_files` / `show_folders`, then fuzzy `query.text` against the name
@@ -155,7 +160,7 @@ pub fn compute_visible(
     }
 
     // 5. sort
-    let by_score = !text.is_empty() && tab.prefs.sort.key == SortKey::Name;
+    let by_score = best_match_first(tab);
     let spec = tab.prefs.sort;
     let ff = cfg.folders_first;
     let cmp = |a: &Item, b: &Item| {
