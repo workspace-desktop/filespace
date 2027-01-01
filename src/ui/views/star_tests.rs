@@ -7,7 +7,7 @@ use egui::{Event, FullOutput, Shape};
 use egui_phosphor::regular as ph;
 
 /// Where `text` was drawn.
-fn drawn(output: &FullOutput, text: &str) -> Vec<Rect> {
+pub(super) fn drawn(output: &FullOutput, text: &str) -> Vec<Rect> {
     let shapes = output.shapes.iter().filter_map(|s| match &s.shape {
         Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
         _ => None,
@@ -211,6 +211,7 @@ fn a_screen_reader_says_that_a_file_has_a_star() {
         let mut view = DropView::new(mode, SortKey::Name, false);
         view.ctx.enable_accesskit();
         view.user.starred.add(view.file.clone());
+        view.user.starred.add(view.folder.clone());
         let output = view.frame(vec![]);
         let tree = output.platform_output.accesskit_update.unwrap();
         let said = |name: &str| {
@@ -219,7 +220,11 @@ fn a_screen_reader_says_that_a_file_has_a_star() {
             node.description().map(str::to_owned)
         };
         assert_eq!(said("b").as_deref(), Some("Starred"), "{mode:?}");
-        assert_eq!(said("a"), None, "{mode:?}");
+        let folder = match mode {
+            ViewMode::Tree => "Folder, collapsed, Starred",
+            _ => "Folder, Starred",
+        };
+        assert_eq!(said("a").as_deref(), Some(folder), "{mode:?}");
     }
 }
 

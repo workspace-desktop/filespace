@@ -407,6 +407,11 @@ pub fn shows(ctx: &Context, folders: u64) {
     ctx.with_plugin(|p: &mut Presses| p.folders = folders);
 }
 
+/// What the pointer was on when a button was pressed, until that one is let go.
+pub fn pressed_on(ctx: &Context) -> Option<Id> {
+    ctx.with_plugin(|p: &mut Presses| p.pressed_on).flatten()
+}
+
 /// How often any button was let go in this window so far. So two clicks came right after each other
 /// if the second one has the next number.
 pub fn let_go_count(ctx: &Context) -> u64 {

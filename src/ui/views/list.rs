@@ -73,7 +73,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                             vec2(icon, icon),
                         );
                         let text_x = icon_rect.right() + 10.0;
-                        let star = star_of(sh, e, &resp);
+                        let star = sh.star(&e.path);
                         let star_w = star_room(star, &env.font);
                         let text_w = (rect.right() - text_x - 8.0 - star_w).max(8.0);
                         let cut = env.is_cut(&e.path);

@@ -493,6 +493,91 @@ fn a_click_that_gets_lost_does_not_delete_another_file() {
     }
 }
 
+/// Screen readers still find the file with the cursor when it isn't on the screen any more, but egui must not.
+#[test]
+fn a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file() {
+    let name = "a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let dir = profile.join("files");
+    let cursor = &dir.join("folder");
+    fs::create_dir_all(cursor).unwrap();
+    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let mut screen = Screen::new(dir.clone());
+    screen.ctx.enable_accesskit();
+    screen.app.cfg.animations = false;
+    screen.app.cfg.click_mode = crate::config::ClickMode::SingleFolders;
+    // (or the button is held for too long to be a click)
+    screen.step = 0.01;
+    screen.shows(&[cursor].into_iter().chain(&files).collect::<Vec<_>>());
+    let selected = &files[3];
+    // (Delete comes in the same frame or in the next one, and the folder can be back by then)
+    for (ends, is_back) in [(0, false), (1, false), (0, true), (1, true)] {
+        let tab = screen.app.ws.tab_mut();
+        tab.selection = [selected.clone()].into();
+        tab.cursor = Some(cursor.clone());
+        tab.jump = Some(Edge::Top);
+        (0..4).for_each(|_| drop(screen.frame(vec![])));
+        let [there, press, release] = screen.click(cursor);
+        screen.take(&[there, press], 0);
+        screen.app.ws.tab_mut().jump = Some(Edge::Bottom);
+        (0..4).for_each(|_| drop(screen.frame(vec![])));
+        assert_eq!(screen.row(cursor), None, "it is still on the screen");
+        if is_back {
+            screen.app.ws.tab_mut().jump = Some(Edge::Top);
+            (0..4).for_each(|_| drop(screen.frame(vec![])));
+            assert!(screen.row(cursor).is_some_and(|row| row.is_positive()));
+        }
+        assert_eq!(
+            screen.app.ws.tab().targets(),
+            std::slice::from_ref(selected)
+        );
+        screen.take(&[release, key(Key::Delete, Modifiers::NONE)], ends);
+        assert_eq!(screen.app.ws.tab().location, dir, "{ends} {is_back}");
+        assert!(screen.app.ws.tab().targets().is_empty(), "{ends} {is_back}");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(screen.app.ops.jobs().is_empty());
+    assert!(selected.exists());
+}
+
+/// The button that jumps to the bottom is still there then, but it does nothing any more.
+#[test]
+fn files_stay_selected_when_a_key_does_what_the_held_button_would() {
+    let name = "files_stay_selected_when_a_key_does_what_the_held_button_would";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let mut screen = Screen::new(dir);
+    screen.app.cfg.animations = false;
+    screen.step = 0.01;
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    screen.app.ws.tab_mut().selection = [files[3].clone()].into();
+    let id = egui::Id::new(("f_jump", screen.app.ws.tab().id, CommandId::JumpToBottom));
+    let button = |screen: &Screen| screen.ctx.read_response(id).unwrap();
+    let [there, press, release] = click(button(&screen).rect.center());
+    screen.take(&[there, press], 0);
+    let keys = key(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT);
+    screen.frame(keys);
+    (0..4).for_each(|_| drop(screen.frame(vec![])));
+    assert!(
+        !button(&screen).sense.interactive(),
+        "it isn't at the bottom"
+    );
+    screen.frame(release);
+    assert_eq!(screen.app.ws.tab().targets(), &files[3..4]);
+}
+
 /// As above, but a key that is held has opened the other tab, or the list scrolls after the click.
 #[test]
 fn a_click_that_gets_lost_later_does_not_delete_another_file_either() {
@@ -2905,4 +2990,158 @@ fn a_scroll_bar_can_be_grabbed_beside_it_and_covers_no_file() {
             }
         }
     }
+}
+
+/// Icons that were put somewhere only flow while there is a filter, whatever is chosen meanwhile.
+#[test]
+fn a_filter_keeps_where_icons_were_put() {
+    use crate::fs::canvas::{Canvas, Point};
+    let Some(profile) = own_profile("a_filter_keeps_where_icons_were_put") else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let [ab, b, bc, x] = [("ab", 3), ("b", 1), ("bc", 2), ("x", 4)].map(|(name, size)| {
+        let file = dir.join(name);
+        fs::write(&file, vec![b'x'; size]).unwrap();
+        file
+    });
+    let mut screen = Screen::new(dir.clone());
+    screen.shows(&[&ab, &b, &bc, &x]);
+    let ctx = screen.ctx.clone();
+    let mut canvas = Canvas::empty(4, 1.);
+    for (n, name) in ["x", "bc", "b", "ab"].into_iter().enumerate() {
+        let place = Point::from_cells(n as f32, 0.);
+        canvas.points.insert(name.into(), place);
+    }
+    screen.app.arrangements.set_canvas(&dir, canvas);
+    screen.app.run(&ctx, CommandId::ViewGrid);
+    screen.app.run(&ctx, CommandId::FreePlacement);
+    let placed = [&x, &bc, &b, &ab];
+    screen.shows(&placed);
+
+    let filter = |screen: &mut Screen, text: &str| {
+        let tab = screen.app.ws.tab_mut();
+        tab.query.text = text.into();
+        tab.visible_dirty = true;
+    };
+    let tab = screen.app.ws.tab().id;
+    let options = egui::Id::new(("hdr_view", tab)).with("popup");
+    // ("Sort by" is above "Group by", which has a "Size" as well)
+    let choose = |screen: &mut Screen, label: &str| {
+        egui::Popup::open_id(&ctx, options);
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        let texts = screen.frame(vec![]);
+        let at = texts.iter().filter(|(text, _)| text.ends_with(label));
+        let at = at.map(|(_, at)| *at).min_by(|a, b| a.y.total_cmp(&b.y));
+        screen.take(&click(at.unwrap_or_else(|| panic!("{texts:?}"))), 0b111);
+        egui::Popup::close_all(&ctx);
+        screen.frame(vec![]);
+    };
+    for in_options in [false, true] {
+        screen.app.ws.tab_mut().prefs.sort = Default::default();
+        filter(&mut screen, "b");
+        screen.shows(&[&b, &bc, &ab]);
+        if in_options {
+            // (nothing is to turn around while the best match comes first)
+            choose(&mut screen, "Z → A");
+            assert!(screen.app.ws.tab().prefs.sort.ascending);
+            choose(&mut screen, "Size");
+        } else {
+            screen.app.run(&ctx, CommandId::SortBySize);
+        }
+        screen.shows(&[&ab, &bc, &b]);
+        filter(&mut screen, "");
+        screen.shows(&placed);
+    }
+    // (a group can't be seen in the free placement, so that ends then, but not how they are sorted)
+    filter(&mut screen, "b");
+    screen.app.run(&ctx, CommandId::GroupByType);
+    assert_eq!(screen.app.ws.tab().prefs.sort.key, SortKey::Size);
+    filter(&mut screen, "");
+    screen.shows(&[&x, &ab, &bc, &b]);
+    // Without a filter, the icons flow from then on.
+    screen.app.run(&ctx, CommandId::GroupNone);
+    screen.app.run(&ctx, CommandId::FreePlacement);
+    screen.shows(&placed);
+    screen.app.run(&ctx, CommandId::SortByName);
+    screen.shows(&[&ab, &b, &bc, &x]);
+}
+
+/// The files in the folders below come later, but those that are there already are in the new order at once.
+#[test]
+fn expanding_a_filtered_tree_sorts_it_at_once() {
+    let Some(profile) = own_profile("expanding_a_filtered_tree_sorts_it_at_once") else {
+        return;
+    };
+    let dir = profile.join("files");
+    let folder = dir.join("ab");
+    fs::create_dir_all(&folder).unwrap();
+    let [inside, b] = ["ab/cb", "b"].map(|name| dir.join(name));
+    fs::write(&inside, "").unwrap();
+    fs::write(&b, "").unwrap();
+    let mut screen = Screen::new(dir);
+    let ctx = screen.ctx.clone();
+    screen.app.cfg.folders_first = false;
+    screen.app.run(&ctx, CommandId::ViewTree);
+    let tab = screen.app.ws.tab_mut();
+    tab.query.text = "b".into();
+    tab.tree_expanded.insert(folder.clone());
+    screen.app.run(&ctx, CommandId::Refresh);
+    screen.shows(&[&folder, &inside, &b]);
+    let now = |screen: &mut Screen| -> Vec<PathBuf> {
+        screen.app.recompute_visible();
+        screen.app.ws.tab().visible_paths().cloned().collect()
+    };
+    let tree = [folder.clone(), inside.clone(), b.clone()];
+    // (also if the files from the folders below haven't come yet)
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    assert_eq!(now(&mut screen), [b.clone(), folder.clone()]);
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    assert_eq!(now(&mut screen), tree);
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    screen.shows(&[&b, &folder, &inside]);
+    // The way back, those files aren't in the tree twice until this folder is read again.
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    assert_eq!(now(&mut screen), tree);
+    screen.shows(&[&folder, &inside, &b]);
+
+    // Nor are they in the column of this folder then: the one beside it has them.
+    screen.app.run(&ctx, CommandId::ViewColumns);
+    let tab = screen.app.ws.tab_mut();
+    tab.query.text.clear();
+    tab.cursor = Some(folder.clone());
+    let columns = |screen: &mut Screen| -> Vec<Vec<PathBuf>> {
+        screen.frame(vec![]);
+        let columns = crate::ui::views::columns::frames(screen.app.ws.tab()).into_iter();
+        let paths =
+            |entries: &[crate::model::Entry]| entries.iter().map(|e| e.path.clone()).collect();
+        columns
+            .map(|column| paths(&column.entries))
+            .rev()
+            .take(2)
+            .collect()
+    };
+    let both = [vec![inside.clone()], vec![folder.clone(), b.clone()]];
+    let start = Instant::now();
+    while columns(&mut screen) != both {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            columns(&mut screen)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    screen.shows(&[&folder, &b, &inside]);
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    screen.app.recompute_visible();
+    let now = crate::ui::views::columns::frames(screen.app.ws.tab()).into_iter();
+    let now: Vec<_> = now
+        .map(|c| c.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>())
+        .rev()
+        .collect();
+    assert_eq!(now[..2], both);
 }

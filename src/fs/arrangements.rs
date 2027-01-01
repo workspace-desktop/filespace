@@ -60,15 +60,19 @@ pub(super) fn valid_name(s: &str) -> bool {
     decode(s).is_some_and(|p| p.file_name() == Some(p.as_os_str()))
 }
 
-pub fn unavailable(tab: &Tab) -> Option<&'static str> {
-    if super::starred::is_virtual(&tab.location) || super::trash::is_trash_dir(&tab.location) {
-        Some("Choose a regular folder to arrange items.")
-    } else if tab.query.flatten
+/// Whether other files are shown than those of the folder, or only some of them.
+pub fn filtered(tab: &Tab) -> bool {
+    tab.query.flatten
         || !tab.query.text.trim().is_empty()
         || tab.query.types.is_some()
         || !tab.query.show_files
         || !tab.query.show_folders
-    {
+}
+
+pub fn unavailable(tab: &Tab) -> Option<&'static str> {
+    if super::starred::is_virtual(&tab.location) || super::trash::is_trash_dir(&tab.location) {
+        Some("Choose a regular folder to arrange items.")
+    } else if filtered(tab) {
         Some("Clear the filters and turn off Expand to arrange items.")
     } else if tab.listing.entries.len() > MAX_ITEMS {
         Some(

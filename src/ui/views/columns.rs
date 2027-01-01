@@ -208,14 +208,19 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                                 ui.scroll_to_rect(rect, Some(Align::Center));
                                                 tab.scroll_to_cursor = false;
                                             }
-                                        } else if response.clicked() {
-                                            sh.act(Action::SelectColumnItem {
-                                                tab: tab.id,
-                                                dir: column.path.clone(),
-                                                path: entry.path.clone(),
+                                        } else {
+                                            ui.ctx().accesskit_node_builder(response.id, |node| {
+                                                say_file(node, sh, tab, entry);
                                             });
-                                            // (it can be drawn like this again before the second one)
-                                            open_on_double_click(ui, sh, tab, entry, &response);
+                                            if response.clicked() {
+                                                sh.act(Action::SelectColumnItem {
+                                                    tab: tab.id,
+                                                    dir: column.path.clone(),
+                                                    path: entry.path.clone(),
+                                                });
+                                                // (it can be drawn like this again before the second one)
+                                                open_on_double_click(ui, sh, tab, entry, &response);
+                                            }
                                         }
                                         let selected = if index == active {
                                             tab.selection.contains(&entry.path)
@@ -243,7 +248,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                             vec2(20., 20.),
                                         );
                                         crate::ui::icons::paint_entry_icon(p, icon, entry, sh, 20.);
-                                        let star = star_of(sh, entry, &response);
+                                        let star = sh.star(&entry.path);
                                         let text_rect = Rect::from_min_max(
                                             egui::pos2(rect.left() + 30., rect.top()),
                                             egui::pos2(rect.right() - 20., rect.bottom()),

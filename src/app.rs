@@ -136,6 +136,8 @@ pub struct FilespaceApp {
     /// Wayland drag and drop with other applications (None on X11 or if unavailable).
     native_dnd: Option<crate::native_dnd::NativeDnd>,
     window_title: String,
+    /// The field that had the keyboard at the end of the last pass.
+    keyboard_was_at: Option<egui::Id>,
     started: Instant,
     reported_ready: bool,
 }
@@ -303,6 +305,7 @@ impl FilespaceApp {
             },
             native_dnd: None,
             window_title: String::new(),
+            keyboard_was_at: None,
             started: Instant::now(),
             reported_ready: false,
         };
@@ -741,7 +744,10 @@ impl FilespaceApp {
             && t.prefs.group != GroupBy::None
             && t.prefs.group != group
         {
-            t.prefs.sort = Default::default();
+            // (icons that flow because of a filter are sorted by what was chosen)
+            if t.prefs.sort.key == SortKey::Manual || t.free_active() {
+                t.prefs.sort = Default::default();
+            }
             t.prefs.free_placement = false;
         }
         t.prefs_dirty = true;
@@ -858,16 +864,9 @@ impl FilespaceApp {
     }
 
     fn toggle_sort(&mut self, key: SortKey) {
-        self.set_view(|p| {
-            p.free_placement = false;
-            if p.sort.key == key {
-                p.sort.ascending = !p.sort.ascending;
-            } else {
-                p.sort.key = key;
-                // sizes and dates are most useful largest/newest first
-                p.sort.ascending = matches!(key, SortKey::Name | SortKey::Type);
-            }
-        });
+        let tab = self.ws.tab_mut();
+        crate::query::sort_by(tab, crate::query::sorted_by(tab, key));
+        self.set_view(|_| {});
     }
 
     fn copy_text(&mut self, ctx: &egui::Context, text: String) {
@@ -1245,6 +1244,8 @@ impl FilespaceApp {
                 if t.query.flatten {
                     t.type_in(Field::Filter);
                 }
+                // (the tree has another order, and the files take a while to come)
+                t.visible_dirty = true;
                 let id = t.id;
                 self.load_tab(id);
             }
@@ -3686,6 +3687,25 @@ impl eframe::App for FilespaceApp {
 
         // only on change: every viewport command also schedules a repaint
         let title = format!("{} — Filespace", self.ws.tab().location.display());
+        let tab = self.ws.tab();
+        let said = &tab.nav_neighbors;
+        // (a click on a tab may just have shown another one, or a key another folder)
+        let is_new = self.window_title != title || said.said_in != Some(ctx.cumulative_pass_nr());
+        // What gives the keyboard back to the files can move the cursor after they are drawn, such as Down in the filter.
+        let field = ctx.memory(|memory| memory.focused());
+        let is_back =
+            std::mem::replace(&mut self.keyboard_was_at, field).is_some() && field.is_none();
+        let said = said.cursor.as_ref().map(|(file, _)| &file.path);
+        let is_late = is_back && tab.cursor.is_some() && tab.cursor.as_ref() != said;
+        let told = ctx.accesskit_node_builder(egui::accesskit_root_id(), |window| {
+            window.set_label(title.as_str());
+            if is_new || is_late {
+                window.clear_active_descendant();
+            }
+        });
+        if is_late && told.is_some() {
+            ctx.request_discard("the cursor moved after the files were drawn");
+        }
         if self.window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;

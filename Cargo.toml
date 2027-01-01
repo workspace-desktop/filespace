@@ -105,6 +105,7 @@ strip = true
 xattr = { path = "vendor/xattr" }
 # pulldown-cmark 0.13.6 with a two-line fix: it could take minutes for the title of a link with many lines.
 pulldown-cmark = { path = "vendor/pulldown-cmark" }
-# accesskit_unix 0.21.1 with two fixes of 0.22, so that screen readers work on current systems.
+# accesskit_unix 0.21.1 with two fixes of 0.22, so that screen readers work on current systems, and one for
+# rows that scroll out of view and back.
 # It can go with the update to egui 0.37 or newer.
 accesskit_unix = { path = "vendor/accesskit_unix" }

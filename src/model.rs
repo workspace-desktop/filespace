@@ -173,6 +173,13 @@ pub enum SortKey {
     Manual,
 }
 
+impl SortKey {
+    /// The direction that it starts with: sizes and dates are most useful largest/newest first.
+    pub fn starts_ascending(self) -> bool {
+        matches!(self, Self::Name | Self::Type | Self::Manual)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum GroupBy {
     #[default]

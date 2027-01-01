@@ -313,7 +313,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 if cut {
                     ip.multiply_opacity(0.45);
                 }
-                let star = star_of(sh, e, &resp);
+                let star = sh.star(&e.path);
                 // (in a narrow panel, a large icon is wider than its tile, which takes the clicks)
                 let within = rect.shrink(4.0);
                 let mut drew = false;

@@ -128,7 +128,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 );
                 let text_x = icon_rect.right() + 10.0;
                 let room = rect.right() - text_x - 8.0;
-                let (star, on_icon) = place_star(star_of(sh, e, &resp), room, &env.font);
+                let (star, on_icon) = place_star(sh.star(&e.path), room, &env.font);
                 let star_w = star_room(star, &env.font);
                 let text_w = (room - star_w).max(8.0);
                 let name = env.label(

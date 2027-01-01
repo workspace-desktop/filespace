@@ -1,8 +1,8 @@
 use super::*;
 use crate::model::{GroupBy, ViewMode};
 use crate::workspace::TabId;
-use egui::accesskit::{Action as Does, Node, Role, Toggled, TreeUpdate};
-use egui::{Id, Rect, pos2, vec2};
+use egui::accesskit::{Action as Does, Node, NodeId, Role, Toggled, TreeUpdate};
+use egui::{Event, Id, Key, Modifiers, Rect, pos2, vec2};
 use std::{fs, process::Command};
 
 struct Window {
@@ -15,10 +15,15 @@ struct Window {
 
 impl Window {
     fn frame(&mut self) -> TreeUpdate {
+        self.frame_with(vec![])
+    }
+
+    fn frame_with(&mut self, events: Vec<Event>) -> TreeUpdate {
         self.time += 1.;
         let input = egui::RawInput {
             time: Some(self.time),
             screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(self.width, 900.))),
+            events,
             ..Default::default()
         };
         let mut frame = eframe::Frame::_new_kittest();
@@ -28,9 +33,43 @@ impl Window {
         output.platform_output.accesskit_update.unwrap()
     }
 
+    /// What a screen reader says after `key`: what has the keyboard, or what the keys are at in there.
+    fn press(&mut self, key: Key) -> String {
+        let tree = self.frame_with(vec![self::key(key, true), self::key(key, false)]);
+        let said = said_at_keys(&tree);
+        // (or it would say something else in between)
+        assert_eq!(said, self.now_at());
+        said
+    }
+
+    fn click(&mut self, pos: egui::Pos2) -> TreeUpdate {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame_with(vec![Event::PointerMoved(pos), button(true)]);
+        // (a click is shorter than the time between two frames here)
+        self.time -= 0.9;
+        self.frame_with(vec![button(false)])
+    }
+
+    /// What the keys are at in the list below a field.
+    fn row(&mut self) -> Option<NodeId> {
+        let tree = self.frame();
+        let field = tree.nodes.iter().find(|(id, _)| *id == tree.focus);
+        field.unwrap().1.active_descendant()
+    }
+
+    fn now_at(&mut self) -> String {
+        self.frame();
+        said_at_keys(&self.frame())
+    }
+
     /// Notes what can be clicked, changed or typed into, and has no name that a screen reader could say, or one with the
     /// keys in it. Returns the others: "role: name, description", with "pressed" or "not pressed" for buttons that stay
-    /// pressed, "ticked" or "not ticked" for check boxes, and "off" for what is switched off.
+    /// pressed, "ticked" or "not ticked" for check boxes, "selected", and "off" for what is switched off.
     fn look(&mut self, place: &str) -> Vec<String> {
         // (what just opened isn't there at once)
         self.frame();
@@ -94,6 +133,29 @@ impl Window {
     }
 }
 
+fn key(key: Key, pressed: bool) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn said_at_keys(tree: &TreeUpdate) -> String {
+    let node = |at| &tree.nodes.iter().find(|(id, _)| *id == at).unwrap().1;
+    let parent = |at: &NodeId| tree.nodes.iter().find(|(_, n)| n.children().contains(at));
+    let at = node(tree.focus).active_descendant().unwrap_or(tree.focus);
+    let mut said = spoken(node(at));
+    if let Some(pos) = node(at).position_in_set() {
+        let mut above = std::iter::successors(parent(&at), |(id, _)| parent(id));
+        let count = above.find_map(|(_, node)| node.size_of_set()).unwrap();
+        said += &format!(", {} of {count}", pos + 1);
+    }
+    said
+}
+
 fn view_options(tab: TabId) -> Id {
     Id::new(("hdr_view", tab)).with("popup")
 }
@@ -114,33 +176,250 @@ fn spoken(node: &Node) -> String {
         (Role::CheckBox, Some(Toggled::False)) => said += ", not ticked",
         _ => {}
     }
+    if node.is_selected() == Some(true) {
+        said += ", selected";
+    }
     if node.is_disabled() {
         said += ", off";
     }
     said
 }
 
+/// Runs `test` again with folders of its own, which it gets there.
+fn own_profile(test: &str) -> Option<PathBuf> {
+    const PROFILE: &str = "FILESPACE_TEST_NAMES";
+    if let Some(profile) = std::env::var_os(PROFILE) {
+        let profile = PathBuf::from(profile);
+        fs::write(profile.join("ran"), "").unwrap();
+        return Some(profile);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("app::name_tests::{test}")])
+        .arg("--nocapture")
+        .env(PROFILE, tmp.path())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
+        // (with these, the window has no buttons of its own)
+        .env_remove("FILESPACE_SYSTEM_DECORATIONS")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(tmp.path().join("ran").exists(), "there is no test {test}");
+    None
+}
+
+fn wait_for_files(app: &mut FilespaceApp, count: usize) {
+    let start = Instant::now();
+    while app.ws.tab().listing.entries.len() != count {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+        app.process_events();
+    }
+}
+
+fn open(dir: &Path, count: usize) -> Window {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir.to_owned()), false);
+    crate::ui::install_fonts(&ctx);
+    // (the names don't come from the tooltips alone)
+    app.cfg.show_tooltips = false;
+    app.apply_config(&ctx);
+    // (and the desktop decides which buttons a window has)
+    app.theme.window_buttons_right = vec!["close".into()];
+    app.mounts_refreshed = Some(Instant::now() + Duration::from_secs(3600));
+    wait_for_files(&mut app, count);
+    Window {
+        ctx,
+        app,
+        width: 1300.,
+        time: 0.,
+        nameless: vec![],
+    }
+}
+
+/// The files and the rows below a field aren't widgets that the keyboard goes to.
+#[test]
+fn the_keys_say_where_they_are() {
+    let Some(profile) = own_profile("the_keys_say_where_they_are") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir_all(dir.join("inside")).unwrap();
+    let other = profile.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("more.txt"), "x").unwrap();
+    for file in 1..=99 {
+        fs::write(dir.join(format!("{file:02}.txt")), "x").unwrap();
+    }
+    let mut window = open(&dir, 100);
+    let ctx = window.ctx.clone();
+    let title = format!("Window: {} — Filespace", dir.display());
+    assert_eq!(window.now_at(), title);
+    for mode in [
+        ViewMode::Details,
+        ViewMode::List,
+        ViewMode::Grid,
+        ViewMode::Columns,
+        ViewMode::Tree,
+    ] {
+        window.app.set_view(|prefs| prefs.mode = mode);
+        window.app.run(&ctx, CommandId::SelectNone);
+        window.app.ws.tab_mut().cursor = None;
+        assert_eq!(window.now_at(), title, "{mode:?}");
+        let first = match mode {
+            ViewMode::Tree => "ListItem: inside, Folder, collapsed, selected, 1 of 100",
+            _ => "ListItem: inside, Folder, selected, 1 of 100",
+        };
+        assert_eq!(window.press(Key::ArrowDown), first, "{mode:?}");
+        // (or it would say the whole title after each menu)
+        egui::Popup::open_id(&ctx, view_options(window.app.ws.tab().id));
+        window.frame();
+        assert_eq!(window.now_at(), first, "{mode:?}");
+        egui::Popup::close_all(&ctx);
+        window.frame();
+        let last = "ListItem: 99.txt, selected, 100 of 100";
+        assert_eq!(window.press(Key::End), last, "{mode:?}");
+        let row = Id::new(("row", window.app.ws.tab().id, dir.join("99.txt")));
+        let place = ctx.read_response(row).unwrap().rect;
+        assert!(place.is_positive(), "{mode:?}: the pointer can't reach it");
+        // (the name isn't written in the row before the next frame)
+        window.app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+            path: dir.join("99.txt"),
+            text: "99.txt".into(),
+            just_started: true,
+        });
+        assert!(window.now_at().starts_with("TextInput: "), "{mode:?}");
+        let tree = window.frame_with(vec![self::key(Key::Escape, true)]);
+        assert_eq!(said_at_keys(&tree), last, "{mode:?}");
+        window.frame_with(vec![self::key(Key::Escape, false)]);
+    }
+
+    // (the keys are still at the last file when another one is clicked, which isn't on the screen then)
+    window.press(Key::Home);
+    let row = |file: &str| Id::new(("row", window.app.ws.tab().id, dir.join(file)));
+    let (clicked, last) = (row("03.txt"), row("99.txt"));
+    let pos = ctx.read_response(clicked).unwrap().rect.center();
+    window.app.ws.tab_mut().cursor = Some(dir.join("99.txt"));
+    window.frame();
+    assert!(!ctx.read_response(last).unwrap().rect.is_positive());
+    let tree = window.click(pos);
+    assert!(said_at_keys(&tree).starts_with("ListItem: 99.txt"));
+    assert_eq!(window.now_at(), "ListItem: 03.txt, selected, 4 of 100");
+
+    // (the files of the folder before are still shown while the next one opens)
+    window.app.ws.tab_mut().listing_before = true;
+    assert_eq!(window.now_at(), title);
+    window.app.ws.tab_mut().listing_before = false;
+
+    window.press(Key::Home);
+    window.frame_with(vec![key(Key::ArrowRight, true)]);
+    let open = "ListItem: inside, Folder, expanded, selected, 1 of 100";
+    assert_eq!(window.now_at(), open);
+    window.frame_with(vec![key(Key::ArrowLeft, true)]);
+    window.press(Key::End);
+
+    for filter in ["nothing has this name", ""] {
+        let tab = window.app.ws.tab_mut();
+        tab.query.text = filter.into();
+        tab.visible_dirty = true;
+        let none_is_there = window.now_at() == title;
+        assert_eq!(none_is_there, !filter.is_empty());
+    }
+
+    // (the key that leaves the filter goes to the first file if the cursor isn't on one, and a click to another one)
+    let filter = Id::new(("filter", window.app.ws.tab().id));
+    let clicked = Id::new(("row", window.app.ws.tab().id, dir.join("97.txt")));
+    let pos = ctx.read_response(clicked).unwrap().rect.center();
+    let first = "ListItem: inside, Folder, collapsed, selected, 1 of 100";
+    let clicked = "ListItem: 97.txt, selected, 98 of 100";
+    for (cursor, by_click, said) in [
+        ("gone.txt", false, first),
+        ("99.txt", false, "ListItem: 99.txt, 100 of 100"),
+        ("99.txt", true, clicked),
+    ] {
+        window.app.ws.tab_mut().cursor = Some(dir.join(cursor));
+        ctx.memory_mut(|memory| memory.request_focus(filter));
+        assert_eq!(window.now_at(), "TextInput: Filter");
+        let tree = match by_click {
+            false => window.frame_with(vec![key(Key::ArrowDown, true), key(Key::ArrowDown, false)]),
+            true => window.click(pos),
+        };
+        assert_eq!(said_at_keys(&tree), said);
+        assert_eq!(window.now_at(), said);
+    }
+    window.press(Key::End);
+
+    // (the frame after the key that opens the list is the first one with it, and can already have Down)
+    window.app.run(&ctx, CommandId::GoTo);
+    let field = window.now_at();
+    let second = window.press(Key::ArrowDown);
+    assert!(field.starts_with("TextInput: ") && second.starts_with("ListBoxOption: "));
+    window.app.popup = None;
+    window.now_at();
+    let mut open = key(Key::L, true);
+    if let Event::Key { modifiers, .. } = &mut open {
+        *modifiers = Modifiers::CTRL.plus(Modifiers::COMMAND);
+    }
+    window.frame_with(vec![open]);
+    let tree = window.frame_with(vec![key(Key::ArrowDown, true)]);
+    let now = said_at_keys(&tree);
+    assert!(now.starts_with(&field), "{now}");
+    assert_eq!(window.now_at(), second);
+    window.app.popup = None;
+    window.now_at();
+
+    window.app.run(&ctx, CommandId::CommandPalette);
+    assert_eq!(window.now_at(), "TextInput: Run a command");
+    let second = "ListBoxOption: Forward, Go to the next location in this tab's history, selected";
+    assert_eq!(window.press(Key::ArrowDown), second);
+    let mut rows = vec![];
+    for (typed, found) in [
+        ("new f", "New Empty File, Create a new empty file"),
+        ("older", "New Folder, Create a new folder"),
+    ] {
+        let field = window.ctx.memory(|memory| memory.focused()).unwrap();
+        egui::TextEdit::load_state(&ctx, field).unwrap();
+        let tree = window.frame_with(vec![Event::Text(typed.into())]);
+        let found = format!("ListBoxOption: {found}, selected");
+        assert_eq!(said_at_keys(&tree), found);
+        assert_eq!(window.now_at(), found);
+        rows.push(window.row());
+    }
+    // (they don't notice a row that is only called something else)
+    assert_ne!(rows[0], rows[1]);
+    window.app.popup = None;
+    window.frame();
+    assert_eq!(window.now_at(), "ListItem: 99.txt, selected, 100 of 100");
+
+    // (this frame still has the files of the tab before)
+    let (pane, tab) = (window.app.ws.focused, window.app.ws.tab().id);
+    window.app.navigate(None, other, Destination::NewTab);
+    wait_for_files(&mut window.app, 1);
+    // (each new title is said once)
+    window.frame();
+    let more = "ListItem: more.txt, selected, 1 of 1";
+    assert_eq!(window.press(Key::End), more);
+    let filter = Id::new(("filter", window.app.ws.tab().id));
+    ctx.memory_mut(|memory| memory.request_focus(filter));
+    assert_eq!(window.now_at(), "TextInput: Filter");
+    let tab_before = ctx.read_response(Id::new(("tab", pane, tab))).unwrap();
+    let pos = tab_before.rect.left_center() + vec2(12., 0.);
+    let tree = window.click(pos);
+    assert_eq!(window.app.ws.tab().id, tab, "the click did nothing");
+    assert_eq!(said_at_keys(&tree), title);
+    assert_eq!(window.now_at(), "ListItem: 99.txt, selected, 100 of 100");
+}
+
 /// Screen readers don't get to know the tooltips, and most buttons are only an icon.
 #[test]
 fn everything_has_a_name() {
-    const PROFILE: &str = "FILESPACE_TEST_NAMES";
-    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
-        let tmp = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "app::name_tests::everything_has_a_name"])
-            .arg("--nocapture")
-            .env(PROFILE, tmp.path())
-            .env("HOME", tmp.path())
-            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
-            .env("XDG_DATA_HOME", tmp.path().join("data"))
-            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
-            .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("FILESPACE_CONFIG_DIR", tmp.path().join("config/filespace"))
-            // (with these, the window has no buttons of its own)
-            .env_remove("FILESPACE_SYSTEM_DECORATIONS")
-            .status()
-            .unwrap();
-        assert!(status.success());
+    let Some(profile) = own_profile("everything_has_a_name") else {
         return;
     };
     let dir = profile.join("one/two with a long name/three with a long name/folder");
@@ -153,32 +432,8 @@ fn everything_has_a_name() {
     fs::write(dir.join("songs.m3u"), songs.collect::<String>()).unwrap();
     let picture = dir.join("picture.png");
     image::RgbaImage::new(8, 8).save(picture).unwrap();
-    let ctx = egui::Context::default();
-    ctx.enable_accesskit();
-    let mut app = FilespaceApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
-    crate::ui::install_fonts(&ctx);
-    // (the names don't come from the tooltips alone)
-    app.cfg.show_tooltips = false;
-    app.apply_config(&ctx);
-    // (and the desktop decides which buttons a window has)
-    app.theme.window_buttons_right = vec!["close".into()];
-    app.mounts_refreshed = Some(Instant::now() + Duration::from_secs(3600));
-    let wait_for_files = |app: &mut FilespaceApp| {
-        let start = Instant::now();
-        while app.ws.tab().listing.entries.len() != 5 {
-            assert!(start.elapsed() < Duration::from_secs(60));
-            std::thread::sleep(Duration::from_millis(5));
-            app.process_events();
-        }
-    };
-    wait_for_files(&mut app);
-    let mut window = Window {
-        ctx: ctx.clone(),
-        app,
-        width: 1300.,
-        time: 0.,
-        nameless: vec![],
-    };
+    let mut window = open(&dir, 5);
+    let ctx = window.ctx.clone();
     let has = |said: &[String], what: &[&str]| {
         for what in what {
             assert!(said.iter().any(|said| said == what), "{what}: {said:#?}");
@@ -223,13 +478,14 @@ fn everything_has_a_name() {
         prefs.mode = ViewMode::Grid;
         prefs.free_placement = true;
     });
-    has(&window.look("free placement"), &["Button: Name"]);
+    let said = window.look("free placement");
+    has(&said, &["Button: Name, Sorted, best match first"]);
     window.app.set_view(|prefs| {
         prefs.mode = ViewMode::Details;
         prefs.free_placement = false;
     });
     window.app.run(&ctx, CommandId::ToggleExpand);
-    wait_for_files(&mut window.app);
+    wait_for_files(&mut window.app, 5);
 
     window.width = 600.;
     let said = window.look("narrow");
@@ -299,7 +555,7 @@ fn everything_has_a_name() {
     window.app.ws.tab_mut().query.show_folders = true;
 
     window.app.run(&ctx, CommandId::NewTab);
-    wait_for_files(&mut window.app);
+    wait_for_files(&mut window.app, 5);
     has(&window.look("tabs"), &["Button: Close tab, folder"]);
     let path = dir.display().to_string();
     window.app.ws.tab_mut().location_edit = Some((path, true));
@@ -310,14 +566,17 @@ fn everything_has_a_name() {
         // (the files that it is for aren't selected)
         (
             CommandId::CommandPalette,
-            "Button: Convert / Compress…, Select regular audio or video files, not pressed, off",
+            "ListBoxOption: Convert / Compress…, Select regular audio or video files, off",
         ),
         (CommandId::GoTo, "Button: Parent folder"),
         (
             CommandId::SearchTabs,
-            "Button: folder, Panel 1, ~/one/two with a long name/three with a long name/folder, pressed",
+            "ListBoxOption: folder, Panel 1, ~/one/two with a long name/three with a long name/folder, selected",
         ),
-        (CommandId::NewFromTemplate, "Button: Empty File, pressed"),
+        (
+            CommandId::NewFromTemplate,
+            "ListBoxOption: Empty File, selected",
+        ),
         (CommandId::NewFolder, "TextInput: Name"),
         (CommandId::Compress, "ComboBox: Format"),
         (CommandId::Rename, "TextInput: New name"),

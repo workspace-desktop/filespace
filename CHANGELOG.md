@@ -19,15 +19,25 @@ All notable changes to this project are documented here. The format follows
 - Screen readers say the names of all buttons, fields and lists in the window, in the options and in
   the Inspector. Most buttons are only an icon, and had none.
 - After ejecting a drive, the message that it can be removed also shows while the sidebar is hidden.
+- While the best match comes first, as the filter has text, the heading "Name" shows a magnifying glass
+  instead of the arrow for A to Z, and a click on it no longer turns the order around for later.
+  "Sort By" in the right-click menu has no arrow then, and nothing chosen while icons are placed freely.
+- "Sort by" works in a folder with free placement while a filter is on, and so do the headings with
+  Expand. Without the filter, the icons are back where they were put. Recent, Starred, the trash and
+  very large folders follow "Sort by" as well if free placement is the usual view.
+- Groups that are collapsed in the Details view no longer hide their files in the other views, which
+  have no headings to open them again.
 - Large videos play smoothly in the Inspector, such as 4K with 60 pictures per second. Options →
   Layout → "Decode videos on the graphics card" takes the work off the processor. It is off at
   first, as some drivers show broken pictures.
 - If the player crashes, the Inspector says so instead of showing a still picture.
 - Screen readers notice Filespace on current systems (with at-spi2-core 2.61 or newer, since autumn
   2026). They said nothing at all there.
+- Screen readers say which file or folder the arrow keys are at, its place among the others and
+  whether it is selected. They also say the chosen row in the command palette and other lists.
 - Two files of a `.tar` whose names become the same one when it is extracted, such as `A: x.txt` and
-  `B: x.txt`, both come out if GNU tar is there. Otherwise Filespace says that files are missing. One
-  replaced the other without a word.
+  `B: x.txt`, both come out if GNU tar is there and the drive can hold both. Otherwise Filespace says
+  that files are missing. One replaced the other without a word.
 
 ## 1 Alpha 3 (1-alpha.3) - 2026-12-31
 
