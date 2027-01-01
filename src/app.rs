@@ -2115,8 +2115,9 @@ impl FilespaceApp {
         t.selection.retain(|path| !is_gone(path));
         // (deleting one of these would also delete what the filter hides)
         let only_around = crate::query::only_around(t);
-        // (without a selection, the next Delete is for the cursor)
-        let is_next = |cur: &Path| t.selection.is_empty() && only_around.contains(cur);
+        // (once nothing that is selected is shown, the next Delete can be for the cursor)
+        let is_selected = t.visible_paths().any(|path| t.selection.contains(path));
+        let is_next = |cur: &Path| !is_selected && only_around.contains(cur);
         let Some(cur) = t.cursor.clone().filter(|cur| is_gone(cur) || is_next(cur)) else {
             return;
         };

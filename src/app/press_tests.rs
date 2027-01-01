@@ -3201,6 +3201,31 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
         let targets = next.cloned().into_iter().collect::<Vec<_>>();
         assert_eq!((tab.cursor.as_ref(), tab.targets()), (next, targets));
     }
+
+    // what else is selected isn't shown, as its folder was collapsed since
+    let [a12, other] = &["12", "other"].map(|name| a.join(name));
+    fs::create_dir_all(b).unwrap();
+    for file in [a2, a12, other, b2] {
+        fs::write(file, "").unwrap();
+    }
+    screen.app.ws.tab_mut().tree_expanded = [a.clone(), b.clone()].into();
+    screen.app.run(&ctx, CommandId::Refresh);
+    screen.shows(&[a, a2, a12, b, b2]);
+    let tab = screen.app.ws.tab_mut();
+    tab.selection = [a2.clone(), b2.clone()].into();
+    tab.cursor = Some(a2.clone());
+    tab.tree_expanded.remove(b);
+    tab.visible_dirty = true;
+    screen.frame(vec![]);
+    screen.frame(key(Key::ArrowUp, Modifiers::CTRL | Modifiers::COMMAND));
+    assert_eq!(screen.app.ws.tab().cursor.as_ref(), Some(a));
+    screen.frame(key(Key::Delete, Modifiers::NONE));
+    assert_eq!(screen.app.ws.tab().cursor.as_ref(), Some(a12));
+    screen.wait(&|app| !a2.exists() && app.ws.tab().selection.is_empty());
+    assert_eq!(screen.app.ws.tab().targets(), std::slice::from_ref(a12));
+    screen.frame(key(Key::Delete, Modifiers::NONE));
+    screen.wait(&|app| !a12.exists() && app.deleting.is_empty());
+    assert!(other.exists());
 }
 
 /// Whatever happens before the folders are read again.
