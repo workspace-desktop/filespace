@@ -190,7 +190,7 @@ impl Playback {
                 video,
                 playing: self.playing,
                 volume,
-                decoder_threads: 2,
+                graphics_card: sh.cfg.inspector_graphics_card,
                 web: web.is_some(),
                 hosts: web.unwrap_or_default().to_vec(),
             };

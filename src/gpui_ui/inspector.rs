@@ -207,6 +207,7 @@ impl Preview {
                         video: kind == MediaKind::Video,
                         playing: self.playing,
                         volume: self.volume,
+                        graphics_card: core.cfg.inspector_graphics_card,
                         ..Default::default()
                     };
                     self.player = Some(Player::start(bridge, path, options));

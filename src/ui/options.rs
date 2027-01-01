@@ -721,6 +721,15 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Layout,
+            "Decode videos on the graphics card",
+            "Less work for the processor with large videos in the Inspector. With some graphics cards, videos look wrong or don't play. Takes effect with the next video.",
+            Kind::Bool(
+                |c| c.inspector_graphics_card,
+                |c, v| c.inspector_graphics_card = v,
+            ),
+        ),
+        s(
+            Layout,
             "Format Markdown",
             "Show Markdown files in the Inspector with headings, lists and tables instead of as source text. Pictures from the web load only when you click Load.",
             Kind::Bool(|c| c.inspector_markdown, |c, v| c.inspector_markdown = v),

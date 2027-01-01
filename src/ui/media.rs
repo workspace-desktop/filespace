@@ -195,7 +195,11 @@ impl Player {
                     }
                 });
                 if let Err(error) = res {
-                    out.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
+                    let mut status = out.lock().unwrap_or_else(|e| e.into_inner());
+                    status.error = Some(error);
+                    // (or a waveform that follows it is drawn again and again)
+                    status.paused = true;
+                    drop(status);
                     crate::ui::wake::request(&ctx);
                 }
             })
@@ -573,9 +577,7 @@ impl Engine {
             ("idle", "yes"),
             ("keep-open", "yes"),
             ("audio-display", "no"),
-            // Frame threading retains full-resolution surfaces despite the smaller
-            // rendered preview. Let each frontend choose its measured memory budget.
-            ("vd-lavc-threads", &options.decoder_threads.to_string()),
+            ("vd-lavc-threads", &decoder_threads().to_string()),
             ("ytdl", "no"),
             ("load-scripts", "no"),
             ("input-default-bindings", "no"),
@@ -596,6 +598,11 @@ impl Engine {
                 ));
             }
         }
+        let hwdec = if options.graphics_card {
+            "auto-copy-safe"
+        } else {
+            "no"
+        };
         // Best-effort lean defaults: disable mpv's built-in Lua scripts (OSC, console, stats,
         // select, etc.) and cap demuxer buffers so playback uses minimal RAM and threads.
         let lean: &[(&str, &str)] = &[
@@ -608,6 +615,12 @@ impl Engine {
             ("load-select", "no"),
             ("load-positioning", "no"),
             ("load-context-menu", "no"),
+            // Only what the developers of mpv trust: they took Vulkan out again, as it showed broken
+            // pictures or crashed with some drivers. The rest stays with the processor.
+            ("hwdec", hwdec),
+            // If it is still too slow, leave out pictures before they are decoded, so that the video
+            // falls behind the sound less.
+            ("framedrop", "decoder+vo"),
             ("cache", "no"),
             ("demuxer-max-bytes", "8MiB"),
             ("demuxer-max-back-bytes", "2MiB"),
@@ -692,6 +705,12 @@ impl Engine {
     }
 }
 
+/// How many threads decode a video on the processor. Each of them keeps a picture of full size in memory: with 4K,
+/// eight take about 170 MiB more than two, and sixteen as much again. Two are too slow for 4K with 60 pictures per second.
+fn decoder_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |cores| cores.get().min(8))
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct StartOptions {
     #[serde(with = "crate::ui::preload::wire_path")]
@@ -699,10 +718,8 @@ pub struct StartOptions {
     pub video: bool,
     pub playing: bool,
     pub volume: f64,
-    /// Frontend-specific software decode budget. Zero keeps libmpv's automatic choice.
-    /// Measure both active and retained RAM: a smaller decode queue does not guarantee
-    /// lower idle memory with every renderer/allocator combination.
-    pub decoder_threads: usize,
+    /// Decode videos on the graphics card if it can.
+    pub graphics_card: bool,
     /// The user agreed to connect to the web for this. Without it, nothing the file refers
     /// to can reach the network.
     pub web: bool,
@@ -1027,7 +1044,12 @@ fn run_via_helper(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => {
-            // Fall back to in-process playback if spawning the helper fails.
+            // Fall back to in-process playback if spawning the helper fails. A driver that crashes
+            // must not take the window down.
+            let options = StartOptions {
+                graphics_card: false,
+                ..options
+            };
             return run(ctx, path, options, rx, output, stop);
         }
     };
@@ -1050,11 +1072,15 @@ fn run_via_helper(
         .take()
         .ok_or_else(|| "Could not connect to media helper".to_string())?;
 
+    let mut crash = "The player stopped unexpectedly.".to_owned();
+    if options.video && options.graphics_card {
+        crash += " If that happens again, turn off Options → Layout → \"Decode videos on the graphics card\".";
+    }
     let req = StartRequest { path, options };
-    if let Err(e) = write_json_msg(&mut stdin, &req) {
+    if write_json_msg(&mut stdin, &req).is_err() {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(format!("Could not start media helper: {e}"));
+        return Err(crash);
     }
 
     let exited = Arc::new(AtomicBool::new(false));
@@ -1172,15 +1198,13 @@ fn run_via_helper(
     if stop.load(Ordering::Acquire) {
         let _ = child.kill();
     }
-    let _ = child.wait();
+    let crashed = child.wait().is_ok_and(|status| !status.success());
     exited.store(true, Ordering::Release);
 
-    if let Some(err) = fatal
-        && !stop.load(Ordering::Acquire)
-    {
-        return Err(err);
+    match fatal.or(crashed.then_some(crash)) {
+        Some(err) if !stop.load(Ordering::Acquire) => Err(err),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn open_pcm(
@@ -1352,6 +1376,7 @@ fn run_engine(
     let mut reach = Reach::default();
     let mut pixels: Vec<u8> = Vec::new();
     while !stop.load(Ordering::Acquire) {
+        let start = Instant::now();
         for command in rx.try_iter() {
             match command {
                 Command::Pause(paused) => {
@@ -1559,7 +1584,7 @@ fn run_engine(
             let video = video_dims.map(|(w, h)| (w, h, pixels.as_slice()));
             emit(&wire, tracker_update.as_ref(), video);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10).saturating_sub(start.elapsed()));
     }
     Ok(())
 }
@@ -1704,6 +1729,31 @@ mod tests {
         );
     }
 
+    /// A driver of a graphics card can take the player down with it.
+    #[test]
+    fn a_player_that_crashes_says_so() {
+        for (graphics_card, video, hint) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            let options = StartOptions {
+                graphics_card,
+                video,
+                web: true,
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let (_tx, rx) = crossbeam_channel::unbounded();
+            let (output, stop) = (Mutex::default(), Arc::default());
+            // (the tests can't be a player, so it ends at once)
+            let error = run_via_helper(&ctx, "/x.mp4".into(), options, rx, &output, &stop);
+            let error = error.unwrap_err();
+            assert!(error.starts_with("The player stopped"), "{error}");
+            assert_eq!(error.contains("graphics card"), hint, "{error}");
+        }
+    }
+
     #[test]
     fn a_file_gets_the_web_only_for_what_was_agreed_to() {
         let dir = tempfile::tempdir().unwrap();
@@ -1751,7 +1801,7 @@ mod tests {
                 video: false,
                 playing: true,
                 volume: 0.5,
-                decoder_threads: 2,
+                graphics_card: true,
                 web: false,
                 hosts: Vec::new(),
             },
@@ -1903,6 +1953,7 @@ mod tests {
     /// Check the bounded decoder still produces frames fast enough on a chosen fixture.
     /// FILESPACE_PLAYER_TEST=/path/to/60fps.mp4 FILESPACE_MIN_VIDEO_FPS=50 cargo test --release
     /// real_video_frame_cadence -- --ignored --nocapture
+    /// With FILESPACE_PLAYER_GPU=1, on the graphics card.
     #[test]
     #[ignore]
     fn real_video_frame_cadence() {
@@ -1915,7 +1966,7 @@ mod tests {
         let options = StartOptions {
             video: true,
             playing: true,
-            decoder_threads: 4,
+            graphics_card: std::env::var_os("FILESPACE_PLAYER_GPU").is_some(),
             ..Default::default()
         };
         let player = Player::start(&ctx, path, options);
