@@ -3228,20 +3228,6 @@ fn only_what_is_left_is_next_in_the_tree() {
     let mut screen = Screen::new(dir.clone());
     let ctx = screen.ctx.clone();
 
-    // another tab deletes it
-    all_again(&mut screen);
-    let first = screen.app.ws.tab().id;
-    screen.app.run(&ctx, CommandId::NewTab);
-    assert_ne!(screen.app.ws.tab().id, first);
-    all_again(&mut screen);
-    let question = screen.ask_something(&profile);
-    assert_eq!(screen.delete(&[b]).as_ref(), Some(c));
-    screen.app.run(&ctx, CommandId::NextTab);
-    assert_eq!(screen.app.ws.tab().id, first);
-    assert_eq!(screen.delete(&[c]).as_ref(), Some(a));
-    screen.app.ops.cancel(question);
-    screen.shows(&[a]);
-
     // the folder is opened before it is deleted, and is there again later
     all_again(&mut screen);
     let question = screen.ask_something(&profile);
@@ -3287,6 +3273,20 @@ fn only_what_is_left_is_next_in_the_tree() {
     at_b(&mut screen, Key::ArrowRight);
     screen.shows(&paths.each_ref());
     assert_eq!(screen.delete(&[b2, c]).as_ref(), Some(b1));
+
+    // another tab deletes it
+    all_again(&mut screen);
+    let first = screen.app.ws.tab().id;
+    screen.app.run(&ctx, CommandId::NewTab);
+    assert_ne!(screen.app.ws.tab().id, first);
+    all_again(&mut screen);
+    let question = screen.ask_something(&profile);
+    assert_eq!(screen.delete(&[b]).as_ref(), Some(c));
+    screen.app.run(&ctx, CommandId::NextTab);
+    assert_eq!(screen.app.ws.tab().id, first);
+    assert_eq!(screen.delete(&[c]).as_ref(), Some(a));
+    screen.app.ops.cancel(question);
+    screen.shows(&[a]);
 }
 
 /// Icons that were put somewhere only flow while there is a filter, whatever is chosen meanwhile.
