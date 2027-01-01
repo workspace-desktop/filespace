@@ -130,7 +130,7 @@ a release requirement.
 - **Batch rename**: a live preview pipeline (find/replace, insert, remove, case,
   numbering, dates) with validation before anything touches the disk.
 - **Command palette** (Ctrl+Shift+P / F1): every command, with descriptions and
-  rebindable shortcuts.
+  rebindable shortcuts. Ctrl+? shows all shortcuts in a window of their own.
 - **Open With** using freedesktop `.desktop` entries. Open a terminal in the current
   folder.
 - **Source control** (egui): opt in separately to Git, Jujutsu, Breezy and Mercurial
@@ -553,6 +553,7 @@ same name. Subfolders become submenus. Hidden files and `*~` backups are ignored
 | --- | --- |
 | GoTo | Ctrl+L, Alt+D, Ctrl+P |
 | Command palette | Ctrl+Shift+P, F1 |
+| All shortcuts | Ctrl+? |
 | Filter / expand folder | Ctrl+F (or just type) / Ctrl+E |
 | Inspector | Space |
 | New tab / close / reopen | Ctrl+T / Ctrl+W / Ctrl+Shift+T |

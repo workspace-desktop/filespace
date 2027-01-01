@@ -820,6 +820,8 @@ fn bucket_for(phys: f32) -> u32 {
 pub enum OwnIcon {
     Folder(Colors),
     File(FileIcon),
+    /// The one that the desktop shows for Filespace.
+    App,
 }
 
 impl OwnIcon {
@@ -827,6 +829,7 @@ impl OwnIcon {
         match self {
             Self::Folder(colors) => render_svg(folder_icon::svg(colors).as_bytes(), px),
             Self::File(icon) => render_svg(icon.svg().as_bytes(), px),
+            Self::App => render_svg(include_bytes!("../../packaging/filespace.svg"), px),
         }
     }
 }

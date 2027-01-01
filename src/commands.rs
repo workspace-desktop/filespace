@@ -3,6 +3,7 @@
 //! panel/tab; `Action`s carry payloads and are emitted by UI code.
 
 use crate::workspace::{Destination, PanelId, TabId};
+use egui::Key;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -155,6 +156,7 @@ commands! {
     Undo => ("Edit", "Undo", "Undo the last file operation (rename, move, trash)", ["Ctrl+Z"]),
     // Tools
     CommandPalette => ("Tools", "Command Palette", "Search and run any command", ["Ctrl+Shift+P", "F1"]),
+    KeyboardShortcuts => ("Tools", "Keyboard Shortcuts", "Show which keys there are, and what they do", ["Ctrl+?"]),
     OpenTerminal => ("Tools", "Open Terminal Here", "Open a terminal in the current folder", ["Ctrl+Alt+T", "F4"]),
     OpenScriptsFolder => ("Tools", "Open Scripts Folder", "Open the folder for your own scripts (shown under Scripts ▸ in the item menu; Nautilus scripts work too)", []),
     RestoreFromTrash => ("Edit", "Restore From Trash", "Put trashed items back where they came from", []),
@@ -166,7 +168,7 @@ commands! {
     AddBookmark => ("Tools", "Bookmark Folder", "Add the current folder (or selected folder) to Quick Access", ["Ctrl+Shift+B"]),
     Options => ("Tools", "Options", "Open searchable options", ["Ctrl+Comma"]),
     ToggleTheme => ("Tools", "Toggle Light/Dark", "Switch between light and dark color schemes", []),
-    About => ("Tools", "About Filespace", "Version, tips and the most useful shortcuts", []),
+    About => ("Tools", "About Filespace", "The version, where to read and ask more, and the license", []),
     Quit => ("Tools", "Quit", "Quit Filespace", ["Ctrl+Q"]),
 }
 
@@ -354,6 +356,13 @@ pub struct Chord {
     pub key: String,
 }
 
+/// What a recorded key is called, for one that was written in another way, such as by hand.
+fn usual_name(key: &str) -> String {
+    let is_it = |other: &&Key| other.name().eq_ignore_ascii_case(key);
+    let known = Key::from_name(key).or_else(|| Key::ALL.iter().find(is_it).copied());
+    known.map_or_else(|| key.to_string(), crate::ui::options::key_name)
+}
+
 impl Chord {
     pub fn parse(s: &str) -> Option<Chord> {
         let mut c = Chord {
@@ -367,7 +376,10 @@ impl Chord {
                 "ctrl" | "control" => c.ctrl = true,
                 "shift" => c.shift = true,
                 "alt" => c.alt = true,
-                _ => c.key = part.to_string(),
+                "esc" => c.key = "Escape".into(),
+                "return" => c.key = "Enter".into(),
+                "del" => c.key = "Delete".into(),
+                _ => c.key = usual_name(part),
             }
         }
         if s.ends_with("++") || s == "+" {
@@ -377,9 +389,10 @@ impl Chord {
         if c.key.is_empty() { None } else { Some(c) }
     }
 
-    /// Keys that need Shift on some keyboards only: "+" is Shift+= on US ones. With and without it, they are the same.
+    /// Keys that need Shift on some keyboards only, or where that goes without saying: "+" is Shift+= on US ones, and "?"
+    /// has Shift on most. With and without it, they are the same.
     pub fn ignores_shift(&self) -> bool {
-        let keys = ["Plus", "Equals", "Minus", "=", "-", "−"];
+        let keys = ["Plus", "Equals", "Minus", "=", "-", "−", "?"];
         keys.iter().any(|key| self.key.eq_ignore_ascii_case(key))
     }
 
@@ -564,5 +577,44 @@ mod tests {
             let [with, without] = ["Shift+", ""].map(|shift| format!("Ctrl+{shift}{key}"));
             assert_eq!(Chord::parse(&with), Chord::parse(&without), "{key}");
         }
+    }
+
+    #[test]
+    fn a_key_is_the_same_however_it_is_written() {
+        let key = |written: &str| Chord::parse(written).unwrap().key;
+        for &k in Key::ALL {
+            let name = crate::ui::options::key_name(k);
+            assert_eq!(key(&name), name);
+            assert_eq!(key(k.name()), name);
+            assert_eq!(key(&k.name().to_lowercase()), name);
+            if k != Key::Plus {
+                assert_eq!(key(k.symbol_or_name()), name);
+            }
+        }
+        for (written, name) in [
+            ("esc", "Escape"),
+            ("Return", "Enter"),
+            ("DEL", "Delete"),
+            ("-", "Minus"),
+            ("Mouse4", "Mouse4"),
+        ] {
+            assert_eq!(key(written), name);
+        }
+        // so a command has the key for itself
+        let mut k = Keymap::default();
+        k.overrides.insert(CommandId::GoHome, vec!["ctrl+f".into()]);
+        assert!(k.working_keys(CommandId::Filter).is_empty());
+        assert_eq!(k.conflicts(CommandId::GoHome).len(), 1);
+    }
+
+    #[test]
+    fn a_question_mark_from_an_older_version_is_the_same_key() {
+        let mut k = Keymap::default();
+        let old = "Ctrl+Shift+Questionmark";
+        k.overrides.insert(CommandId::NewTab, vec![old.into()]);
+        let keys = CommandId::KeyboardShortcuts;
+        assert_eq!(k.conflicts(CommandId::NewTab), [("Ctrl+?".into(), keys)]);
+        assert!(k.working_keys(keys).is_empty());
+        assert_eq!(k.working_keys(CommandId::NewTab), [old]);
     }
 }

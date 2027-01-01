@@ -1031,12 +1031,7 @@ fn keys_are_for_the_dialog_in_front() {
         repeat: false,
         modifiers: Default::default(),
     };
-    let message = || {
-        Some(Popup::Dialog(Dialog::Message {
-            title: "Done".into(),
-            message: String::new(),
-        }))
-    };
+    let message = || Some(Popup::Dialog(Dialog::About { copied: false }));
     let open = |app: &mut FilespaceApp| {
         app.popup = message();
         frame(app, None);
@@ -1453,6 +1448,18 @@ fn keys_are_for_the_dialog_in_front() {
     }
     passes.set(1);
 
+    // (the keys only reach "Cancel" in this one)
+    let ask = |app: &mut FilespaceApp| {
+        app.popup = Some(Popup::Dialog(Dialog::Confirm {
+            title: "Done".into(),
+            message: String::new(),
+            then: Action::Run(CommandId::SelectNone),
+            enter: false,
+        }));
+        frame(app, None);
+        assert!(frame(app, None).is_empty());
+    };
+
     // Tab on the only button of a dialog lets go of it and looks for another widget, also after the
     // dialog. (In the second pass that is the button again.)
     for most in [1, 2] {
@@ -1464,7 +1471,7 @@ fn keys_are_for_the_dialog_in_front() {
         });
         frame(&mut app, None);
         frame(&mut app, text("ne"));
-        open(&mut app);
+        ask(&mut app);
         for has_it in [true, most == 2] {
             frame(&mut app, None);
             frame(&mut app, Some(press(Key::Tab)));
@@ -1497,7 +1504,7 @@ fn keys_are_for_the_dialog_in_front() {
         });
         frame(&mut app, None);
         frame(&mut app, text("ne"));
-        open(&mut app);
+        ask(&mut app);
         frame(&mut app, None);
         frame(&mut app, Some(press(Key::Tab)));
         let button = ctx.memory(|m| m.focused()).unwrap();

@@ -16,6 +16,8 @@ struct Screen {
     grabs: Vec<ViewportCommand>,
     /// Something asks for one more pass in each frame, such as a new layout.
     again: bool,
+    /// What a job asks about from this pass of the next frame on.
+    asked: Option<(usize, OpRequest)>,
     size: egui::Vec2,
 }
 
@@ -63,6 +65,7 @@ impl Screen {
             step: 0.3,
             grabs: vec![],
             again: false,
+            asked: None,
             size: SIZE,
         }
     }
@@ -78,7 +81,15 @@ impl Screen {
         };
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
         let mut frame = eframe::Frame::_new_kittest();
+        let mut pass = 0;
         let mut output = self.ctx.run_ui(input, |ui| {
+            if let Some((_, request)) = self.asked.take_if(|(at, _)| *at == pass) {
+                self.app.ops.submit(request);
+                while !self.app.is_asking() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            pass += 1;
             eframe::App::ui(&mut self.app, ui, &mut frame);
             if self.again {
                 ui.ctx().request_discard("a new layout");
@@ -429,10 +440,7 @@ fn only_the_file_that_was_selected_is_deleted() {
     screen.shows(&[&two, &three]);
 
     // and one that was there gets every key
-    screen.app.popup = Some(Popup::Dialog(Dialog::Message {
-        title: "Done".into(),
-        message: String::new(),
-    }));
+    screen.app.popup = Some(Popup::Dialog(Dialog::About { copied: false }));
     screen.frame(vec![]);
     screen.frame(vec![]);
     screen.take(&[&down[..], &enter].concat(), 0);
@@ -586,6 +594,220 @@ fn a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(screen.app.ops.jobs().is_empty());
     assert!(selected.exists());
+}
+
+/// Someone can choose a letter as a key, also for what can be done while a field has the keyboard.
+#[test]
+fn a_letter_that_is_a_key_is_not_typed() {
+    let Some(profile) = own_profile("a_letter_that_is_a_key_is_not_typed") else {
+        return;
+    };
+    let mut screen = Screen::new(profile.join("files"));
+    let keys = &mut screen.app.cfg.keymap.overrides;
+    keys.insert(CommandId::KeyboardShortcuts, vec!["?".into()]);
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::Filter);
+    screen.frame(vec![]);
+    screen.frame(vec![]);
+    let letter = |k, text: &str| {
+        let [press, release] = <[Event; 2]>::try_from(key(k, Modifiers::NONE)).unwrap();
+        vec![press, Event::Text(text.into()), release]
+    };
+    screen.frame(letter(Key::A, "a"));
+    assert!(screen.app.popup.is_none());
+    screen.frame(letter(Key::Questionmark, "?"));
+    screen.frame(vec![]);
+    assert!(screen.app.popup.take().is_some());
+    assert_eq!(screen.app.ws.tab().query.text, "a");
+
+    // nor is anything pasted with one that has another meaning
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let [press, release] = <[Event; 2]>::try_from(key(Key::V, ctrl)).unwrap();
+    let paste = vec![press, Event::Paste("b".into()), release];
+    for (key, text) in [("?", "ab"), ("Ctrl+V", "ab")] {
+        let keys = &mut screen.app.cfg.keymap.overrides;
+        keys.insert(CommandId::KeyboardShortcuts, vec![key.into()]);
+        screen.app.bindings = screen.app.cfg.keymap.bindings();
+        screen.app.run(&ctx, CommandId::Filter);
+        (0..3).for_each(|_| drop(screen.frame(vec![])));
+        screen.frame(paste.clone());
+        screen.frame(vec![]);
+        assert_eq!(screen.app.ws.tab().query.text, text, "{key}");
+        assert_eq!(screen.app.popup.is_some(), key == "Ctrl+V");
+    }
+}
+
+/// What is behind the window can be nearer than the next shortcut, and can't have the keyboard.
+#[test]
+fn the_arrow_keys_stay_in_the_list_of_shortcuts() {
+    let Some(profile) = own_profile("the_arrow_keys_stay_in_the_list_of_shortcuts") else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    for n in 100..200 {
+        fs::write(dir.join(format!("{n}.txt")), "").unwrap();
+    }
+    let mut screen = Screen::new(dir);
+    screen.size = vec2(800.0, 480.0);
+    (0..10).for_each(|_| drop(screen.frame(vec![])));
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::KeyboardShortcuts);
+    let mut press = |key| {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        screen.frame(vec![event(true)]);
+        screen.frame(vec![event(false)]);
+        (0..3).for_each(|_| drop(screen.frame(vec![])));
+        let at = screen.ctx.memory(|m| m.focused()).unwrap();
+        screen.ctx.read_response(at).unwrap()
+    };
+    let field = press(Key::Home).id;
+    let (mut row, mut ways) = (press(Key::Tab), vec![]);
+    for way in [
+        Key::ArrowDown,
+        Key::ArrowRight,
+        Key::ArrowUp,
+        Key::ArrowLeft,
+    ] {
+        let mut steps = 0;
+        loop {
+            let next = press(way);
+            if next.id == row.id || next.id == field {
+                break;
+            }
+            let same_column = next.rect.left() == row.rect.left();
+            let is_up_or_down = matches!(way, Key::ArrowUp | Key::ArrowDown);
+            assert_eq!(same_column, is_up_or_down, "{way:?}: {row:?} {next:?}");
+            (row, steps) = (next, steps + 1);
+        }
+        ways.push(steps);
+    }
+    // (up from the first one leads to the field, and nothing is beside that)
+    assert!(ways[0] > 15 && ways[2] > 15, "{ways:?}");
+    assert_eq!((ways[1], ways[3]), (1, 0));
+    assert_eq!(screen.ctx.memory(|m| m.focused()), Some(field));
+}
+
+/// As if each had its own frame. And nothing that comes after the window is for the files.
+#[test]
+fn quick_keys_work_one_after_the_other_in_the_list_of_shortcuts() {
+    let Some(profile) = own_profile("quick_keys_work_one_after_the_other_in_the_list_of_shortcuts")
+    else {
+        return;
+    };
+    let dir = profile.join("files");
+    let file = &dir.join("file");
+    fs::create_dir(&dir).unwrap();
+    fs::write(file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    screen.step = 0.01;
+    screen.shows(&[file]);
+    screen.app.ws.tab_mut().selection = [file.clone()].into();
+    let [tab, enter, delete, escape, up, down, page] = [
+        Key::Tab,
+        Key::Enter,
+        Key::Delete,
+        Key::Escape,
+        Key::ArrowUp,
+        Key::ArrowDown,
+        Key::PageDown,
+    ]
+    .map(|k| key(k, Modifiers::NONE));
+    let held = [&down[..1], &down].concat();
+    let typed = vec![Event::Text("copy as path".into())];
+    for (pressed, command) in [
+        (&[&tab, &enter][..], Some(CommandId::GoBack)),
+        (&[&tab, &down, &enter], Some(CommandId::GoForward)),
+        (&[&tab, &down, &down, &enter], Some(CommandId::GoUp)),
+        (
+            &[&tab, &down, &down, &up, &enter],
+            Some(CommandId::GoForward),
+        ),
+        (&[&tab, &held, &enter], Some(CommandId::GoUp)),
+        (&[&tab, &down, &enter, &down], Some(CommandId::GoForward)),
+        // (the field is above the first one, and there these scroll)
+        (&[&tab, &up, &down, &tab, &enter], Some(CommandId::GoBack)),
+        (&[&tab, &up, &up, &tab, &enter], Some(CommandId::GoBack)),
+        (&[&page, &tab, &down, &enter], Some(CommandId::GoForward)),
+        (&[&typed, &tab, &enter], Some(CommandId::CopyPath)),
+        (&[&tab, &enter, &delete], Some(CommandId::GoBack)),
+        (&[&escape, &delete], None),
+    ] {
+        for at_once in [true, false] {
+            let ctx = screen.ctx.clone();
+            screen.app.run(&ctx, CommandId::KeyboardShortcuts);
+            (0..3).for_each(|_| drop(screen.frame(vec![])));
+            let mut keys = match at_once {
+                true => vec![pressed.iter().copied().flatten().cloned().collect()],
+                false => pressed.iter().map(|k| k.to_vec()).collect::<Vec<_>>(),
+            }
+            .into_iter();
+            let is_open = |screen: &Screen| {
+                let popup = &screen.app.popup;
+                matches!(popup, Some(Popup::Dialog(Dialog::Shortcuts(_))))
+            };
+            for _ in 0..10 {
+                if is_open(&screen) {
+                    screen.frame(keys.next().unwrap_or_default());
+                }
+            }
+            let what = format!("{pressed:?} {at_once}");
+            match screen.app.popup.take() {
+                Some(Popup::Options(options)) => assert_eq!(options.reveal, command, "{what}"),
+                None => assert_eq!(command, None, "{what}"),
+                _ => panic!("still open: {what}"),
+            }
+            screen.frame(vec![]);
+            assert!(screen.app.ops.jobs().is_empty() && file.exists(), "{what}");
+        }
+    }
+}
+
+/// Another one is there by then, and the files behind the window have nothing to do with it.
+#[test]
+fn a_late_click_in_the_list_of_shortcuts_does_nothing() {
+    let Some(profile) = own_profile("a_late_click_in_the_list_of_shortcuts_does_nothing") else {
+        return;
+    };
+    let dir = profile.join("files");
+    let file = &dir.join("file");
+    fs::create_dir(&dir).unwrap();
+    fs::write(file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    screen.shows(&[file]);
+    screen.app.ws.tab_mut().selection = [file.clone()].into();
+    screen.app.ws.tab_mut().cursor = Some(file.clone());
+    let [typed, more] = ["copy", " as"].map(|t| vec![Event::Text(t.into())]);
+    let page = key(Key::PageDown, Modifiers::NONE);
+    for (before, late, on, opens) in [
+        (&typed, &more, CommandId::Copy, None),
+        (&vec![], &page, CommandId::GoBack, None),
+        // (the list is still scrolled, but what was found can be seen at once)
+        (&typed, &vec![], CommandId::Copy, Some(CommandId::Copy)),
+    ] {
+        let ctx = screen.ctx.clone();
+        screen.app.run(&ctx, CommandId::KeyboardShortcuts);
+        (0..3).for_each(|_| drop(screen.frame(vec![])));
+        let texts = screen.frame(before.clone());
+        let (_, at) = texts.iter().rfind(|(text, _)| text == on.label()).unwrap();
+        screen.frame([late.clone(), click(*at).concat()].concat());
+        (0..3).for_each(|_| drop(screen.frame(vec![])));
+        let opened = match screen.app.popup.take() {
+            Some(Popup::Options(options)) => options.reveal,
+            Some(Popup::Dialog(Dialog::Shortcuts(_))) => None,
+            _ => panic!("closed: {late:?}"),
+        };
+        assert_eq!(opened, opens, "{late:?}");
+        let tab = screen.app.ws.tab();
+        assert!(tab.selection.contains(file) && tab.cursor.as_ref() == Some(file));
+        screen.frame(vec![]);
+    }
 }
 
 /// The button that jumps to the bottom is still there then, but it does nothing any more.
@@ -1091,18 +1313,21 @@ fn the_question_of_a_job_is_not_answered_unseen() {
         jobs.iter()
             .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
     };
-    let asks = |screen: &Screen, expected| {
+    let asks = |screen: &Screen, expected: bool| {
         let start = Instant::now();
-        while asks_now(screen) != expected {
+        // (without a question, the files have to be there before they are written again)
+        let is_done = || screen.app.ops.jobs().iter().all(|j| j.state.is_finished());
+        while asks_now(screen) != expected || !expected && !is_done() {
             assert!(start.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(5));
         }
     };
+    let copy = || OpRequest::Copy {
+        sources: vec![from.join("1.txt")],
+        dest_dir: dir.clone(),
+    };
     let ask = |screen: &mut Screen| {
-        let id = screen.app.ops.submit(OpRequest::Copy {
-            sources: vec![from.join("1.txt")],
-            dest_dir: dir.clone(),
-        });
+        let id = screen.app.ops.submit(copy());
         asks(screen, true);
         id
     };
@@ -1121,28 +1346,61 @@ fn the_question_of_a_job_is_not_answered_unseen() {
     let keys = [Key::ArrowDown, Key::ArrowUp].map(|k| key(k, Modifiers::NONE));
     let more = [Key::Tab, Key::Space, Key::Enter].map(|k| key(k, Modifiers::NONE));
     screen.app.cfg.breadcrumb_popup = true;
-    for (over_goto, by) in [
-        (false, &overwrite),
-        (false, &more),
-        (true, &overwrite),
-        (true, &more),
-    ] {
-        if over_goto {
-            screen.app.run(&screen.ctx.clone(), CommandId::GoTo);
+    let lists = [CommandId::GoTo, CommandId::KeyboardShortcuts].map(Some);
+    let over = [None].into_iter().chain(lists);
+    for (over, by) in over.flat_map(|over| [(over, &overwrite), (over, &more)]) {
+        if let Some(list) = over {
+            screen.app.run(&screen.ctx.clone(), list);
         }
         for _ in 0..3 {
             screen.frame(vec![]);
         }
-        assert_eq!(screen.app.popup.is_some(), over_goto);
+        assert_eq!(screen.app.popup.is_some(), over.is_some());
         ask(&mut screen);
         screen.take(&[&keys, &by[..]].concat(), 0);
         std::thread::sleep(Duration::from_millis(100));
-        assert!(asks_now(&screen), "answered: {over_goto}, {by:?}");
+        assert!(asks_now(&screen), "answered: {over:?}, {by:?}");
+        // (Enter was for the list, where it has opened the options, and they are over the question)
+        if let Some(Popup::Options(_)) = screen.app.popup {
+            screen.app.popup = None;
+            screen.frame(vec![]);
+        }
         // now it has been on the screen
         screen.frame(vec![]);
         screen.take(&overwrite, 0);
         asks(&screen, false);
         screen.app.popup = None;
+    }
+
+    // In the list of shortcuts, the keyboard can be at one of them, or Tab leads there, and then on to the buttons of the
+    // question. It is there before the first key, or comes between two of them.
+    let [tab, _, enter] = &more;
+    let starts = [
+        (CommandId::GoTo, 0),
+        (CommandId::KeyboardShortcuts, 0),
+        (CommandId::KeyboardShortcuts, 1),
+        (CommandId::KeyboardShortcuts, 2),
+    ];
+    for (start, at) in starts
+        .into_iter()
+        .flat_map(|s| (0..10).map(move |at| (s, at)))
+    {
+        screen.app.run(&screen.ctx.clone(), start.0);
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        for keys in [tab.clone(), vec![]].into_iter().take(start.1) {
+            screen.frame(keys);
+        }
+        screen.asked = Some((at, copy()));
+        screen.frame([vec![tab.clone(); 6].concat(), enter.clone()].concat());
+        assert!(screen.asked.is_none(), "not asked: {start:?}, {at}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(asks_now(&screen), "answered: {start:?}, {at}");
+        screen.app.popup = None;
+        (0..2).for_each(|_| drop(screen.frame(vec![])));
+        screen.take(&overwrite, 0);
+        asks(&screen, false);
     }
 
     // The next question comes right after an answer. What was pressed for this one isn't an answer to that.
@@ -3736,4 +3994,21 @@ fn expanding_a_filtered_tree_sorts_it_at_once() {
         .rev()
         .collect();
     assert_eq!(now[..2], both);
+}
+
+/// "?" has Shift on most keyboards, but not on all.
+#[test]
+fn a_question_mark_shows_the_shortcuts() {
+    let Some(profile) = own_profile("a_question_mark_shows_the_shortcuts") else {
+        return;
+    };
+    let mut screen = Screen::new(profile);
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    for modifiers in [ctrl | Modifiers::SHIFT, ctrl] {
+        screen.frame(vec![]);
+        screen.frame(key(Key::Questionmark, modifiers));
+        let popup = screen.app.popup.take();
+        let is_shown = matches!(popup, Some(Popup::Dialog(Dialog::Shortcuts(_))));
+        assert!(is_shown, "{modifiers:?}");
+    }
 }

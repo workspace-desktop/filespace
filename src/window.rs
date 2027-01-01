@@ -64,6 +64,7 @@ pub fn run(
         app,
         modifiers: ModifiersState::empty(),
         held: Held::default(),
+        names: Names::default(),
     })?;
     match LAST_ERROR.0.lock().unwrap().take() {
         Some(error) => Err(eframe::Error::AppCreation(error.into())),
@@ -263,20 +264,50 @@ impl Held {
     }
 }
 
+/// What the keys that are down were called when they were pressed. They repeat, and are let go, under that name.
+///
+/// If Shift is let go before it, "?" goes on and ends as "/". For egui, that would be another key, "?" would be held from
+/// then on, and the next one a repeat. egui itself can't pair them: it has one place for "2" and "2" on the keypad, and
+/// none for the "/" of Brazilian keyboards.
+#[derive(Default)]
+struct Names(HashMap<PhysicalKey, WinitKey>);
+
+impl Names {
+    fn pair(&mut self, key: PhysicalKey, name: &mut WinitKey, pressed: bool, repeat: bool) {
+        match (pressed, repeat) {
+            (true, false) => {
+                self.0.insert(key, name.clone());
+            }
+            (true, true) => {
+                if let Some(before) = self.0.get(&key) {
+                    name.clone_from(before);
+                }
+            }
+            (false, _) => {
+                if let Some(before) = self.0.remove(&key) {
+                    *name = before;
+                }
+            }
+        }
+    }
+}
+
 struct Window<'a> {
     app: eframe::EframeWinitApplication<'a>,
     modifiers: ModifiersState,
     held: Held,
+    names: Names,
 }
 
 impl ApplicationHandler<UserEvent> for Window<'_> {
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        match &event {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, mut event: WindowEvent) {
+        match &mut event {
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Focused(true) => self.held.is_new = event_loop.is_x11(),
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
                 self.held = Held::default();
+                self.names = Names::default();
             }
             WindowEvent::KeyboardInput {
                 device_id,
@@ -285,10 +316,12 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
             } => {
                 let down = pressed.state.is_pressed();
                 let (key, repeat) = (pressed.physical_key, pressed.repeat);
-                if self.held.holds(key, down, repeat, *is_synthetic) && !is_synthetic {
+                let is_synthetic = *is_synthetic;
+                if self.held.holds(key, down, repeat, is_synthetic) && !is_synthetic {
                     // Wayland doesn't report it at all until it is let go.
                     return;
                 }
+                self.names.pair(key, &mut pressed.logical_key, down, repeat);
                 if down
                     && !is_synthetic
                     && let Some(stand_in) =
@@ -400,6 +433,37 @@ mod tests {
         assert_eq!(points(hd, 2, (1080, 1920)), Some((540.0, 960.0)));
         assert_eq!(points(hd, 0, hd), Some((1920.0, 1080.0))); // no scale told
         assert_eq!(points(hd, 2, (0, 0)), None);
+    }
+
+    /// If Shift is let go first, the key for "?" goes on as "/".
+    #[test]
+    fn a_key_keeps_its_name_until_it_is_let_go() {
+        let (pressed, held, let_go) = ((true, false), (true, true), (false, false));
+        let mut names = Names::default();
+        let mut is_called = |code, name: &str, (pressed, repeat), expected: &str| {
+            let mut name = WinitKey::Character(name.into());
+            names.pair(PhysicalKey::Code(code), &mut name, pressed, repeat);
+            assert_eq!(name, WinitKey::Character(expected.into()));
+        };
+        // (the second one is on Brazilian keyboards)
+        for slash in [KeyCode::Slash, KeyCode::IntlRo] {
+            is_called(slash, "?", pressed, "?");
+            is_called(slash, "?", held, "?");
+            is_called(slash, "/", held, "?");
+            is_called(slash, "/", let_go, "?");
+            is_called(slash, "/", pressed, "/");
+            is_called(slash, "?", let_go, "/");
+        }
+        // two keys that are the same one for egui
+        is_called(KeyCode::Numpad2, "down", pressed, "down");
+        is_called(KeyCode::Digit2, "2", pressed, "2");
+        is_called(KeyCode::Digit2, "@", let_go, "2");
+        is_called(KeyCode::Numpad2, "2", let_go, "down");
+        // that it was let go can get lost
+        is_called(KeyCode::Slash, "?", pressed, "?");
+        is_called(KeyCode::Slash, "/", pressed, "/");
+        is_called(KeyCode::Slash, "/", let_go, "/");
+        is_called(KeyCode::Slash, "?", let_go, "?");
     }
 
     #[test]

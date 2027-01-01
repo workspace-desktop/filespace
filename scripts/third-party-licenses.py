@@ -281,10 +281,11 @@ def main():
 
     print(
         textwrap.fill(
-            "Filespace is available under the GNU General Public License, version 3. It contains the"
-            " following software of others, each under the license below its name. NAME VERSION is a Rust crate, and its source"
-            " code is available at https://crates.io/crates/NAME/VERSION. The ones with our changes are in"
-            " the folder vendor of https://github.com/workspace-desktop/filespace.",
+            "Filespace, Copyright 2026 Silas Vogt, is available under the GNU General Public License,"
+            " version 3. It contains the following software of others, each under the license below its"
+            " name. NAME VERSION is a Rust crate, and its source code is available at"
+            " https://crates.io/crates/NAME/VERSION. The ones with our changes are in the folder vendor of"
+            " https://github.com/workspace-desktop/filespace.",
             100,
         )
     )

@@ -16,8 +16,9 @@ use crate::ui::goto::{display_path, fmt_size};
 use crate::ui::menu;
 use crate::ui::palette::{self, row_colors};
 use crate::ui::tips::{Tip, name_all};
-use crate::ui::{Popup, Shared, Theme, icons, theme};
+use crate::ui::{Popup, Shared, Theme, about, icons, shortcuts, theme};
 use crate::workspace::{Destination, Workspace};
+use egui::text::LayoutJob;
 use egui::{Id, Key, RichText, vec2};
 use egui_phosphor::regular as ph;
 use parking_lot::Mutex;
@@ -58,7 +59,9 @@ pub enum Dialog {
     },
     /// Properties of one or more items: name, location, type/mime, size (+ recursive stats for
     /// folders), counts, dates, permissions (rwx grid, editable via chmod), owner/group, link target.
-    Properties { paths: Vec<PathBuf> },
+    Properties {
+        paths: Vec<PathBuf>,
+    },
     /// Choose an application for the given files (apps_for_mime + "show all").
     OpenWith {
         paths: Vec<PathBuf>,
@@ -72,11 +75,18 @@ pub enum Dialog {
         just_opened: bool,
     },
     /// Pick / delete saved layouts.
-    Layouts { selected: usize },
+    Layouts {
+        selected: usize,
+    },
     /// Pick a template to instantiate (palette "New Document").
-    NewDocument { dir: PathBuf },
-    /// Plain message with OK.
-    Message { title: String, message: String },
+    NewDocument {
+        dir: PathBuf,
+    },
+    About {
+        copied: bool,
+    },
+    /// All keys, and what they do.
+    Shortcuts(shortcuts::State),
     /// Create an archive of `sources` in `dir`: name (without extension) and format.
     Compress {
         sources: Vec<PathBuf>,
@@ -138,7 +148,8 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
         } => search_tabs(ctx, sh, ws, text, selected, just_opened),
         Dialog::Layouts { selected } => layouts(ctx, sh, selected),
         Dialog::NewDocument { dir } => new_document(ctx, sh, dir),
-        Dialog::Message { title, message } => message_box(ctx, sh, title, message),
+        Dialog::About { copied } => about::show(ctx, sh, copied),
+        Dialog::Shortcuts(state) => shortcuts::show(ctx, state, sh),
         Dialog::Compress {
             sources,
             dir,
@@ -147,6 +158,37 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
             just_opened,
         } => compress(ctx, sh, sources, dir, name, format, just_opened),
     }
+}
+
+/// A text whose lines are about as long as each other, so that no single word is left for the last one.
+pub(super) fn even_text(
+    ui: &egui::Ui,
+    text: &str,
+    style: egui::TextStyle,
+    color: egui::Color32,
+) -> Arc<egui::Galley> {
+    // (a no-break space)
+    let text = match text.rsplit_once(' ') {
+        Some((before, last)) => format!("{before}\u{a0}{last}"),
+        None => text.to_owned(),
+    };
+    let font = style.resolve(ui.style());
+    let halign = ui.layout().horizontal_placement();
+    let lay_out = |width: f32| {
+        let mut job = LayoutJob::simple(text.clone(), font.clone(), color, width);
+        job.halign = halign;
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    let (mut narrow, mut wide) = (0.0, ui.available_width());
+    let rows = lay_out(wide).rows.len();
+    while rows > 1 && wide - narrow > 4.0 {
+        let middle = (narrow + wide) / 2.0;
+        match lay_out(middle).rows.len() == rows {
+            true => wide = middle,
+            false => narrow = middle,
+        }
+    }
+    lay_out(wide)
 }
 
 pub(super) fn title_row(
@@ -181,7 +223,7 @@ pub(super) fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(size, layout, add);
 }
 
-// ------------------------------------------------------------------ Confirm / Message
+// ------------------------------------------------------------------ Confirm
 
 fn is_destructive(title: &str, then: &Action) -> bool {
     matches!(then, Action::DeletePaths(_) | Action::TrashPaths(_))
@@ -389,31 +431,6 @@ fn run_or_open(
         }
         None => !cancel && !outside,
     }
-}
-
-fn message_box(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str) -> bool {
-    let theme = sh.theme.clone();
-    if !palette::take_key(ctx, Key::Enter).is_empty()
-        || !palette::take_key(ctx, Key::Escape).is_empty()
-    {
-        return false;
-    }
-    let mut close = false;
-    let (_, outside) =
-        palette::dialog_shell(ctx, Id::new("filespace_message"), &theme, 420.0, |ui| {
-            title_row(ui, &theme, ph::INFO, title, theme.accent);
-            ui.label(RichText::new(message).color(theme.text));
-            ui.add_space(14.0);
-            button_row(ui, |ui| {
-                if ui
-                    .add(accent_button("OK", theme.accent, theme.on_accent))
-                    .clicked()
-                {
-                    close = true;
-                }
-            });
-        });
-    !(close || outside)
 }
 
 // ------------------------------------------------------------------ Prompt

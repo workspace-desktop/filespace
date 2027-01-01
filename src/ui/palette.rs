@@ -85,6 +85,49 @@ pub fn answered(button: &egui::Response) -> bool {
     button.clicked() && !again && !button.ctx.input(|i| i.events.iter().any(held))
 }
 
+/// Scrolls to this when the keyboard comes here. (If an arrow key led here, egui takes it for having been here before, so
+/// `gained_focus` alone isn't enough.)
+pub fn follow_keyboard(row: &egui::Response) {
+    if row.has_focus() {
+        let last = Id::new("the last one that had the keyboard");
+        let before = row.ctx.data_mut(|d| {
+            let last = d.get_temp_mut_or(last, Id::NULL);
+            std::mem::replace(last, row.id)
+        });
+        if row.gained_focus() || before != row.id {
+            row.scroll_to_me(None);
+        }
+    }
+}
+
+/// How high a list in a dialog can be, so that all of the dialog stays in the window. What is around the list depends on
+/// the font. It was measured in the pass before.
+pub struct ListRoom {
+    around: Id,
+    pub height: f32,
+}
+
+impl ListRoom {
+    pub fn new(ctx: &egui::Context, dialog: Id) -> Self {
+        let around = dialog.with("around the list");
+        let taken = ctx.data(|d| d.get_temp(around)).unwrap_or(150.0);
+        // (the edge of the dialog, and some of what is behind it)
+        let height = (ctx.content_rect().height() - 80.0 - taken).max(80.0);
+        Self { around, height }
+    }
+
+    /// At the end: `ui` has all of the dialog in it, and the list is this high.
+    pub fn measure(self, ui: &Ui, list: f32) {
+        let taken = ui.min_rect().height() - list;
+        let before = ui.data(|d| d.get_temp::<f32>(self.around));
+        // (the layout rounds, so it can differ by less from one pass to the next)
+        if before.is_none_or(|before| (before - taken).abs() > 0.1) {
+            ui.data_mut(|d| d.insert_temp(self.around, taken));
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// Frame used by every popup.
 pub fn popup_frame(theme: &Theme) -> egui::Frame {
     egui::Frame::new()
@@ -504,6 +547,15 @@ pub fn chip(ui: &mut Ui, theme: &Theme, text: &str) -> Response {
             ui.label(egui::RichText::new(text).small().color(theme.text_dim))
         })
         .response
+}
+
+/// How wide [`paint_chip`] makes this.
+pub fn chip_width(ui: &Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap(text.into(), font, Color32::WHITE);
+    text.size().x + 8.0
 }
 
 /// Paint a key chip right-aligned at `right` (x), vertically centered at `cy`. Returns its left x.
@@ -1019,16 +1071,17 @@ pub(super) mod smoke {
         pub(in crate::ui) ctx: egui::Context,
         /// The name of the row that screen readers were told about, if `ctx` has accessibility on.
         pub(in crate::ui) said: Option<String>,
-        cfg: Config,
+        pub(in crate::ui) cfg: Config,
         pub(in crate::ui) user: UserData,
         theme: Theme,
         dirs: DirService,
         clip: FileClipboard,
         assets: AssetCache,
-        actions: Vec<Action>,
-        open_popup: Option<Popup>,
+        pub(in crate::ui) actions: Vec<Action>,
+        pub(in crate::ui) open_popup: Option<Popup>,
         ws: Workspace,
         places: Vec<(String, PathBuf)>,
+        pub(in crate::ui) screen: egui::Vec2,
     }
 
     impl Env {
@@ -1048,7 +1101,15 @@ pub(super) mod smoke {
                 open_popup: None,
                 ws: Workspace::new(dir.to_path_buf(), Default::default()),
                 places: vec![("Home".into(), dir.to_path_buf())],
+                screen: egui::vec2(1280.0, 800.0),
             }
+        }
+
+        /// With text of this size.
+        pub(in crate::ui) fn use_font(&mut self, size: f32) {
+            self.cfg.ui_font_size = size;
+            self.cfg.ui_font_follow_system = false;
+            self.theme = crate::ui::theme::apply(&self.ctx, &self.cfg, &Default::default());
         }
 
         /// Run one frame with `events`; `f` gets a Shared and the workspace.
@@ -1058,10 +1119,7 @@ pub(super) mod smoke {
             mut f: impl FnMut(&egui::Context, &mut Shared, &Workspace) -> R,
         ) -> R {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 800.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
                 events,
                 ..Default::default()
             };
@@ -1079,6 +1137,7 @@ pub(super) mod smoke {
                 open_popup,
                 ws,
                 places,
+                screen: _,
             } = self;
             let c = ctx.clone();
             let mut output = c.run_ui(input, |ui| {
@@ -1488,10 +1547,8 @@ pub(super) mod smoke {
             },
             dialogs::Dialog::Layouts { selected: 0 },
             dialogs::Dialog::NewDocument { dir: d.clone() },
-            dialogs::Dialog::Message {
-                title: "Hi".into(),
-                message: "There".into(),
-            },
+            dialogs::Dialog::About { copied: false },
+            dialogs::Dialog::Shortcuts(Default::default()),
         ];
         for dl in all.iter_mut() {
             assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, dl, sh, ws)));
@@ -1545,10 +1602,6 @@ pub(super) mod smoke {
             then: Action::Run(CommandId::CloseTab),
             enter: true,
         };
-        let message = |text: &str| Dialog::Message {
-            title: "Done".into(),
-            message: text.into(),
-        };
         let run = |command: &str| Dialog::Run {
             file: Runnable {
                 file: ProgramStamp {
@@ -1574,10 +1627,9 @@ pub(super) mod smoke {
             let area = egui::AreaState::load(&env.ctx, egui::Id::new(id));
             area.unwrap().size.unwrap().y
         };
-        for id in ["filespace_confirm", "filespace_message", "filespace_run"] {
+        for id in ["filespace_confirm", "filespace_run"] {
             let dialog = |text: &str| match id {
                 "filespace_confirm" => confirm(text),
-                "filespace_message" => message(text),
                 _ => run(text),
             };
             let alone = height(&mut Env::new(&d), id, dialog("short"));
