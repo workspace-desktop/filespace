@@ -242,12 +242,17 @@ pub fn bad_last_lines(drawn: &[egui::epaint::ClippedShape]) -> Vec<String> {
             let line: String = letters.iter().map(|(glyph, _)| glyph.chr).collect();
             let count = |bytes: usize| line[..bytes].chars().count();
             let end = line.trim_end_matches(' ').len();
-            let Some(last) = line[..end].rfind(' ').map(|at| at + 1) else {
-                return false;
-            };
+            let last = line[..end].rfind(' ').map_or(0, |at| at + 1);
             let [first, after] = [count(last), count(end)];
-            if line[last..end].contains('\u{a0}') {
+            // (two words that are kept together can be all there is)
+            if let Some(gap) = line[last..end].rfind('\u{a0}') {
+                // (a line can also end after these)
+                let pair = line[..last + gap].rfind([' ', '/', '-']);
+                let first = count(pair.map_or(0, |at| at + 1));
                 return letters[first].1 != letters[after - 1].1;
+            }
+            if last == 0 {
+                return false;
             }
             let is_alone = letters[first].1 > letters[first - 1].1;
             let has_room = last_two_words(&line).is_some_and(|words| {
@@ -2167,6 +2172,14 @@ mod tests {
             assert!(bad_last_lines(&output.shapes).is_empty(), "{width}");
         }
         assert!(lone("one\ntwo", 200.).is_empty());
+        // (the same if there are no other words)
+        let pair = no_lone_word("Delete permanently");
+        assert!(lone(&pair, 250.).is_empty());
+        assert_eq!(lone(&pair, 60.), [pair.as_str()]);
+        // (a line may end at the dash)
+        let pair = no_lone_word("Left-handed people");
+        assert!(widths().any(|width| !lone(&pair, width).is_empty()));
+        assert!(lone(&pair, 90.).is_empty());
         // (in another paragraph than the last one)
         let two = format!("{text}\nand more");
         assert!(widths().any(|width| lone(&two, width) == [two.as_str()]));
