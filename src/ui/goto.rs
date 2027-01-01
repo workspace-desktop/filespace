@@ -383,6 +383,20 @@ impl GoToState {
     }
 }
 
+/// List what there is for the text, if that is another one than before.
+fn follow_text(ctx: &egui::Context, state: &mut GoToState, sh: &Shared) -> bool {
+    if state.computed_for.as_deref() == Some(state.text.as_str()) {
+        return false;
+    }
+    state.computed_for = Some(state.text.clone());
+    state.selected = 0;
+    state.scroll = true;
+    state.request_completions(ctx, sh.cfg.show_hidden);
+    state.poll_completions(COMPLETION_WAIT);
+    recompute(state, sh);
+    true
+}
+
 /// Returns false when the popup should close.
 pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Workspace) -> bool {
     let _ = ws;
@@ -392,14 +406,7 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
     if palette::take_chord(ctx, false, false, true, egui::Key::ArrowUp) {
         parent_text(state);
     }
-    if state.computed_for.as_deref() != Some(state.text.as_str()) {
-        state.computed_for = Some(state.text.clone());
-        state.selected = 0;
-        state.scroll = true;
-        state.request_completions(ctx, sh.cfg.show_hidden);
-        state.poll_completions(COMPLETION_WAIT);
-        recompute(state, sh);
-    } else if state.poll_completions(Duration::ZERO) {
+    if !follow_text(ctx, state, sh) && state.poll_completions(Duration::ZERO) {
         recompute(state, sh);
     }
     if state.pending.is_some() {
@@ -415,6 +422,8 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
     }
     if keys.tab {
         complete(state, sh);
+        // (screen readers would say a row for the text before)
+        follow_text(ctx, state, sh);
     }
     if let Some(m) = keys.accept
         && accept(state, sh, m)
@@ -1433,6 +1442,41 @@ mod tests {
             })
             .unwrap();
         assert_eq!(said(None).unwrap(), "new");
+    }
+
+    /// Tab takes the folder over that the keys are at, and the list is the one of that folder at once.
+    #[test]
+    fn tab_does_not_say_a_row_of_the_list_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        for folder in ["one/first", "two/second"] {
+            std::fs::create_dir_all(tmp.path().join(folder)).unwrap();
+        }
+        let mut env = Env::new(tmp.path());
+        env.ctx.enable_accesskit();
+        let mut state = GoToState::new(tmp.path().into());
+        state.text = format!("{}/", tmp.path().display());
+        let mut said = |key: Option<egui::Key>| {
+            let press = key.map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            env.frame(Vec::from_iter(press), |ctx, sh, ws| {
+                assert!(show(ctx, &mut state, sh, ws));
+            });
+            (env.said.clone(), state.text.clone())
+        };
+        let start = Instant::now();
+        // (the row that is chosen first is the folder itself)
+        while said(Some(egui::Key::End)).0.as_deref() != Some("two") {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (row, text) = said(Some(egui::Key::Tab));
+        assert!(text.ends_with("/two/"), "{text}");
+        assert_eq!(row, Some(display_path(&tmp.path().join("two"))));
     }
 
     #[test]
