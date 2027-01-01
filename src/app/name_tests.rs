@@ -842,6 +842,8 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
             "Slider: Quality",
             "RadioButton: Replace the original, not pressed",
             "Button: Remove, Audio, not pressed",
+            // (the video isn't that large)
+            "Button: 1080p, Resolution, not pressed, off",
         ],
     );
     window.app.popup = None;
