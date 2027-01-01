@@ -10,8 +10,8 @@ use crate::ui::palette::{
 use crate::ui::tips::{Tip, with_cut};
 use crate::ui::{Popup, Shared, Theme, dialogs, glass};
 use egui::{
-    Align2, FocusDirection, Id, Key, RichText, Sense, Stroke, TextStyle, Ui, WidgetInfo,
-    WidgetType, vec2,
+    Align2, FocusDirection, Id, Key, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui,
+    WidgetInfo, WidgetType, vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -42,6 +42,8 @@ const IN_FILES: &[(&str, &str, &[&str])] = &[
 pub struct State {
     search: String,
     opened: bool,
+    /// Where the shortcuts are that can be changed.
+    rows: Vec<(Id, Rect)>,
 }
 
 /// What some keys do.
@@ -127,6 +129,48 @@ fn first_column(sections: &[Section]) -> usize {
         .unwrap_or_default()
 }
 
+/// The nearest of `rows` in this direction from the one at `from`.
+fn next_row(rows: &[(Id, Rect)], from: Rect, way: Key) -> Option<Id> {
+    let same_column = |to: &Rect| to.left() == from.left();
+    let is_there = |(_, to): &&(Id, Rect)| match way {
+        Key::ArrowUp => same_column(to) && to.top() < from.top(),
+        Key::ArrowDown => same_column(to) && to.top() > from.top(),
+        Key::ArrowLeft => to.left() < from.left(),
+        _ => to.left() > from.left(),
+    };
+    let far = |(_, to): &&(Id, Rect)| to.center().distance_sq(from.center());
+    let there = rows.iter().filter(is_there);
+    Some(there.min_by(|a, b| far(a).total_cmp(&far(b)))?.0)
+}
+
+/// The arrow keys lead from one shortcut to the next. (egui would also go to what is behind the window, if that is nearer,
+/// and nothing there can have the keyboard.)
+fn arrow_keys(ctx: &egui::Context, rows: &[(Id, Rect)], field: Id) {
+    let ways = [
+        Key::ArrowUp,
+        Key::ArrowDown,
+        Key::ArrowLeft,
+        Key::ArrowRight,
+    ];
+    for way in ways {
+        let now = ctx.memory(|m| m.focused());
+        let Some(&(_, from)) = rows.iter().find(|(id, _)| Some(*id) == now) else {
+            return;
+        };
+        if take_key(ctx, way).is_empty() {
+            continue;
+        }
+        let above = (way == Key::ArrowUp).then_some(field);
+        let to = next_row(rows, from, way).or(above);
+        ctx.memory_mut(|m| {
+            m.move_focus(FocusDirection::None);
+            if let Some(to) = to {
+                m.request_focus(to);
+            }
+        });
+    }
+}
+
 /// The options with the keys, those of `id` or all of them.
 fn change(sh: &mut Shared, id: Option<CommandId>) {
     let mut options = OptionsState::new(sh.cfg);
@@ -147,7 +191,8 @@ pub fn show(ctx: &egui::Context, state: &mut State, sh: &mut Shared) -> bool {
     let room = ListRoom::new(ctx, id);
     let list_height = room.height.min(620.0);
     let line = line_height(ctx);
-    // (the keyboard stays in the field, so these are free; on a row they lead to the next one)
+    arrow_keys(ctx, &std::mem::take(&mut state.rows), field);
+    // (the keyboard stays in the field, so these are free)
     let mut scroll = 0.0;
     if ctx.memory(|m| m.has_focus(field)) {
         for (key, by) in [
@@ -193,7 +238,7 @@ pub fn show(ctx: &egui::Context, state: &mut State, sh: &mut Shared) -> bool {
                 let mut column = |ui: &mut Ui, sections: &[Section]| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for section in sections {
-                        if let Some(id) = show_section(ui, &theme, section) {
+                        if let Some(id) = show_section(ui, &theme, section, &mut state.rows) {
                             chosen = Some(id);
                         }
                     }
@@ -231,7 +276,12 @@ pub fn show(ctx: &egui::Context, state: &mut State, sh: &mut Shared) -> bool {
 }
 
 /// Returns the command whose keys should be changed.
-fn show_section(ui: &mut Ui, theme: &Theme, section: &Section) -> Option<Option<CommandId>> {
+fn show_section(
+    ui: &mut Ui,
+    theme: &Theme,
+    section: &Section,
+    rows: &mut Vec<(Id, Rect)>,
+) -> Option<Option<CommandId>> {
     let mut chosen = None;
     ui.add_space(6.0);
     let name = RichText::new(section.name).small().strong();
@@ -239,8 +289,12 @@ fn show_section(ui: &mut Ui, theme: &Theme, section: &Section) -> Option<Option<
     ui.add_space(4.0);
     let mut lines = |ui: &mut Ui| {
         for line in &section.lines {
-            if show_line(ui, theme, line) {
+            let row = show_line(ui, theme, line);
+            if row.clicked() {
                 chosen = Some(line.id);
+            }
+            if line.id.is_some() {
+                rows.push((row.id, row.rect));
             }
         }
     };
@@ -254,8 +308,7 @@ fn show_section(ui: &mut Ui, theme: &Theme, section: &Section) -> Option<Option<
     chosen
 }
 
-/// Returns whether the line was clicked.
-fn show_line(ui: &mut Ui, theme: &Theme, line: &Line) -> bool {
+fn show_line(ui: &mut Ui, theme: &Theme, line: &Line) -> Response {
     let can_change = line.id.is_some();
     let sense = match can_change {
         true => Sense::click(),
@@ -312,9 +365,7 @@ fn show_line(ui: &mut Ui, theme: &Theme, line: &Line) -> bool {
         ),
     };
     row.widget_info(|| WidgetInfo::labeled(kind, true, name.clone()));
-    row.described(&more)
-        .tip(with_cut(&label, about.trim_end()))
-        .clicked()
+    row.described(&more).tip(with_cut(&label, about.trim_end()))
 }
 
 /// The same as plain text, for the edition without this window.
@@ -443,7 +494,11 @@ mod tests {
         press(None);
         press(Some(Key::Tab));
         let mut rows = std::collections::HashSet::new();
-        for (way, times) in [(Key::ArrowDown, 30), (Key::ArrowUp, 20)] {
+        for (way, times) in [
+            (Key::ArrowDown, 30),
+            (Key::ArrowRight, 1),
+            (Key::ArrowUp, 15),
+        ] {
             for _ in 0..times {
                 press(Some(way));
                 let row = (0..5).filter_map(|_| press(None)).last().unwrap();

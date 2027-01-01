@@ -604,6 +604,63 @@ fn shift_can_be_let_go_before_the_key() {
     }
 }
 
+/// What is behind the window can be nearer than the next shortcut, and can't have the keyboard.
+#[test]
+fn the_arrow_keys_stay_in_the_list_of_shortcuts() {
+    let Some(profile) = own_profile("the_arrow_keys_stay_in_the_list_of_shortcuts") else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    for n in 100..200 {
+        fs::write(dir.join(format!("{n}.txt")), "").unwrap();
+    }
+    let mut screen = Screen::new(dir);
+    screen.size = vec2(800.0, 480.0);
+    (0..10).for_each(|_| drop(screen.frame(vec![])));
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::KeyboardShortcuts);
+    let mut press = |key| {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        screen.frame(vec![event(true)]);
+        screen.frame(vec![event(false)]);
+        (0..3).for_each(|_| drop(screen.frame(vec![])));
+        let at = screen.ctx.memory(|m| m.focused()).unwrap();
+        screen.ctx.read_response(at).unwrap()
+    };
+    let field = press(Key::Home).id;
+    let (mut row, mut ways) = (press(Key::Tab), vec![]);
+    for way in [
+        Key::ArrowDown,
+        Key::ArrowRight,
+        Key::ArrowUp,
+        Key::ArrowLeft,
+    ] {
+        let mut steps = 0;
+        loop {
+            let next = press(way);
+            if next.id == row.id || next.id == field {
+                break;
+            }
+            let same_column = next.rect.left() == row.rect.left();
+            let is_up_or_down = matches!(way, Key::ArrowUp | Key::ArrowDown);
+            assert_eq!(same_column, is_up_or_down, "{way:?}: {row:?} {next:?}");
+            (row, steps) = (next, steps + 1);
+        }
+        ways.push(steps);
+    }
+    // (up from the first one leads to the field, and nothing is beside that)
+    assert!(ways[0] > 15 && ways[2] > 15, "{ways:?}");
+    assert_eq!((ways[1], ways[3]), (1, 0));
+    assert_eq!(screen.ctx.memory(|m| m.focused()), Some(field));
+}
+
 /// The button that jumps to the bottom is still there then, but it does nothing any more.
 #[test]
 fn files_stay_selected_when_a_key_does_what_the_held_button_would() {
