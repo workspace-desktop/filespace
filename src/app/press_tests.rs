@@ -16,6 +16,8 @@ struct Screen {
     grabs: Vec<ViewportCommand>,
     /// Something asks for one more pass in each frame, such as a new layout.
     again: bool,
+    /// What a job asks about from this pass of the next frame on.
+    asked: Option<(usize, OpRequest)>,
     size: egui::Vec2,
 }
 
@@ -63,6 +65,7 @@ impl Screen {
             step: 0.3,
             grabs: vec![],
             again: false,
+            asked: None,
             size: SIZE,
         }
     }
@@ -78,7 +81,15 @@ impl Screen {
         };
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
         let mut frame = eframe::Frame::_new_kittest();
+        let mut pass = 0;
         let mut output = self.ctx.run_ui(input, |ui| {
+            if let Some((_, request)) = self.asked.take_if(|(at, _)| *at == pass) {
+                self.app.ops.submit(request);
+                while !self.app.is_asking() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            pass += 1;
             eframe::App::ui(&mut self.app, ui, &mut frame);
             if self.again {
                 ui.ctx().request_discard("a new layout");
@@ -1272,18 +1283,21 @@ fn the_question_of_a_job_is_not_answered_unseen() {
         jobs.iter()
             .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
     };
-    let asks = |screen: &Screen, expected| {
+    let asks = |screen: &Screen, expected: bool| {
         let start = Instant::now();
-        while asks_now(screen) != expected {
+        // (without a question, the files have to be there before they are written again)
+        let is_done = || screen.app.ops.jobs().iter().all(|j| j.state.is_finished());
+        while asks_now(screen) != expected || !expected && !is_done() {
             assert!(start.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(5));
         }
     };
+    let copy = || OpRequest::Copy {
+        sources: vec![from.join("1.txt")],
+        dest_dir: dir.clone(),
+    };
     let ask = |screen: &mut Screen| {
-        let id = screen.app.ops.submit(OpRequest::Copy {
-            sources: vec![from.join("1.txt")],
-            dest_dir: dir.clone(),
-        });
+        let id = screen.app.ops.submit(copy());
         asks(screen, true);
         id
     };
@@ -1329,23 +1343,30 @@ fn the_question_of_a_job_is_not_answered_unseen() {
     }
 
     // In the list of shortcuts, the keyboard can be at one of them, or Tab leads there, and then on to the buttons of the
-    // question. It is there from the first key on, or from just before it.
+    // question. It is there before the first key, or comes between two of them.
     let [tab, _, enter] = &more;
-    for (before, tabs) in (0..3).flat_map(|before| (1..6).map(move |tabs| (before, tabs))) {
-        screen
-            .app
-            .run(&screen.ctx.clone(), CommandId::KeyboardShortcuts);
+    let starts = [
+        (CommandId::GoTo, 0),
+        (CommandId::KeyboardShortcuts, 0),
+        (CommandId::KeyboardShortcuts, 1),
+        (CommandId::KeyboardShortcuts, 2),
+    ];
+    for (start, at) in starts
+        .into_iter()
+        .flat_map(|s| (0..10).map(move |at| (s, at)))
+    {
+        screen.app.run(&screen.ctx.clone(), start.0);
         for _ in 0..3 {
             screen.frame(vec![]);
         }
-        for keys in [tab.clone(), vec![]].into_iter().take(before) {
+        for keys in [tab.clone(), vec![]].into_iter().take(start.1) {
             screen.frame(keys);
         }
-        ask(&mut screen);
-        let keys = std::iter::repeat_n(tab, tabs).chain([enter]).cloned();
-        screen.take(&keys.collect::<Vec<_>>(), 0);
+        screen.asked = Some((at, copy()));
+        screen.frame([vec![tab.clone(); 6].concat(), enter.clone()].concat());
+        assert!(screen.asked.is_none(), "not asked: {start:?}, {at}");
         std::thread::sleep(Duration::from_millis(100));
-        assert!(asks_now(&screen), "answered: {before}, {tabs}");
+        assert!(asks_now(&screen), "answered: {start:?}, {at}");
         screen.app.popup = None;
         (0..2).for_each(|_| drop(screen.frame(vec![])));
         screen.take(&overwrite, 0);
