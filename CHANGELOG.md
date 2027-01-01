@@ -29,6 +29,8 @@ All notable changes to this project are documented here. The format follows
   have no headings to open them again.
 - In the Tree view, Down or Enter in the filter no longer selects the first file if the selected one is
   in an expanded folder.
+- The headings of the groups stay when all of them are collapsed. The folder looked empty then, and
+  nothing could be opened again.
 - Large videos play smoothly in the Inspector, such as 4K with 60 pictures per second. Options →
   Layout → "Decode videos on the graphics card" takes the work off the processor. It is off at
   first, as some drivers show broken pictures.
