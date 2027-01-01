@@ -162,7 +162,8 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
 
 /// The text of a tooltip with the last two words of each line in it kept together, so that it doesn't wrap right before the
 /// last one. Not if they are long, such as the name of a file: that could leave half of the line before empty. Nor if they
-/// would be cut in the middle together. [`Tip::hover_text`] does this.
+/// would be cut in the middle together. The name at the end of a path isn't cut either if there is room for it on a line.
+/// [`Tip::hover_text`] does this.
 pub fn no_lone_word(ctx: &egui::Context, text: &str) -> String {
     let style = ctx.global_style();
     let font = egui::TextStyle::Body.resolve(&style);
@@ -195,32 +196,39 @@ pub fn beside_icon(ui: &egui::Ui, text: &str) -> String {
 
 fn keep_what_fits(ctx: &egui::Context, text: &str, font: &egui::FontId, room: f32) -> String {
     // (the edges of letters are rounded)
-    let has_room = |part: &str| width_of(ctx, part, font) + 2.0 <= room;
-    keep_last_words(text, |line, words| {
+    let fits = |part: &str| width_of(ctx, part, font) + 2.0 <= room;
+    in_each_line(text, |line| {
+        let words = last_two_words(line).filter(|words| fits(&line[words.clone()]));
+        let words = words.or_else(|| last_name(line).filter(|name| fits(&line[name.clone()])))?;
+        let kept = join(line, &words);
         // With everything after the space before them, they go to the next line as a whole.
         let from = line[..words.start].rfind(' ').map_or(0, |at| at + 1);
-        has_room(&line[from..words.end])
-            || has_room(&line[words.clone()]) && stays_whole(ctx, line, words, font, room)
+        let place = [&line[..words.start], &line[words.clone()]].map(|part| part.chars().count());
+        if fits(&line[from..words.end]) || stays_whole(ctx, &kept, place.into(), font, room) {
+            return Some(kept);
+        }
+        // (this is after a `/` or a `-`)
+        let (before, words) = kept.split_at(words.start);
+        Some([before, words].join("\n"))
     })
 }
 
-/// Whether these words of `line` are on one line if they are kept together. Where there is no other space, a line ends at
-/// some punctuation instead, and that can be in them, such as the dot in the name of a file.
+/// Whether `count` letters of `line` from `first` on are in one row. Where there is no space before them, a line ends at some
+/// punctuation, and that can be in them, such as the dot in the name of a file.
 fn stays_whole(
     ctx: &egui::Context,
     line: &str,
-    words: std::ops::Range<usize>,
+    (first, count): (usize, usize),
     font: &egui::FontId,
     room: f32,
 ) -> bool {
-    let kept = join(line, &words);
-    let job = LayoutJob::simple(kept, font.clone(), egui::Color32::WHITE, room);
+    let job = LayoutJob::simple(line.to_owned(), font.clone(), egui::Color32::WHITE, room);
     let drawn = ctx.fonts_mut(|fonts| fonts.layout_job(job));
     let rows = drawn.rows.iter().enumerate();
-    let mut rows = rows.flat_map(|(n, row)| row.glyphs.iter().map(move |_| n));
-    let [first, count] = [&line[..words.start], &line[words]].map(|part| part.chars().count());
-    let first_row = rows.nth(first);
-    first_row.is_some() && rows.nth(count - 2) == first_row
+    let rows = rows.flat_map(|(n, row)| row.glyphs.iter().map(move |_| n));
+    let mut rows = rows.skip(first).take(count);
+    rows.next()
+        .is_some_and(|row| rows.all(|other| other == row))
 }
 
 fn width_of(ctx: &egui::Context, text: &str, font: &egui::FontId) -> f32 {
@@ -233,18 +241,10 @@ fn join(line: &str, words: &std::ops::Range<usize>) -> String {
     [&line[..words.start], &joined, &line[words.end..]].concat()
 }
 
-fn keep_last_words(text: &str, fit: impl Fn(&str, std::ops::Range<usize>) -> bool) -> String {
-    let mut kept = String::with_capacity(text.len() + 4);
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            kept.push('\n');
-        }
-        match last_two_words(line).filter(|words| fit(line, words.clone())) {
-            Some(words) => kept.push_str(&join(line, &words)),
-            None => kept.push_str(line),
-        }
-    }
-    kept
+fn in_each_line(text: &str, change: impl Fn(&str) -> Option<String>) -> String {
+    let lines = text.split('\n');
+    let lines = lines.map(|line| change(line).unwrap_or_else(|| line.to_owned()));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Where the last two words of `line` are, if they aren't too long. An icon isn't a word, and neither is a dot between two.
@@ -256,6 +256,14 @@ fn last_two_words(line: &str) -> Option<std::ops::Range<usize>> {
     let start = before.rfind([' ', '/', '-']).map_or(0, |at| at + 1);
     let fits = line[start..end].chars().count() <= 24;
     (fits && before.contains(char::is_alphanumeric)).then_some(start..end)
+}
+
+/// Where the last name in a path is at the end of `line`.
+fn last_name(line: &str) -> Option<std::ops::Range<usize>> {
+    let end = line.trim_end_matches(' ').len();
+    let before = line[..end].trim_end_matches('/');
+    let start = before.rfind([' ', '/'])? + 1;
+    line[..start].ends_with('/').then_some(start..end)
 }
 
 /// A check box with a sentence.
@@ -2171,7 +2179,9 @@ mod tests {
     use super::*;
 
     fn together(text: &str) -> String {
-        keep_last_words(text, |_, _| true)
+        in_each_line(text, |line| {
+            last_two_words(line).map(|words| join(line, &words))
+        })
     }
 
     #[test]
@@ -2217,34 +2227,40 @@ mod tests {
     }
 
     #[test]
-    fn the_name_of_a_file_is_not_cut_at_its_dot() {
-        for size in [13., 26.] {
+    fn a_path_is_not_cut_in_the_name_of_the_file() {
+        for (size, name) in [
+            (13., "Financial Report.pdf"),
+            (13., "Report.pdf"),
+            (13., "a_folder-with.all/"),
+            (26., "Financial Report.pdf"),
+            (26., "Report.pdf"),
+        ] {
             let ctx = egui::Context::default();
+            let font = egui::FontId::proportional(size);
             ctx.global_style_mut(|style| {
-                let body = egui::FontId::proportional(size);
-                style.text_styles.insert(egui::TextStyle::Body, body);
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Body, font.clone());
             });
-            let is_bad = |text: &str| {
-                let mut output = ctx.run_ui(Default::default(), |ui| {
-                    ui.set_max_width(ui.spacing().tooltip_width);
-                    ui.label(text);
-                });
-                output.textures_delta.clear();
-                !bad_last_lines(&output.shapes).is_empty()
-            };
-            let mut apart = 0;
+            let mut moved = 0;
             for count in 5..110 {
                 let folder: String = "projects/pictures/".chars().cycle().take(count).collect();
-                let path = format!("/home/somebody/{folder}/Financial Report.pdf");
-                let mut shown = String::new();
-                let mut output =
-                    ctx.run_ui(Default::default(), |_| shown = no_lone_word(&ctx, &path));
+                let path = format!("/home/somebody/{folder}/{name}");
+                let mut last = String::new();
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    let room = ui.spacing().tooltip_width;
+                    let text = no_lone_word(ui.ctx(), &path);
+                    moved += usize::from(text.contains('\n'));
+                    let color = egui::Color32::WHITE;
+                    let text = ui.painter().layout(text, font.clone(), color, room);
+                    let row = text.rows.last().unwrap();
+                    last = row.glyphs.iter().map(|glyph| glyph.chr).collect();
+                });
                 output.textures_delta.clear();
-                // (only left as it is where it would be cut otherwise)
-                assert_eq!(is_bad(&together(&path)), shown == path, "{size} {count}");
-                apart += usize::from(shown == path);
+                let last = last.replace('\u{a0}', " ");
+                assert!(last.ends_with(name), "{size} {count}: {last}");
             }
-            assert!((1..30).contains(&apart), "{size}: {apart}");
+            assert!((1..50).contains(&moved), "{size} {name}: {moved}");
         }
     }
 
