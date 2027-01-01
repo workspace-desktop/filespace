@@ -621,6 +621,9 @@ fn paint_item(
 
 /// Tells screen readers what they can't know from the name of a file.
 fn say_file(node: &mut Node, sh: &Shared, tab: &Tab, e: &Entry) {
+    // (also while its name is edited, which isn't written in the row then)
+    node.set_role(Role::ListItem);
+    node.set_label(e.name.as_str());
     let in_tree = tab.prefs.mode == ViewMode::Tree && !tab.query.flatten;
     let kind = match (e.is_dir(), in_tree) {
         (false, _) => None,
@@ -1307,12 +1310,14 @@ pub fn say_cursor(ui: &Ui, sh: &Shared, tab: &mut Tab, focused: bool) {
         return;
     }
     let row = Id::new(("row", tab.id, &e.path));
+    // (or egui would still give it the click when it is back, and nobody would notice that it was gone)
+    if !drawn && crate::ui::presses::pressed_on(ctx) == Some(row) {
+        return;
+    }
     if !drawn {
         // it scrolls into view with the next frame; until then, this puts it among the other files
         ui.interact(Rect::NOTHING, row, Sense::hover());
         ctx.accesskit_node_builder(row, |node| {
-            node.set_role(Role::ListItem);
-            node.set_label(e.name.as_str());
             say_file(node, sh, tab, e);
             say_place(node, tab, e, *pos);
         });
@@ -1320,6 +1325,7 @@ pub fn say_cursor(ui: &Ui, sh: &Shared, tab: &mut Tab, focused: bool) {
     ctx.accesskit_node_builder(egui::accesskit_root_id(), |window| {
         window.set_active_descendant(row.accesskit_id());
     });
+    tab.nav_neighbors.said_in = Some(ctx.cumulative_pass_nr());
 }
 
 /// Interact with the view background (`rect`, screen space): clear selection on click,

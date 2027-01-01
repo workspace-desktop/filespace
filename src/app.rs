@@ -3686,8 +3686,14 @@ impl eframe::App for FilespaceApp {
 
         // only on change: every viewport command also schedules a repaint
         let title = format!("{} — Filespace", self.ws.tab().location.display());
+        let said_in = self.ws.tab().nav_neighbors.said_in;
+        // (a click on a tab may just have shown another one, or a key another folder)
+        let is_new = self.window_title != title || said_in != Some(ctx.cumulative_pass_nr());
         ctx.accesskit_node_builder(egui::accesskit_root_id(), |window| {
             window.set_label(title.as_str());
+            if is_new {
+                window.clear_active_descendant();
+            }
         });
         if self.window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));

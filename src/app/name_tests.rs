@@ -238,6 +238,9 @@ fn the_keys_say_where_they_are() {
     };
     let dir = profile.join("folder");
     fs::create_dir_all(dir.join("inside")).unwrap();
+    let other = profile.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("more.txt"), "x").unwrap();
     for file in 1..=99 {
         fs::write(dir.join(format!("{file:02}.txt")), "x").unwrap();
     }
@@ -272,6 +275,16 @@ fn the_keys_say_where_they_are() {
         let row = Id::new(("row", window.app.ws.tab().id, dir.join("99.txt")));
         let place = ctx.read_response(row).unwrap().rect;
         assert!(place.is_positive(), "{mode:?}: the pointer can't reach it");
+        // (the name isn't written in the row before the next frame)
+        window.app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+            path: dir.join("99.txt"),
+            text: "99.txt".into(),
+            just_started: true,
+        });
+        assert!(window.now_at().starts_with("TextInput: "), "{mode:?}");
+        let tree = window.frame_with(vec![self::key(Key::Escape, true)]);
+        assert_eq!(said_at_keys(&tree), last, "{mode:?}");
+        window.frame_with(vec![self::key(Key::Escape, false)]);
     }
 
     // (the keys are still at the last file when another one is clicked, which isn't on the screen then)
@@ -336,6 +349,32 @@ fn the_keys_say_where_they_are() {
     assert_ne!(rows[0], rows[1]);
     window.app.popup = None;
     window.frame();
+    assert_eq!(window.now_at(), "ListItem: 99.txt, selected, 100 of 100");
+
+    // (this frame still has the files of the tab before)
+    let (pane, tab) = (window.app.ws.focused, window.app.ws.tab().id);
+    window.app.navigate(None, other, Destination::NewTab);
+    wait_for_files(&mut window.app, 1);
+    // (each new title is said once)
+    window.frame();
+    let more = "ListItem: more.txt, selected, 1 of 1";
+    assert_eq!(window.press(Key::End), more);
+    let filter = Id::new(("filter", window.app.ws.tab().id));
+    ctx.memory_mut(|memory| memory.request_focus(filter));
+    assert_eq!(window.now_at(), "TextInput: Filter");
+    let tab_before = ctx.read_response(Id::new(("tab", pane, tab))).unwrap();
+    let pos = tab_before.rect.left_center() + vec2(12., 0.);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    window.frame_with(vec![Event::PointerMoved(pos), button(true)]);
+    window.time -= 0.9;
+    let tree = window.frame_with(vec![button(false)]);
+    assert_eq!(window.app.ws.tab().id, tab, "the click did nothing");
+    assert_eq!(said_at_keys(&tree), title);
     assert_eq!(window.now_at(), "ListItem: 99.txt, selected, 100 of 100");
 }
 

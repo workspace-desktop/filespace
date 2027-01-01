@@ -309,7 +309,8 @@ pub fn search_field_with_icon(
     if opened.is_some_and(|(_, before)| before != *text) {
         ui.data_mut(|data| data.remove::<Opened>(id.with(OPENED)));
     }
-    if resp.changed() {
+    let is_said = || ui.ctx().accesskit_node_builder(resp.id, |_| ()).is_some();
+    if resp.changed() && is_said() {
         // (the rows below are still those for the text before, and screen readers would say one of them)
         ui.ctx().request_discard("other rows below the field");
     }

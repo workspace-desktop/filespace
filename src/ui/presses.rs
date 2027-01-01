@@ -141,9 +141,7 @@ impl egui::Plugin for Presses {
     fn on_end_pass(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx();
         // (a list can scroll away one pass after the key for it: egui gives such a click to nothing)
-        // (and what takes no clicks is only there for screen readers, see `views::say_cursor`)
-        let takes_clicks = |w: &egui::WidgetRect| w.sense.interactive();
-        let is_drawn = |id| ctx.viewport(|v| v.this_pass.widgets.get(id).is_some_and(takes_clicks));
+        let is_drawn = |id| ctx.viewport(|v| v.this_pass.widgets.contains(id));
         let is_gone = self.pressed_on.is_some_and(|id| !is_drawn(id));
         if is_gone && self.by_side {
             self.pressed_on = None;
@@ -407,6 +405,11 @@ pub fn together(ctx: &Context, together: bool) {
 /// This pass draws the folders with this number.
 pub fn shows(ctx: &Context, folders: u64) {
     ctx.with_plugin(|p: &mut Presses| p.folders = folders);
+}
+
+/// What the pointer was on when a button was pressed, until that one is let go.
+pub fn pressed_on(ctx: &Context) -> Option<Id> {
+    ctx.with_plugin(|p: &mut Presses| p.pressed_on).flatten()
 }
 
 /// How often any button was let go in this window so far. So two clicks came right after each other

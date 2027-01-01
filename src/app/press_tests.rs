@@ -493,10 +493,62 @@ fn a_click_that_gets_lost_does_not_delete_another_file() {
     }
 }
 
-/// Screen readers still find the file with the cursor when it isn't on the screen any more.
+/// Screen readers still find the file with the cursor when it isn't on the screen any more, but egui must not.
 #[test]
 fn a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file() {
     let name = "a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let dir = profile.join("files");
+    let cursor = &dir.join("folder");
+    fs::create_dir_all(cursor).unwrap();
+    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let mut screen = Screen::new(dir.clone());
+    screen.ctx.enable_accesskit();
+    screen.app.cfg.animations = false;
+    screen.app.cfg.click_mode = crate::config::ClickMode::SingleFolders;
+    // (or the button is held for too long to be a click)
+    screen.step = 0.01;
+    screen.shows(&[cursor].into_iter().chain(&files).collect::<Vec<_>>());
+    let selected = &files[3];
+    // (Delete comes in the same frame or in the next one, and the folder can be back by then)
+    for (ends, is_back) in [(0, false), (1, false), (0, true), (1, true)] {
+        let tab = screen.app.ws.tab_mut();
+        tab.selection = [selected.clone()].into();
+        tab.cursor = Some(cursor.clone());
+        tab.jump = Some(Edge::Top);
+        (0..4).for_each(|_| drop(screen.frame(vec![])));
+        let [there, press, release] = screen.click(cursor);
+        screen.take(&[there, press], 0);
+        screen.app.ws.tab_mut().jump = Some(Edge::Bottom);
+        (0..4).for_each(|_| drop(screen.frame(vec![])));
+        assert_eq!(screen.row(cursor), None, "it is still on the screen");
+        if is_back {
+            screen.app.ws.tab_mut().jump = Some(Edge::Top);
+            (0..4).for_each(|_| drop(screen.frame(vec![])));
+            assert!(screen.row(cursor).is_some_and(|row| row.is_positive()));
+        }
+        assert_eq!(
+            screen.app.ws.tab().targets(),
+            std::slice::from_ref(selected)
+        );
+        screen.take(&[release, key(Key::Delete, Modifiers::NONE)], ends);
+        assert_eq!(screen.app.ws.tab().location, dir, "{ends} {is_back}");
+        assert!(screen.app.ws.tab().targets().is_empty(), "{ends} {is_back}");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(screen.app.ops.jobs().is_empty());
+    assert!(selected.exists());
+}
+
+/// The button that jumps to the bottom is still there then, but it does nothing any more.
+#[test]
+fn files_stay_selected_when_a_key_does_what_the_held_button_would() {
+    let name = "files_stay_selected_when_a_key_does_what_the_held_button_would";
     let Some(profile) = own_profile(name) else {
         return;
     };
@@ -507,35 +559,23 @@ fn a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file() {
         fs::write(file, "").unwrap();
     }
     let mut screen = Screen::new(dir);
-    screen.ctx.enable_accesskit();
     screen.app.cfg.animations = false;
-    // (or the button is held for too long to be a click)
     screen.step = 0.01;
     screen.shows(&files.iter().collect::<Vec<_>>());
-    let (selected, cursor) = (&files[0], &files[3]);
-    // (Delete comes in the same frame or in the next one)
-    for ends in [0, 1] {
-        let tab = screen.app.ws.tab_mut();
-        tab.selection = [selected.clone()].into();
-        tab.cursor = Some(cursor.clone());
-        tab.jump = Some(Edge::Top);
-        (0..4).for_each(|_| drop(screen.frame(vec![])));
-        let [there, press, release] = screen.click(cursor);
-        screen.take(&[there, press], 0);
-        screen.app.ws.tab_mut().jump = Some(Edge::Bottom);
-        (0..4).for_each(|_| drop(screen.frame(vec![])));
-        let place = screen.row(cursor).expect("screen readers don't find it");
-        assert!(!place.is_positive(), "it is still on the screen");
-        assert_eq!(
-            screen.app.ws.tab().targets(),
-            std::slice::from_ref(selected)
-        );
-        screen.take(&[release, key(Key::Delete, Modifiers::NONE)], ends);
-        assert!(screen.app.ws.tab().targets().is_empty(), "{ends}");
-    }
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(screen.app.ops.jobs().is_empty());
-    assert!(selected.exists());
+    screen.app.ws.tab_mut().selection = [files[3].clone()].into();
+    let id = egui::Id::new(("f_jump", screen.app.ws.tab().id, CommandId::JumpToBottom));
+    let button = |screen: &Screen| screen.ctx.read_response(id).unwrap();
+    let [there, press, release] = click(button(&screen).rect.center());
+    screen.take(&[there, press], 0);
+    let keys = key(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT);
+    screen.frame(keys);
+    (0..4).for_each(|_| drop(screen.frame(vec![])));
+    assert!(
+        !button(&screen).sense.interactive(),
+        "it isn't at the bottom"
+    );
+    screen.frame(release);
+    assert_eq!(screen.app.ws.tab().targets(), &files[3..4]);
 }
 
 /// As above, but a key that is held has opened the other tab, or the list scrolls after the click.

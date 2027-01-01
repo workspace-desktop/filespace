@@ -312,6 +312,8 @@ pub struct NavNeighbors {
     pub cursor: Option<(crate::model::Entry, usize)>,
     /// Whether the cursor's file was drawn in this frame.
     pub cursor_drawn: bool,
+    /// The pass in which screen readers were told that the keys are there.
+    pub said_in: Option<u64>,
     /// How many files there are.
     pub count: usize,
 }
