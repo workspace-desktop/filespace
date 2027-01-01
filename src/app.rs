@@ -3695,7 +3695,8 @@ impl eframe::App for FilespaceApp {
         let is_new = self.window_title != title || said.said_in != Some(ctx.cumulative_pass_nr());
         // What gives the keyboard back to the files can move the cursor after they are drawn, such as Down in the filter.
         let field = ctx.memory(|memory| memory.focused());
-        let is_back = std::mem::replace(&mut self.keyboard_was_at, field).is_some() && field.is_none();
+        let is_back =
+            std::mem::replace(&mut self.keyboard_was_at, field).is_some() && field.is_none();
         let said = said.cursor.as_ref().map(|(file, _)| &file.path);
         let is_late = is_back && tab.cursor.is_some() && tab.cursor.as_ref() != said;
         let told = ctx.accesskit_node_builder(egui::accesskit_root_id(), |window| {
