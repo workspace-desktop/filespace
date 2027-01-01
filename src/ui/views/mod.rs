@@ -17,11 +17,12 @@ pub mod tree;
 use crate::commands::{Action, CommandId};
 use crate::config::{ClickMode, DropChoice};
 use crate::fs::search::Fuzzy;
-use crate::model::{Entry, ScanState};
+use crate::model::{Entry, ScanState, ViewMode};
 use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
 use crate::ui::icons::{self, StarShape};
 use crate::ui::{FileDrag, Shared, Theme, tips::Tip};
 use crate::workspace::{Destination, Edge, LastClick, PanelId, Scrolled, Tab};
+use egui::accesskit::{Node, Role};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_selection::LabelSelectionState;
 use egui::{
@@ -618,12 +619,23 @@ fn paint_item(
     painter
 }
 
-/// The star of an item that is drawn, if it has one. A screen reader says it after the name.
-fn star_of(sh: &Shared, e: &Entry, resp: &Response) -> Option<StarShape> {
-    let star = sh.star(&e.path)?;
-    let say = |node: &mut egui::accesskit::Node| node.set_description(star.spoken());
-    resp.ctx.accesskit_node_builder(resp.id, say);
-    Some(star)
+/// Tells screen readers what they can't know from the name of a file.
+fn say_file(node: &mut Node, sh: &Shared, tab: &Tab, e: &Entry) {
+    let in_tree = tab.prefs.mode == ViewMode::Tree && !tab.query.flatten;
+    let kind = match (e.is_dir(), in_tree) {
+        (false, _) => None,
+        (true, false) => Some("Folder"),
+        (true, true) if tab.tree_expanded.contains(&e.path) => Some("Folder, expanded"),
+        (true, true) => Some("Folder, collapsed"),
+    };
+    let star = sh.star(&e.path).map(StarShape::spoken);
+    let place = e.rel_parent.as_ref().filter(|place| !place.is_empty());
+    let place = place.map(|place| format!("in {place}"));
+    let said = [kind, star, place.as_deref()];
+    let said: Vec<_> = said.into_iter().flatten().collect();
+    if !said.is_empty() {
+        node.set_description(said.join(", "));
+    }
 }
 
 /// Where the star goes in a row with this `room` for a name and its star: the first is after the name, and the second on
@@ -1045,9 +1057,12 @@ fn update_neighbors_layout(
     }
     tab.nav_neighbors.key = key;
     tab.nav_neighbors.entries.clear();
+    tab.nav_neighbors.count = items.len();
+    tab.nav_neighbors.cursor = None;
     let Some(pos) = cursor_pos(tab, items) else {
         return;
     };
+    tab.nav_neighbors.cursor = Some((items[pos].clone(), pos));
     for nav in [Nav::Up, Nav::Down, Nav::Left, Nav::Right] {
         if let Some(i) = step(pos, nav).filter(|&i| i != pos)
             && !tab
@@ -1258,7 +1273,50 @@ pub fn item_interact(
             crate::ui::context_menu::item_menu(ui, sh, tab_ref)
         });
     }
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        say_file(node, sh, tab, e);
+        say_place(node, tab, e, pos);
+    });
+    tab.nav_neighbors.cursor_drawn |= tab.cursor.as_ref() == Some(&e.path);
     out
+}
+
+fn say_place(node: &mut Node, tab: &Tab, e: &Entry, pos: usize) {
+    node.set_position_in_set(pos);
+    node.set_selected(tab.selection.contains(&e.path));
+}
+
+/// Tells screen readers how many files `ui` shows, and which one the keys are at. The files aren't widgets of egui, so the
+/// window keeps the keyboard. Call after they are drawn.
+pub fn say_cursor(ui: &Ui, sh: &Shared, tab: &mut Tab, focused: bool) {
+    let drawn = std::mem::take(&mut tab.nav_neighbors.cursor_drawn);
+    let ctx = ui.ctx();
+    // (not a `List`: Orca would count the rows that are drawn and call them all)
+    let told = ctx.accesskit_node_builder(ui.unique_id(), |group| {
+        group.set_role(Role::Group);
+        group.set_size_of_set(tab.nav_neighbors.count);
+    });
+    let (Some(()), Some((e, pos))) = (told, &tab.nav_neighbors.cursor) else {
+        return;
+    };
+    // (a field or a menu with the keyboard is said instead. Without this, closing it would say the whole title)
+    if !focused || behind_dialog(ui) {
+        return;
+    }
+    let row = Id::new(("row", tab.id, &e.path));
+    if !drawn {
+        // it scrolls into view with the next frame; until then, this puts it among the other files
+        ui.interact(Rect::NOTHING, row, Sense::hover());
+        ctx.accesskit_node_builder(row, |node| {
+            node.set_role(Role::ListItem);
+            node.set_label(e.name.as_str());
+            say_file(node, sh, tab, e);
+            say_place(node, tab, e, *pos);
+        });
+    }
+    ctx.accesskit_node_builder(egui::accesskit_root_id(), |window| {
+        window.set_active_descendant(row.accesskit_id());
+    });
 }
 
 /// Interact with the view background (`rect`, screen space): clear selection on click,

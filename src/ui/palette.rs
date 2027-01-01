@@ -11,6 +11,7 @@ use crate::commands::CommandId;
 use crate::fs::search::Fuzzy;
 use crate::ui::{Shared, Theme, tips::Tip};
 use crate::workspace::Workspace;
+use egui::accesskit::Role;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{
     Align2, Color32, Event, FontId, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui,
@@ -256,6 +257,8 @@ pub fn search_field_with_icon(
 ) -> Response {
     if focus {
         set_text_cursor(ui.ctx(), id, text, false);
+        let now = ui.ctx().cumulative_frame_nr();
+        ui.data_mut(|data| data.insert_temp(id.with(OPENED), now));
     }
     let field = if let Some(parts) = &theme.parts {
         let typing = focus || ui.memory(|m| m.has_focus(id));
@@ -331,18 +334,24 @@ pub fn row_colors(theme: &Theme, selected: bool) -> (Color32, Color32) {
 
 /// Allocate one full-width list row, paint its highlight (selected / hovered) and scroll it into
 /// view when `scroll` is set. The caller paints the contents inside the returned rect. The `name`
-/// is for screen readers.
+/// is for screen readers, and so is the `key` of what the row is for: they only notice that there
+/// is another row now if it has another id.
 pub fn list_row(
     ui: &mut Ui,
     theme: &Theme,
-    name: &str,
+    (key, name): (impl std::hash::Hash + std::fmt::Debug, &str),
     selected: bool,
     height: f32,
     scroll: bool,
 ) -> (Response, Rect) {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, name));
+    let row = |ui: &mut Ui| ui.allocate_exact_size(vec2(w, height), Sense::click());
+    let (rect, resp) = ui.push_id(key, row).inner;
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::SelectableLabel, true, name));
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_role(Role::ListBoxOption);
+        node.set_selected(selected);
+    });
     if ui.is_rect_visible(rect) {
         let bg = if selected {
             theme.selection
@@ -358,7 +367,32 @@ pub fn list_row(
     if scroll && selected {
         resp.scroll_to_me(None);
     }
+    if selected {
+        say_row(ui, &resp, scroll);
+    }
     (resp, rect)
+}
+
+/// In which frame a field above a list got the keyboard, until the keys have been used.
+const OPENED: &str = "opened";
+
+/// Tells screen readers which row the keys are at, as the keyboard stays in the field above the list. They say the name
+/// of the field first, so this waits until the keys have `moved` to another row, or something was typed.
+fn say_row(ui: &Ui, row: &Response, moved: bool) {
+    let Some(field) = ui.memory(|memory| memory.focused()) else {
+        return;
+    };
+    let key = field.with(OPENED);
+    if let Some(opened) = ui.data(|data| data.get_temp::<u64>(key)) {
+        // (a list that opens scrolls, too)
+        if !moved || opened == ui.ctx().cumulative_frame_nr() {
+            return;
+        }
+        ui.data_mut(|data| data.remove::<u64>(key));
+    }
+    let at = row.id.accesskit_id();
+    ui.ctx()
+        .accesskit_node_builder(field, |node| node.set_active_descendant(at));
 }
 
 /// Dim section header ("Bookmarks", "Places"…) inside a list.
@@ -800,7 +834,8 @@ pub fn show(
                     }
                 }
                 let sel = i == state.selected;
-                let (resp, rect) = list_row(ui, &theme, row.id.label(), sel, 36.0, scroll);
+                let (resp, rect) =
+                    list_row(ui, &theme, (row.id, row.id.label()), sel, 36.0, scroll);
                 let reason = (row.id == CommandId::ConvertMedia)
                     .then_some(media_reason.as_deref())
                     .flatten();

@@ -497,9 +497,8 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
                 }
                 let sel = i == state.selected;
                 // (a click is for the row that was on the screen, see `crate::ui::presses`)
-                let row =
-                    |ui: &mut egui::Ui| palette::list_row(ui, &theme, &it.label, sel, 24.0, scroll);
-                let (resp, rect) = ui.push_id(it.id(), row).inner;
+                let (resp, rect) =
+                    palette::list_row(ui, &theme, (it.id(), &it.label), sel, 24.0, scroll);
                 let resp = resp.described(&it.detail);
                 if ui.is_rect_visible(rect) {
                     let (text, dim) = row_colors(&theme, sel);

@@ -303,11 +303,17 @@ pub struct Tab {
     pub rescan_pending: bool,
 }
 
-/// Cursor neighbors plus the layout signature they were computed for.
+/// The cursor and its neighbors, plus the layout signature they were computed for.
 #[derive(Debug, Default)]
 pub struct NavNeighbors {
     pub(crate) key: u64,
     pub entries: Vec<crate::model::Entry>,
+    /// The file that the cursor is on, and its place among the others.
+    pub cursor: Option<(crate::model::Entry, usize)>,
+    /// Whether the cursor's file was drawn in this frame.
+    pub cursor_drawn: bool,
+    /// How many files there are.
+    pub count: usize,
 }
 
 impl Tab {

@@ -5,7 +5,9 @@
 
 // Modified from accesskit_unix 0.21.1 by the Filespace authors: the parent of the
 // application is the desktop, as Orca ignores it otherwise (AccessKit #740, in
-// accesskit_unix 0.22.1).
+// accesskit_unix 0.22.1). And a node that comes back is said to be there again,
+// as Orca ignores it otherwise, too (AccessKit #853, in accesskit_unix 0.24.1,
+// which does it in another way).
 
 use crate::{
     atspi::{ObjectId, interfaces::*},
@@ -16,14 +18,15 @@ use accesskit_atspi_common::{
     NodeId, NodeIdOrRoot, ObjectEvent, PlatformNode, PlatformRoot, Property, WindowEvent,
 };
 use atspi::{
-    Interface, InterfaceSet, ObjectRefOwned,
+    Interface, InterfaceSet, ObjectRefOwned, State,
     events::EventBodyBorrowed,
     proxy::{bus::BusProxy, socket::SocketProxy},
 };
 use std::{
+    collections::HashSet,
     env::var,
     io,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 use zbus::{
     Address, Connection, Result,
@@ -37,6 +40,8 @@ pub(crate) struct Bus {
     _task: Task<()>,
     socket_proxy: SocketProxy<'static>,
     desktop: Arc<OnceLock<ObjectRefOwned>>,
+    /// The nodes that were said to be gone, each with its adapter.
+    gone: Mutex<HashSet<(usize, NodeId)>>,
 }
 
 impl Bus {
@@ -68,6 +73,7 @@ impl Bus {
             _task,
             socket_proxy,
             desktop: Arc::new(OnceLock::new()),
+            gone: Mutex::default(),
         };
         bus.register_root_node().await?;
         Ok(bus)
@@ -114,7 +120,8 @@ impl Bus {
         node: PlatformNode,
         new_interfaces: InterfaceSet,
     ) -> zbus::Result<()> {
-        let path = ObjectId::from(&node).path();
+        let id = ObjectId::from(&node);
+        let path = id.path();
         let bus_name = self.unique_name().to_owned();
         if new_interfaces.contains(Interface::Accessible) {
             self.register_interface(
@@ -155,6 +162,17 @@ impl Bus {
         if new_interfaces.contains(Interface::Value) {
             self.register_interface(&path, ValueInterface::new(node.clone()))
                 .await?;
+        }
+
+        // Such as a row of a list that was scrolled out of view. It has the same path as before,
+        // and clients remember the state for that.
+        if let ObjectId::Node { adapter, node } = id {
+            let was_gone = self.gone.lock().unwrap().remove(&(adapter, node));
+            if was_gone {
+                let is_back = ObjectEvent::StateChanged(State::Defunct, false);
+                self.emit_object_event(adapter, NodeIdOrRoot::Node(node), is_back)
+                    .await?;
+            }
         }
 
         Ok(())
@@ -328,6 +346,11 @@ impl Bus {
                     .await
             }
             ObjectEvent::StateChanged(state, value) => {
+                if let (State::Defunct, true, ObjectId::Node { adapter, node }) =
+                    (state, value, &target)
+                {
+                    self.gone.lock().unwrap().insert((*adapter, *node));
+                }
                 let mut body = EventBodyBorrowed::default();
                 body.kind = state.to_static_str();
                 body.detail1 = value as i32;

@@ -3686,6 +3686,9 @@ impl eframe::App for FilespaceApp {
 
         // only on change: every viewport command also schedules a repaint
         let title = format!("{} — Filespace", self.ws.tab().location.display());
+        ctx.accesskit_node_builder(egui::accesskit_root_id(), |window| {
+            window.set_label(title.as_str());
+        });
         if self.window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;

@@ -156,6 +156,7 @@ pub fn show(
                 }
             }
         }
+        views::say_cursor(&cui, sh, tab, focused);
     }
 
     // (there may be no files to scroll)
@@ -2018,8 +2019,7 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
         return false;
     }
     // no view runs its keyboard handling: forget the previous listing's neighbors
-    tab.nav_neighbors.entries.clear();
-    tab.nav_neighbors.key = 0;
+    tab.nav_neighbors = Default::default();
     let theme = sh.theme;
     let has_entries = !tab.listing.entries.is_empty();
     enum Kind {

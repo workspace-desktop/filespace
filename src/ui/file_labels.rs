@@ -3,6 +3,7 @@ use super::name_elision::{self, Cuts, Name, Prefixes, stem_end};
 use crate::config::{Config, LongNames};
 use crate::model::Entry;
 use crate::workspace::{BrowserColumn, Tab};
+use egui::accesskit::{Node, Role};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{Color32, Context, FontId, Id};
 use std::collections::HashMap;
@@ -328,6 +329,8 @@ impl Label<'_> {
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, resp.enabled(), self.full)
         });
+        let say = |node: &mut Node| node.set_role(Role::ListItem);
+        resp.ctx.accesskit_node_builder(resp.id, say);
         let is_there = || resp.ctx.rect_contains_pointer(resp.layer_id, at);
         if tooltips && self.cuts.changed() && resp.hovered() && is_there() {
             resp.clone().on_hover_text(self.full);
