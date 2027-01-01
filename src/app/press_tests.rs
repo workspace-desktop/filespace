@@ -3022,4 +3022,41 @@ fn expanding_a_filtered_tree_sorts_it_at_once() {
     screen.app.run(&ctx, CommandId::ToggleExpand);
     assert_eq!(now(&mut screen), tree);
     screen.shows(&[&folder, &inside, &b]);
+
+    // Nor are they in the column of this folder then: the one beside it has them.
+    screen.app.run(&ctx, CommandId::ViewColumns);
+    let tab = screen.app.ws.tab_mut();
+    tab.query.text.clear();
+    tab.cursor = Some(folder.clone());
+    let columns = |screen: &mut Screen| -> Vec<Vec<PathBuf>> {
+        screen.frame(vec![]);
+        let columns = crate::ui::views::columns::frames(screen.app.ws.tab()).into_iter();
+        let paths =
+            |entries: &[crate::model::Entry]| entries.iter().map(|e| e.path.clone()).collect();
+        columns
+            .map(|column| paths(&column.entries))
+            .rev()
+            .take(2)
+            .collect()
+    };
+    let both = [vec![inside.clone()], vec![folder.clone(), b.clone()]];
+    let start = Instant::now();
+    while columns(&mut screen) != both {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            columns(&mut screen)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    screen.shows(&[&folder, &b, &inside]);
+    screen.app.run(&ctx, CommandId::ToggleExpand);
+    screen.app.recompute_visible();
+    let now = crate::ui::views::columns::frames(screen.app.ws.tab()).into_iter();
+    let now: Vec<_> = now
+        .map(|c| c.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>())
+        .rev()
+        .collect();
+    assert_eq!(now[..2], both);
 }

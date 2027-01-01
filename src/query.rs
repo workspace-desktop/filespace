@@ -84,7 +84,8 @@ pub fn compute_visible(
     // 1. visibility + fuzzy filter -> (index, score)
     let filter_one = |fz: &mut Fuzzy, i: usize| -> Option<(usize, u32)> {
         let e = &entries[i];
-        if !base_visible(e, cfg.show_hidden, q) {
+        // (until the folder is read again after Expand, what was below it is still there)
+        if !base_visible(e, cfg.show_hidden, q) || !flatten && is_from_below(e) {
             return None;
         }
         let score = if text.is_empty() {
@@ -368,8 +369,8 @@ impl TreeCtx<'_> {
             .iter()
             .enumerate()
             .filter(|(_, e)| self.cfg.show_hidden || !e.hidden)
-            // (Until the folder is read again after Expand, those are still there. They are in the folders, too.)
-            .filter(|(_, e)| depth > 0 || !is_from_below(e))
+            // (see `compute_visible`)
+            .filter(|(_, e)| !is_from_below(e))
             .map(|(idx, e)| Item {
                 idx,
                 group: 0,
@@ -1153,6 +1154,40 @@ mod tests {
         };
         t.query.text = "zzz".into();
         assert!(run(&t, &cfg).is_empty());
+    }
+
+    /// It stays in the listing until the folder is read again. What is starred or recent has a whole path as its place.
+    #[test]
+    fn what_expand_has_found_below_is_only_shown_with_it() {
+        let places = [
+            ("a", None),
+            ("b", Some("")),
+            ("c", Some("x")),
+            ("d", Some("/x")),
+        ];
+        let all = places.map(|(name, place)| {
+            let mut entry = file(name, 0);
+            entry.rel_parent = place.map(str::to_owned);
+            entry
+        });
+        let (mut t, cfg) = (tab_with(all.into()), Config::default());
+        for mode in [
+            ViewMode::Details,
+            ViewMode::Grid,
+            ViewMode::Columns,
+            ViewMode::Tree,
+        ] {
+            t.prefs.mode = mode;
+            for (flatten, shown) in [(true, &["a", "b", "c", "d"][..]), (false, &["a", "b", "d"])] {
+                t.query.flatten = flatten;
+                let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
+                assert_eq!(names(&t, &v), shown, "{mode:?}");
+                assert_eq!(v.n_files, shown.len(), "{mode:?}");
+                let rows = tree_rows(&t, &cfg, &no_stats, &Default::default());
+                let rows: Vec<_> = rows.iter().map(|(_, e)| &e.name).collect();
+                assert_eq!(rows, shown, "{mode:?}");
+            }
+        }
     }
 
     #[test]
