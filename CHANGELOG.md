@@ -33,6 +33,8 @@ All notable changes to this project are documented here. The format follows
 - If the player crashes, the Inspector says so instead of showing a still picture.
 - Screen readers notice Filespace on current systems (with at-spi2-core 2.61 or newer, since autumn
   2026). They said nothing at all there.
+- Screen readers say which file or folder the arrow keys are at, its place among the others and
+  whether it is selected. They also say the chosen row in the command palette and other lists.
 
 ## 1 Alpha 3 (1-alpha.3) - 2026-12-31
 

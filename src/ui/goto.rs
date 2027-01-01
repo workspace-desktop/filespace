@@ -383,6 +383,20 @@ impl GoToState {
     }
 }
 
+/// List what there is for the text, if that is another one than before.
+fn follow_text(ctx: &egui::Context, state: &mut GoToState, sh: &Shared) -> bool {
+    if state.computed_for.as_deref() == Some(state.text.as_str()) {
+        return false;
+    }
+    state.computed_for = Some(state.text.clone());
+    state.selected = 0;
+    state.scroll = true;
+    state.request_completions(ctx, sh.cfg.show_hidden);
+    state.poll_completions(COMPLETION_WAIT);
+    recompute(state, sh);
+    true
+}
+
 /// Returns false when the popup should close.
 pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Workspace) -> bool {
     let _ = ws;
@@ -392,18 +406,8 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
     if palette::take_chord(ctx, false, false, true, egui::Key::ArrowUp) {
         parent_text(state);
     }
-    if state.computed_for.as_deref() != Some(state.text.as_str()) {
-        state.computed_for = Some(state.text.clone());
-        state.selected = 0;
-        state.scroll = true;
-        state.request_completions(ctx, sh.cfg.show_hidden);
-        state.poll_completions(COMPLETION_WAIT);
+    if !follow_text(ctx, state, sh) && state.poll_completions(Duration::ZERO) {
         recompute(state, sh);
-    } else if state.poll_completions(Duration::ZERO) {
-        recompute(state, sh);
-    }
-    if state.pending.is_some() {
-        ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     let keys = palette::list_keys(ctx, &mut state.selected, state.items.len());
@@ -415,6 +419,11 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
     }
     if keys.tab {
         complete(state, sh);
+        // (screen readers would say a row for the text before)
+        follow_text(ctx, state, sh);
+    }
+    if state.pending.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
     if let Some(m) = keys.accept
         && accept(state, sh, m)
@@ -497,10 +506,12 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
                 }
                 let sel = i == state.selected;
                 // (a click is for the row that was on the screen, see `crate::ui::presses`)
-                let row =
-                    |ui: &mut egui::Ui| palette::list_row(ui, &theme, &it.label, sel, 24.0, scroll);
-                let (resp, rect) = ui.push_id(it.id(), row).inner;
+                let (resp, rect) =
+                    palette::list_row(ui, &theme, (it.id(), &it.label), sel, 24.0, scroll);
                 let resp = resp.described(&it.detail);
+                if sel && is_for_older_text(state, it) {
+                    palette::unsay_row(ui);
+                }
                 if ui.is_rect_visible(rect) {
                     let (text, dim) = row_colors(&theme, sel);
                     let (glyph, color) = item_icon(it, &theme);
@@ -648,19 +659,22 @@ fn open_item(sh: &mut Shared, path: &Path, is_dir: bool, m: Modifiers) {
     }
 }
 
-/// The highlighted entry, but none that may belong to an older text. Until the worker has answered, that is any typed-path
-/// row. If the text is a folder, that folder will be the first row, so another one that is there now isn't meant. Neither is
-/// the first row, if the one that was on the screen is gone.
+/// Whether the highlighted entry may belong to an older text. Until the worker has answered, that is any typed-path row. If
+/// the text is a folder, that folder will be the first row, so another one that is there now isn't meant.
+fn is_for_older_text(state: &GoToState, highlighted: &GoItem) -> bool {
+    let will_be_folder = state.selected == 0 && state.text.trim().ends_with('/');
+    state.pending.is_some() && (will_be_folder || highlighted.section == Section::Paths)
+}
+
+/// The highlighted entry, but none that may belong to an older text, and not the first row if the one that was on the
+/// screen is gone.
 fn highlighted(state: &mut GoToState, sh: &Shared) -> Option<GoItem> {
     if state.pending.is_some() && state.poll_completions(VALIDATE_TIMEOUT / 2) {
         recompute(state, sh);
     }
-    let is_old = state.pending.is_some();
-    let is_missing = is_old && state.selected == 0 && state.text.trim().ends_with('/');
     let is_gone = state.lost_in == Some(state.frame);
     let it = state.items.get(state.selected)?;
-    let is_of_old = is_missing || is_old && it.section == Section::Paths;
-    (!is_gone && !is_of_old).then(|| it.clone())
+    (!is_gone && !is_for_older_text(state, it)).then(|| it.clone())
 }
 
 /// Enter: the highlighted entry, or the typed path when it exists and nothing is listed.
@@ -1374,6 +1388,95 @@ mod tests {
                 assert_eq!(row(true), Some(expected.unwrap_or(first)));
             }
         }
+    }
+
+    /// Enter wouldn't open such a row.
+    #[test]
+    fn a_row_for_an_older_text_is_not_said() {
+        let dir = PathBuf::from("/files");
+        let mut env = Env::new(&dir);
+        env.ctx.enable_accesskit();
+        let row = |name: &str| GoItem {
+            section: Section::Paths,
+            label: name.into(),
+            detail: String::new(),
+            path: dir.join(name),
+            is_dir: true,
+            hl: vec![],
+            complete_to: None,
+        };
+        let mut state = GoToState::new(dir.clone());
+        state.text = "/files/n".into();
+        state.computed_for = Some(state.text.clone());
+        let (tx, _requests) = crossbeam_channel::unbounded();
+        let (answers, rx) = crossbeam_channel::unbounded();
+        state.completer = Some(Completer { tx, rx });
+        state.path_items = vec![row("old")];
+        state.pending = Some(Pending {
+            generation: 1,
+            since: Instant::now(),
+        });
+        let mut said = |key: Option<egui::Key>| {
+            let press = key.map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            env.frame(Vec::from_iter(press), |ctx, sh, ws| {
+                if state.items.is_empty() {
+                    recompute(&mut state, sh);
+                }
+                assert!(show(ctx, &mut state, sh, ws));
+            });
+            env.said.clone()
+        };
+        assert_eq!(said(None), None);
+        assert_eq!(said(Some(egui::Key::Home)), None);
+        let items = vec![row("new")];
+        answers
+            .send(CompletionResp {
+                generation: 1,
+                items,
+            })
+            .unwrap();
+        assert_eq!(said(None).unwrap(), "new");
+    }
+
+    /// Tab takes the folder over that the keys are at, and the list is the one of that folder at once.
+    #[test]
+    fn tab_does_not_say_a_row_of_the_list_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        for folder in ["one/first", "two/second"] {
+            std::fs::create_dir_all(tmp.path().join(folder)).unwrap();
+        }
+        let mut env = Env::new(tmp.path());
+        env.ctx.enable_accesskit();
+        let mut state = GoToState::new(tmp.path().into());
+        state.text = format!("{}/", tmp.path().display());
+        let mut said = |key: Option<egui::Key>| {
+            let press = key.map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            env.frame(Vec::from_iter(press), |ctx, sh, ws| {
+                assert!(show(ctx, &mut state, sh, ws));
+            });
+            (env.said.clone(), state.text.clone())
+        };
+        let start = Instant::now();
+        // (the row that is chosen first is the folder itself)
+        while said(Some(egui::Key::End)).0.as_deref() != Some("two") {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (row, text) = said(Some(egui::Key::Tab));
+        assert!(text.ends_with("/two/"), "{text}");
+        assert_eq!(row, Some(display_path(&tmp.path().join("two"))));
     }
 
     #[test]

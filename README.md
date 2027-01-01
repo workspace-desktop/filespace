@@ -247,7 +247,8 @@ Its upstream licenses are included. `vendor/pulldown-cmark` contains upstream
 pulldown-cmark 0.13.6 without its tests and examples. A fix of two lines keeps the
 title of a link with very many lines from taking minutes. `vendor/accesskit_unix`
 contains upstream accesskit_unix 0.21.1 with two fixes of its version 0.22, so that
-screen readers work with at-spi2-core 2.61 and newer.
+screen readers work with at-spi2-core 2.61 and newer, and one for rows that scroll out
+of view and back, which Orca ignored.
 
 ## Install
 

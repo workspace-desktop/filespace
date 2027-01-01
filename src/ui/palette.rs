@@ -11,6 +11,7 @@ use crate::commands::CommandId;
 use crate::fs::search::Fuzzy;
 use crate::ui::{Shared, Theme, tips::Tip};
 use crate::workspace::Workspace;
+use egui::accesskit::Role;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{
     Align2, Color32, Event, FontId, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui,
@@ -166,7 +167,7 @@ pub struct ListKeys {
     /// Tab was pressed (no modifiers).
     pub tab: bool,
     pub escape: bool,
-    /// The highlighted row changed (scroll it into view).
+    /// A key for the highlighted row was used (scroll it into view). It can still be the same one, such as the only one.
     pub moved: bool,
 }
 
@@ -174,8 +175,8 @@ pub struct ListKeys {
 /// Enter/Tab/Escape are reported. All of these keys are consumed.
 pub fn list_keys(ctx: &egui::Context, selected: &mut usize, len: usize) -> ListKeys {
     let mut out = ListKeys::default();
-    let before = *selected;
     for _ in take_key(ctx, Key::ArrowUp) {
+        out.moved = true;
         if len > 0 {
             *selected = if *selected == 0 || *selected >= len {
                 len - 1
@@ -185,6 +186,7 @@ pub fn list_keys(ctx: &egui::Context, selected: &mut usize, len: usize) -> ListK
         }
     }
     for _ in take_key(ctx, Key::ArrowDown) {
+        out.moved = true;
         if len > 0 {
             *selected = if *selected + 1 >= len {
                 0
@@ -194,23 +196,32 @@ pub fn list_keys(ctx: &egui::Context, selected: &mut usize, len: usize) -> ListK
         }
     }
     for _ in take_key(ctx, Key::PageUp) {
+        out.moved = true;
         *selected = selected.saturating_sub(PAGE_ROWS);
     }
     for _ in take_key(ctx, Key::PageDown) {
+        out.moved = true;
         if len > 0 {
             *selected = (*selected + PAGE_ROWS).min(len - 1);
         }
     }
     if !take_key(ctx, Key::Home).is_empty() {
+        out.moved = true;
         *selected = 0;
     }
-    if !take_key(ctx, Key::End).is_empty() && len > 0 {
-        *selected = len - 1;
+    if !take_key(ctx, Key::End).is_empty() {
+        out.moved = true;
+        if len > 0 {
+            *selected = len - 1;
+        }
     }
     if len > 0 && *selected >= len {
         *selected = len - 1;
     }
-    out.moved = *selected != before;
+    if out.moved {
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|data| data.insert_temp(Id::new(MOVED), pass));
+    }
     out.accept = take_key(ctx, Key::Enter).into_iter().next();
     out.tab = take_key(ctx, Key::Tab).into_iter().any(|m| !m.any());
     out.escape = !take_key(ctx, Key::Escape).is_empty();
@@ -256,6 +267,12 @@ pub fn search_field_with_icon(
 ) -> Response {
     if focus {
         set_text_cursor(ui.ctx(), id, text, false);
+        let opened = Opened {
+            frame: ui.ctx().cumulative_frame_nr(),
+            pass: ui.ctx().cumulative_pass_nr(),
+            text: text.clone(),
+        };
+        ui.data_mut(|data| data.insert_temp(id.with(OPENED), opened));
     }
     let field = if let Some(parts) = &theme.parts {
         let typing = focus || ui.memory(|m| m.has_focus(id));
@@ -296,6 +313,23 @@ pub fn search_field_with_icon(
         .inner
     };
     let resp = field.show(ui, row).inner;
+    let opened = ui.data(|data| data.get_temp::<Opened>(id.with(OPENED)));
+    let now = ui.ctx().cumulative_frame_nr();
+    if opened
+        .as_ref()
+        .is_some_and(|opened| now <= opened.frame + 1)
+    {
+        // (egui only keeps the arrow keys for a field that had the keyboard before; they would lead to the file below it)
+        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+    if opened.is_some_and(|opened| opened.text != *text) {
+        ui.data_mut(|data| data.remove::<Opened>(id.with(OPENED)));
+    }
+    let is_said = || ui.ctx().accesskit_node_builder(resp.id, |_| ()).is_some();
+    if resp.changed() && is_said() {
+        // (the rows below are still those for the text before, and screen readers would say one of them)
+        ui.ctx().request_discard("other rows below the field");
+    }
     if focus || ui.ctx().memory(|m| m.focused().is_none()) {
         resp.request_focus();
     }
@@ -331,18 +365,24 @@ pub fn row_colors(theme: &Theme, selected: bool) -> (Color32, Color32) {
 
 /// Allocate one full-width list row, paint its highlight (selected / hovered) and scroll it into
 /// view when `scroll` is set. The caller paints the contents inside the returned rect. The `name`
-/// is for screen readers.
+/// is for screen readers, and so is the `key` of what the row is for: they only notice that there
+/// is another row now if it has another id. (That has the place in the list in it, too, so two rows can have one key.)
 pub fn list_row(
     ui: &mut Ui,
     theme: &Theme,
-    name: &str,
+    (key, name): (impl std::hash::Hash + std::fmt::Debug, &str),
     selected: bool,
     height: f32,
     scroll: bool,
 ) -> (Response, Rect) {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, name));
+    let row = |ui: &mut Ui| ui.allocate_exact_size(vec2(w, height), Sense::click());
+    let (rect, resp) = ui.push_id(key, row).inner;
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::SelectableLabel, true, name));
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_role(Role::ListBoxOption);
+        node.set_selected(selected);
+    });
     if ui.is_rect_visible(rect) {
         let bg = if selected {
             theme.selection
@@ -358,7 +398,52 @@ pub fn list_row(
     if scroll && selected {
         resp.scroll_to_me(None);
     }
+    if selected {
+        say_row(ui, &resp, scroll);
+    }
     (resp, rect)
+}
+
+/// What is kept for a field above a list from when it gets the keyboard until the keys are used or its text changes.
+const OPENED: &str = "opened";
+/// When that was, and the text then.
+#[derive(Clone)]
+struct Opened {
+    frame: u64,
+    pass: u64,
+    text: String,
+}
+/// The pass in which the keys were last used for the rows of a list.
+const MOVED: &str = "moved in a list";
+
+/// Tells screen readers which row the keys are at, as the keyboard stays in the field above the list. They say the name
+/// of the field first, so this waits until the keys have `moved` to another row, or the text is another one. The rows for
+/// that can come later.
+fn say_row(ui: &Ui, row: &Response, moved: bool) {
+    let Some(field) = ui.memory(|memory| memory.focused()) else {
+        return;
+    };
+    let key = field.with(OPENED);
+    if let Some(opened) = ui.data(|data| data.get_temp::<Opened>(key)) {
+        // (a list that opens scrolls, too, and a key can already come in that frame)
+        let keys = ui.data(|data| data.get_temp::<u64>(Id::new(MOVED)));
+        let moved = moved || keys.is_some_and(|pass| pass >= opened.pass);
+        if !moved || opened.frame == ui.ctx().cumulative_frame_nr() {
+            return;
+        }
+        ui.data_mut(|data| data.remove::<Opened>(key));
+    }
+    let at = row.id.accesskit_id();
+    ui.ctx()
+        .accesskit_node_builder(field, |node| node.set_active_descendant(at));
+}
+
+/// Takes back what `say_row` has said in this frame, for a row that Enter wouldn't open.
+pub fn unsay_row(ui: &Ui) {
+    if let Some(field) = ui.memory(|memory| memory.focused()) {
+        ui.ctx()
+            .accesskit_node_builder(field, |node| node.clear_active_descendant());
+    }
 }
 
 /// Dim section header ("Bookmarks", "Places"…) inside a list.
@@ -800,7 +885,8 @@ pub fn show(
                     }
                 }
                 let sel = i == state.selected;
-                let (resp, rect) = list_row(ui, &theme, row.id.label(), sel, 36.0, scroll);
+                let (resp, rect) =
+                    list_row(ui, &theme, (row.id, row.id.label()), sel, 36.0, scroll);
                 let reason = (row.id == CommandId::ConvertMedia)
                     .then_some(media_reason.as_deref())
                     .flatten();
@@ -930,7 +1016,9 @@ pub(super) mod smoke {
     use std::path::PathBuf;
 
     pub(in crate::ui) struct Env {
-        ctx: egui::Context,
+        pub(in crate::ui) ctx: egui::Context,
+        /// The name of the row that screen readers were told about, if `ctx` has accessibility on.
+        pub(in crate::ui) said: Option<String>,
         cfg: Config,
         pub(in crate::ui) user: UserData,
         theme: Theme,
@@ -951,6 +1039,7 @@ pub(super) mod smoke {
                 dirs: DirService::new(ctx.clone()),
                 assets: AssetCache::new(ctx.clone(), 16),
                 ctx,
+                said: None,
                 cfg: Config::default(),
                 user: UserData::default(),
                 theme: Theme::filespace_dark(),
@@ -979,6 +1068,7 @@ pub(super) mod smoke {
             let mut out = None;
             let Env {
                 ctx,
+                said,
                 cfg,
                 user,
                 theme,
@@ -991,7 +1081,7 @@ pub(super) mod smoke {
                 places,
             } = self;
             let c = ctx.clone();
-            c.run_ui(input, |ui| {
+            let mut output = c.run_ui(input, |ui| {
                 let mut sh = Shared {
                     cfg,
                     user,
@@ -1007,8 +1097,17 @@ pub(super) mod smoke {
                     focused_panel: ws.focused,
                 };
                 out = Some(f(ui.ctx(), &mut sh, ws));
-            })
-            .drop_without_applying_deltas();
+            });
+            *said = output
+                .platform_output
+                .accesskit_update
+                .take()
+                .and_then(|tree| {
+                    let node = |at| tree.nodes.iter().find(|(id, _)| *id == at).map(|(_, n)| n);
+                    let row = node(node(tree.focus)?.active_descendant()?)?;
+                    row.label().map(str::to_owned)
+                });
+            output.drop_without_applying_deltas();
             out.unwrap()
         }
     }
@@ -1024,6 +1123,43 @@ pub(super) mod smoke {
     }
     fn text(s: &str) -> Event {
         Event::Text(s.into())
+    }
+
+    /// The rows for a text can come some frames after it, and then none of the keys has moved to them.
+    #[test]
+    fn a_row_that_comes_late_is_said() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (theme, field) = (Theme::filespace_dark(), egui::Id::new("field"));
+        let mut typed = String::new();
+        let mut said = |events, opens, row: Option<&str>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let moved = palette::list_keys(ui.ctx(), &mut 0, row.iter().len()).moved;
+                palette::search_field(ui, &theme, field, &mut typed, "Find", opens);
+                if let Some(name) = row {
+                    palette::list_row(ui, &theme, (name, name), true, 24.0, moved);
+                }
+            });
+            let tree = output.platform_output.accesskit_update.take().unwrap();
+            output.drop_without_applying_deltas();
+            let node = |at| &tree.nodes.iter().find(|(id, _)| *id == at).unwrap().1;
+            let row = node(tree.focus).active_descendant();
+            row.map(|row| node(row).label().unwrap().to_owned())
+        };
+        assert_eq!(said(vec![], true, Some("before")), None);
+        assert_eq!(said(vec![], false, Some("before")), None);
+        assert_eq!(said(vec![text("x")], false, None), None);
+        assert_eq!(said(vec![], false, None), None);
+        assert_eq!(said(vec![], false, Some("late")).unwrap(), "late");
+        // the only row there is
+        assert_eq!(said(vec![], true, Some("only")), None);
+        assert_eq!(said(vec![], false, Some("only")), None);
+        let down = vec![key(Key::ArrowDown, Modifiers::NONE)];
+        assert_eq!(said(down, false, Some("only")).unwrap(), "only");
     }
 
     fn tmp(name: &str) -> PathBuf {

@@ -220,6 +220,9 @@ async fn process_adapter_message(
             if let Ok(index) = adapters.binary_search_by(|entry| entry.id.cmp(&id)) {
                 adapters.remove(index);
             }
+            if let Some(bus) = atspi_bus {
+                bus.forget_adapter(id);
+            }
         }
         Message::RegisterInterfaces { node, interfaces } => {
             if let Some(bus) = atspi_bus {

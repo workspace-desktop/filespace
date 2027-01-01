@@ -1323,7 +1323,8 @@ fn open_with(
             for (ri, (i, hl)) in rows.iter().enumerate() {
                 let a = &source[*i];
                 let selected = ri == s.selected;
-                let (resp, rect) = palette::list_row(ui, &theme, &a.name, selected, 26.0, scroll);
+                let (resp, rect) =
+                    palette::list_row(ui, &theme, (&a.id, &a.name), selected, 26.0, scroll);
                 let (text, dim) = row_colors(&theme, selected);
                 ui.painter().text(
                     egui::pos2(rect.left() + 16.0, rect.center().y),
@@ -1527,7 +1528,14 @@ fn search_tabs(
                 let small = egui::TextStyle::Small.resolve(ui.style());
                 for (i, r) in rows.iter().enumerate() {
                     let sel = i == *selected;
-                    let (resp, rect) = palette::list_row(ui, &theme, &r.title, sel, 26.0, scroll);
+                    let (resp, rect) = palette::list_row(
+                        ui,
+                        &theme,
+                        ((r.open, &r.path), &r.title),
+                        sel,
+                        26.0,
+                        scroll,
+                    );
                     let (text_c, dim) = row_colors(&theme, sel);
                     let glyph = if r.open.is_some() {
                         ph::FOLDER
@@ -1669,6 +1677,7 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
         palette::keep_focus(&r);
         if r.changed() {
             *selected = 0;
+            s.scroll = true;
         }
         palette::list_area(ui, "layouts_list", palette::max_list_height(ctx), |ui| {
             if rows.is_empty() {
@@ -1683,7 +1692,7 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
             let small = egui::TextStyle::Small.resolve(ui.style());
             for (i, (name, detail, hl)) in rows.iter().enumerate() {
                 let sel = i == *selected;
-                let (resp, rect) = palette::list_row(ui, &theme, name, sel, 26.0, scroll);
+                let (resp, rect) = palette::list_row(ui, &theme, (name, name), sel, 26.0, scroll);
                 let (text_c, dim) = row_colors(&theme, sel);
                 ui.painter().text(
                     egui::pos2(rect.left() + 16.0, rect.center().y),
@@ -1872,7 +1881,8 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
             let body = egui::TextStyle::Body.resolve(ui.style());
             for (i, (label, path, hl)) in rows.iter().enumerate() {
                 let sel = i == selected;
-                let (resp, rect) = palette::list_row(ui, &theme, label, sel, 26.0, scroll);
+                let (resp, rect) =
+                    palette::list_row(ui, &theme, ((label, path), label), sel, 26.0, scroll);
                 let (text_c, _) = row_colors(&theme, sel);
                 let (glyph, color) = match path {
                     Some(p) => icons::icon_for(&crate::ui::goto::fake_entry(p, false), &theme),
