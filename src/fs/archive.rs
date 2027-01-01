@@ -2878,7 +2878,7 @@ fn look_through_tar<T: ?Sized>(
     let mut names = TarNames::default();
     let mut is_first = true;
     // from an extended header, for the next file
-    let (mut long_size, mut long_name) = (None, None);
+    let (mut long_size, mut long_name) = (None, None::<(u8, Vec<u8>)>);
     // what such headers are about is still to come
     let mut is_pending = false;
     while !cancel.load(Ordering::Relaxed) {
@@ -2929,10 +2929,12 @@ fn look_through_tar<T: ?Sized>(
                     b'L' => Some(until_zero(&text)),
                     _ => name,
                 };
-                // (one name for all files: GNU tar goes by it, and others don't. Nor do they agree which of two headers
-                // counts, even if the second one has no name.)
-                names.are_unsure |= long_name.is_some() || name.is_some() && kind == b'g';
-                long_name = name.map(<[u8]>::to_vec).or(long_name);
+                // (one name for all files: GNU tar goes by it, and others don't. Nor do they agree which of two counts. And
+                // if an extended header comes after another one, GNU tar forgets the first, with the name in it.)
+                let before = long_name.as_ref().map(|(kind, _)| *kind);
+                names.are_unsure |= name.is_some() && (kind == b'g' || before.is_some())
+                    || kind == b'x' && before == Some(b'x');
+                long_name = name.map(|name| (kind, name.to_vec())).or(long_name);
                 if kind == b'x' {
                     let number = |value| std::str::from_utf8(value).ok()?.parse().ok();
                     long_size = extended(&text, b"size").and_then(number);
@@ -2956,7 +2958,7 @@ fn look_through_tar<T: ?Sized>(
             }
         }
         if !matches!(header[156], b'x' | b'g' | b'L' | b'K') {
-            names.add(&header, long_name.take());
+            names.add(&header, long_name.take().map(|(_, name)| name));
         }
         match size.checked_next_multiple_of(BLOCK) {
             Some(size) if skip(tar, size - had)? => {}
@@ -4856,6 +4858,24 @@ mod tests {
                     ("n", file, ""),
                 ],
                 0,
+            ),
+            (
+                &[
+                    ("l", "L", "b"),
+                    ("x", "x", "13 comment=a\n"),
+                    ("n", file, ""),
+                    ("m", file, ""),
+                ],
+                2,
+            ),
+            (
+                &[
+                    ("x", "x", "10 path=a\n"),
+                    ("g", "g", "13 comment=a\n"),
+                    ("n", file, ""),
+                    ("m", file, ""),
+                ],
+                2,
             ),
             (
                 &[
