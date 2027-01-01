@@ -558,8 +558,41 @@ fn a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file() {
     assert!(selected.exists());
 }
 
-/// Nor must a press right beside the row, which egui takes for one on it. (On a touch screen, what is under the pointer
-/// there is the list.)
+/// The button that jumps to the bottom is still there then, but it does nothing any more.
+#[test]
+fn files_stay_selected_when_a_key_does_what_the_held_button_would() {
+    let name = "files_stay_selected_when_a_key_does_what_the_held_button_would";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let mut screen = Screen::new(dir);
+    screen.app.cfg.animations = false;
+    screen.step = 0.01;
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    screen.app.ws.tab_mut().selection = [files[3].clone()].into();
+    let id = egui::Id::new(("f_jump", screen.app.ws.tab().id, CommandId::JumpToBottom));
+    let button = |screen: &Screen| screen.ctx.read_response(id).unwrap();
+    let [there, press, release] = click(button(&screen).rect.center());
+    screen.take(&[there, press], 0);
+    let keys = key(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT);
+    screen.frame(keys);
+    (0..4).for_each(|_| drop(screen.frame(vec![])));
+    assert!(
+        !button(&screen).sense.interactive(),
+        "it isn't at the bottom"
+    );
+    screen.frame(release);
+    assert_eq!(screen.app.ws.tab().targets(), &files[3..4]);
+}
+
+/// A press right beside the row with the cursor is one on it for egui, also if it gets lost. (On a touch screen, what is
+/// under the pointer there is the list.)
 #[test]
 fn a_click_beside_the_cursor_that_gets_lost_does_not_delete_another_file() {
     let name = "a_click_beside_the_cursor_that_gets_lost_does_not_delete_another_file";
@@ -625,39 +658,6 @@ fn a_click_beside_the_cursor_that_gets_lost_does_not_delete_another_file() {
     }
     std::thread::sleep(Duration::from_millis(200));
     assert!(selected.exists());
-}
-
-/// The button that jumps to the bottom is still there then, but it does nothing any more.
-#[test]
-fn files_stay_selected_when_a_key_does_what_the_held_button_would() {
-    let name = "files_stay_selected_when_a_key_does_what_the_held_button_would";
-    let Some(profile) = own_profile(name) else {
-        return;
-    };
-    let dir = profile.join("files");
-    fs::create_dir(&dir).unwrap();
-    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
-    for file in &files {
-        fs::write(file, "").unwrap();
-    }
-    let mut screen = Screen::new(dir);
-    screen.app.cfg.animations = false;
-    screen.step = 0.01;
-    screen.shows(&files.iter().collect::<Vec<_>>());
-    screen.app.ws.tab_mut().selection = [files[3].clone()].into();
-    let id = egui::Id::new(("f_jump", screen.app.ws.tab().id, CommandId::JumpToBottom));
-    let button = |screen: &Screen| screen.ctx.read_response(id).unwrap();
-    let [there, press, release] = click(button(&screen).rect.center());
-    screen.take(&[there, press], 0);
-    let keys = key(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT);
-    screen.frame(keys);
-    (0..4).for_each(|_| drop(screen.frame(vec![])));
-    assert!(
-        !button(&screen).sense.interactive(),
-        "it isn't at the bottom"
-    );
-    screen.frame(release);
-    assert_eq!(screen.app.ws.tab().targets(), &files[3..4]);
 }
 
 /// As above, but a key that is held has opened the other tab, or the list scrolls after the click.
