@@ -215,7 +215,8 @@ impl Tip for Response {
 }
 
 /// A label of one line. If it is cut off, a tooltip shows all of it. egui's own one can end with a single word, and only its
-/// layout knows whether the label is cut off, so this also paints the label, as egui does.
+/// layout knows whether the label is cut off, so this also paints the label, as egui does. (`Label::selectable` and
+/// `Label::show_tooltip_when_elided` have no effect here.)
 pub fn one_line(label: Label) -> impl Widget {
     |ui: &mut Ui| {
         let (at, text, label) = label.truncate().layout_in_ui(ui);

@@ -170,7 +170,8 @@ pub fn no_lone_word(ctx: &egui::Context, text: &str) -> String {
     keep_what_fits(ctx, text, &font, style.spacing.tooltip_width)
 }
 
-/// The same for a text in `ui`. Not for what people can copy if there is a name or a path in it, as it gets other spaces.
+/// The same for a text in `ui`. Not for what people can copy if there is a name or a path in it, as it gets other spaces,
+/// and a path can get a line break.
 pub fn no_lone_word_in(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> String {
     no_lone_word_within(ui, text, &style.resolve(ui.style()), ui.available_width())
 }
@@ -195,30 +196,36 @@ pub fn beside_icon(ui: &egui::Ui, text: &str) -> String {
 }
 
 fn keep_what_fits(ctx: &egui::Context, text: &str, font: &egui::FontId, room: f32) -> String {
-    // (the edges of letters are rounded)
-    let fits = |part: &str| width_of(ctx, part, font) + 2.0 <= room;
     in_each_line(text, |line| {
-        let words = last_two_words(line).filter(|words| fits(&line[words.clone()]));
-        let words = words.or_else(|| last_name(line).filter(|name| fits(&line[name.clone()])))?;
+        // (the edges of letters are rounded, and a space at the end needs room as well)
+        let fits = |from: usize| width_of(ctx, &line[from..], font) + 2.0 <= room;
+        let words = last_two_words(line).filter(|words| fits(words.start));
+        let words = words.or_else(|| last_name(line).filter(|name| fits(name.start)))?;
         let kept = join(line, &words);
         // With everything after the space before them, they go to the next line as a whole.
         let from = line[..words.start].rfind(' ').map_or(0, |at| at + 1);
-        let place = [&line[..words.start], &line[words.clone()]].map(|part| part.chars().count());
-        if fits(&line[from..words.end]) || stays_whole(ctx, &kept, place.into(), font, room) {
+        if fits(from) {
             return Some(kept);
         }
-        // (this is after a `/` or a `-`)
-        let (before, words) = kept.split_at(words.start);
+        // (the name of a file isn't cut at a `-` in it either)
+        let name = line[from..words.start].rfind('/').map(|at| from + at + 1);
+        let start = name.filter(|name| fits(*name)).unwrap_or(words.start);
+        let place = (&line[..start], &line[start..words.end]);
+        if stays_whole(ctx, &kept, place, font, room) {
+            return Some(kept);
+        }
+        let (before, words) = kept.split_at(start);
         Some([before, words].join("\n"))
     })
 }
 
-/// Whether `count` letters of `line` from `first` on are in one row. Where there is no space before them, a line ends at some
-/// punctuation, and that can be in them, such as the dot in the name of a file.
+/// Whether `part` is in one row if `line` is laid out, which is `before`, `part` and maybe spaces. (They are only counted, as
+/// `line` has other spaces.) Without a space before it, a line ends at some punctuation, and that can be in it, such as the
+/// dot in the name of a file.
 fn stays_whole(
     ctx: &egui::Context,
     line: &str,
-    (first, count): (usize, usize),
+    (before, part): (&str, &str),
     font: &egui::FontId,
     room: f32,
 ) -> bool {
@@ -226,7 +233,8 @@ fn stays_whole(
     let drawn = ctx.fonts_mut(|fonts| fonts.layout_job(job));
     let rows = drawn.rows.iter().enumerate();
     let rows = rows.flat_map(|(n, row)| row.glyphs.iter().map(move |_| n));
-    let mut rows = rows.skip(first).take(count);
+    let rows = rows.skip(before.chars().count());
+    let mut rows = rows.take(part.chars().count());
     rows.next()
         .is_some_and(|row| rows.all(|other| other == row))
 }
@@ -2230,8 +2238,13 @@ mod tests {
             (13., "Financial Report.pdf"),
             (13., "Report.pdf"),
             (13., "a_folder-with.all/"),
+            (13., "Report.pdf "),
+            (13., "Financial- Report.pdf"),
+            (13., "Screenshot_2027-01-01 12-00.png"),
             (26., "Financial Report.pdf"),
             (26., "Report.pdf"),
+            (26., "Report.pdf "),
+            (26., "Financial- Report.pdf"),
         ] {
             let ctx = egui::Context::default();
             let font = egui::FontId::proportional(size);
