@@ -1031,12 +1031,7 @@ fn keys_are_for_the_dialog_in_front() {
         repeat: false,
         modifiers: Default::default(),
     };
-    let message = || {
-        Some(Popup::Dialog(Dialog::Message {
-            title: "Done".into(),
-            message: String::new(),
-        }))
-    };
+    let message = || Some(Popup::Dialog(Dialog::About { copied: false }));
     let open = |app: &mut FilespaceApp| {
         app.popup = message();
         frame(app, None);

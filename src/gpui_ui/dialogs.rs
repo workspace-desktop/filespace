@@ -260,9 +260,9 @@ impl Filespace {
             Modal::Batch(_) => "Batch rename",
             Modal::Types => "File types",
             Modal::Dialog(dialog) => match dialog {
-                Dialog::Confirm { title, .. }
-                | Dialog::Prompt { title, .. }
-                | Dialog::Message { title, .. } => title.as_str(),
+                Dialog::Confirm { title, .. } | Dialog::Prompt { title, .. } => title.as_str(),
+                Dialog::About { .. } => CommandId::About.label(),
+                Dialog::Shortcuts(_) => CommandId::KeyboardShortcuts.label(),
                 Dialog::Run { .. } => dialogs::RUN_OR_OPEN,
                 Dialog::Properties { .. } => "Properties",
                 Dialog::OpenWith { .. } => "Open with",
@@ -448,8 +448,13 @@ impl Filespace {
                     );
                 }
             }
-            Modal::Dialog(Dialog::Confirm { message, .. } | Dialog::Message { message, .. }) => {
-                rows = rows.child(message.clone())
+            Modal::Dialog(Dialog::Confirm { message, .. }) => rows = rows.child(message.clone()),
+            Modal::Dialog(Dialog::About { .. }) => {
+                use crate::ui::about::{LICENSE, WHAT, details};
+                rows = rows.child(format!("{}\n\n{WHAT}\n\n{LICENSE}", details()))
+            }
+            Modal::Dialog(Dialog::Shortcuts(_)) => {
+                rows = rows.child(crate::ui::shortcuts::text(&self.core.cfg))
             }
             Modal::Dialog(Dialog::Run {
                 file,

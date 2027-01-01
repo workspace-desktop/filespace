@@ -1019,14 +1019,14 @@ pub(super) mod smoke {
         pub(in crate::ui) ctx: egui::Context,
         /// The name of the row that screen readers were told about, if `ctx` has accessibility on.
         pub(in crate::ui) said: Option<String>,
-        cfg: Config,
+        pub(in crate::ui) cfg: Config,
         pub(in crate::ui) user: UserData,
         theme: Theme,
         dirs: DirService,
         clip: FileClipboard,
         assets: AssetCache,
-        actions: Vec<Action>,
-        open_popup: Option<Popup>,
+        pub(in crate::ui) actions: Vec<Action>,
+        pub(in crate::ui) open_popup: Option<Popup>,
         ws: Workspace,
         places: Vec<(String, PathBuf)>,
     }
@@ -1488,10 +1488,8 @@ pub(super) mod smoke {
             },
             dialogs::Dialog::Layouts { selected: 0 },
             dialogs::Dialog::NewDocument { dir: d.clone() },
-            dialogs::Dialog::Message {
-                title: "Hi".into(),
-                message: "There".into(),
-            },
+            dialogs::Dialog::About { copied: false },
+            dialogs::Dialog::Shortcuts(Default::default()),
         ];
         for dl in all.iter_mut() {
             assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, dl, sh, ws)));
@@ -1545,10 +1543,6 @@ pub(super) mod smoke {
             then: Action::Run(CommandId::CloseTab),
             enter: true,
         };
-        let message = |text: &str| Dialog::Message {
-            title: "Done".into(),
-            message: text.into(),
-        };
         let run = |command: &str| Dialog::Run {
             file: Runnable {
                 file: ProgramStamp {
@@ -1574,10 +1568,9 @@ pub(super) mod smoke {
             let area = egui::AreaState::load(&env.ctx, egui::Id::new(id));
             area.unwrap().size.unwrap().y
         };
-        for id in ["filespace_confirm", "filespace_message", "filespace_run"] {
+        for id in ["filespace_confirm", "filespace_run"] {
             let dialog = |text: &str| match id {
                 "filespace_confirm" => confirm(text),
-                "filespace_message" => message(text),
                 _ => run(text),
             };
             let alone = height(&mut Env::new(&d), id, dialog("short"));

@@ -237,6 +237,12 @@ impl<'a> Row<'a> {
             self.icon_color
                 .unwrap_or(if checked { color } else { muted })
         };
+        let name = self.label.text().to_owned();
+        // (an arrow there is only for the eyes)
+        let trailing = self.trailing.as_ref().map(|text| text.text().to_owned());
+        let keys = trailing.filter(|text| text.contains(char::is_alphanumeric));
+        let more = keys.into_iter().chain([self.about.clone()]);
+        let more = more.filter(|text| !text.is_empty()).collect::<Vec<_>>();
         let font = TextStyle::Button.resolve(ui.style());
         let icon_size = font.size.max(16.0);
         let slot = Id::new("menu-icon");
@@ -316,9 +322,10 @@ impl<'a> Row<'a> {
         if row.gained_focus() {
             row.scroll_to_me(None);
         }
+        let response = row.response.called(&name).described(&more.join(", "));
         match open {
-            true => row.response.tip_beside_menu(about),
-            false => row.response.tip(about),
+            true => response.tip_beside_menu(about),
+            false => response.tip(about),
         }
     }
 }

@@ -3,6 +3,7 @@
 //! frame is drawn. Per-tab view state (cursor, selection, scroll, inline rename) is mutated
 //! directly by the views since it is pure UI state.
 
+pub mod about;
 pub mod assets;
 pub mod batch_rename;
 pub mod chrome;
@@ -30,6 +31,7 @@ pub mod panel;
 pub mod playlist_view;
 pub mod preload;
 pub mod presses;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod source_control;
 pub mod sysicons;

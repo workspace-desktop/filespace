@@ -155,6 +155,7 @@ commands! {
     Undo => ("Edit", "Undo", "Undo the last file operation (rename, move, trash)", ["Ctrl+Z"]),
     // Tools
     CommandPalette => ("Tools", "Command Palette", "Search and run any command", ["Ctrl+Shift+P", "F1"]),
+    KeyboardShortcuts => ("Tools", "Keyboard Shortcuts", "Show which keys there are, and what they do", ["Ctrl+?"]),
     OpenTerminal => ("Tools", "Open Terminal Here", "Open a terminal in the current folder", ["Ctrl+Alt+T", "F4"]),
     OpenScriptsFolder => ("Tools", "Open Scripts Folder", "Open the folder for your own scripts (shown under Scripts ▸ in the item menu; Nautilus scripts work too)", []),
     RestoreFromTrash => ("Edit", "Restore From Trash", "Put trashed items back where they came from", []),
@@ -166,7 +167,7 @@ commands! {
     AddBookmark => ("Tools", "Bookmark Folder", "Add the current folder (or selected folder) to Quick Access", ["Ctrl+Shift+B"]),
     Options => ("Tools", "Options", "Open searchable options", ["Ctrl+Comma"]),
     ToggleTheme => ("Tools", "Toggle Light/Dark", "Switch between light and dark color schemes", []),
-    About => ("Tools", "About Filespace", "Version, tips and the most useful shortcuts", []),
+    About => ("Tools", "About Filespace", "The version, where to read and ask more, and the license", []),
     Quit => ("Tools", "Quit", "Quit Filespace", ["Ctrl+Q"]),
 }
 
@@ -377,9 +378,10 @@ impl Chord {
         if c.key.is_empty() { None } else { Some(c) }
     }
 
-    /// Keys that need Shift on some keyboards only: "+" is Shift+= on US ones. With and without it, they are the same.
+    /// Keys that need Shift on some keyboards only, or where that goes without saying: "+" is Shift+= on US ones, and "?"
+    /// has Shift on most. With and without it, they are the same.
     pub fn ignores_shift(&self) -> bool {
-        let keys = ["Plus", "Equals", "Minus", "=", "-", "−"];
+        let keys = ["Plus", "Equals", "Minus", "=", "-", "−", "?"];
         keys.iter().any(|key| self.key.eq_ignore_ascii_case(key))
     }
 

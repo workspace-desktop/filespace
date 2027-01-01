@@ -580,6 +580,18 @@ fn everything_has_a_name() {
         (CommandId::NewFolder, "TextInput: Name"),
         (CommandId::Compress, "ComboBox: Format"),
         (CommandId::Rename, "TextInput: New name"),
+        (
+            CommandId::About,
+            "Button: Ask or report a problem, https://github.com/workspace-desktop/filespace/discussions",
+        ),
+        (
+            CommandId::About,
+            "Button: Copy Details, The version and your system, for a report about a problem",
+        ),
+        (
+            CommandId::KeyboardShortcuts,
+            "Button: Home Folder, Alt+Home, Go to your home folder",
+        ),
     ] {
         let path = dir.join("notes.md");
         let tab = window.app.ws.tab_mut();

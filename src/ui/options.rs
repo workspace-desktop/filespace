@@ -1056,6 +1056,7 @@ pub fn key_name(key: Key) -> String {
         Key::Minus => "Minus".into(),
         Key::Comma => "Comma".into(),
         Key::Space => "Space".into(),
+        Key::Questionmark => "?".into(),
         k => k.name().to_string(),
     }
 }

@@ -5,8 +5,15 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- "Keyboard Shortcuts" in the main menu (`Ctrl+?`) shows all keys in a window of their own, with a
+  search. They are the ones you have now, and a click on one leads to where you change it.
+
 ### Changed
 
+- "About Filespace" has the version, links, the license and a button that copies what a report about
+  a problem needs. The shortcuts that were in there have their own window.
 - Filespace is under the GNU General Public License, version 3, from this version on, as the Workspace
   desktop is. The versions up to 1 Alpha 3 stay under the Apache License 2.0.
 

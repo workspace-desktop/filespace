@@ -53,13 +53,12 @@ pub fn csd() -> bool {
 /// Whether the window is transparent with rounded corners (only meaningful with CSD).
 pub fn rounded_supported() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| {
-        csd()
-            && env_flag("FILESPACE_ROUNDED").unwrap_or_else(|| {
-                std::env::var_os("WAYLAND_DISPLAY").is_some()
-                    || std::env::var_os("WAYLAND_SOCKET").is_some()
-            })
-    })
+    *V.get_or_init(|| csd() && env_flag("FILESPACE_ROUNDED").unwrap_or_else(on_wayland))
+}
+
+/// Whether the window is on Wayland, and not on X11.
+pub fn on_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
 }
 
 /// Viewport options for the main window (used by `main.rs`).
@@ -518,6 +517,8 @@ pub fn main_menu_button(ui: &Ui, sh: &mut Shared, rect: Rect) {
         );
         menu::command(ui, sh, None, "Command Palette", CommandId::CommandPalette);
         menu::command(ui, sh, None, "Preferences", CommandId::Options);
+        let keys = CommandId::KeyboardShortcuts;
+        menu::command(ui, sh, None, keys.label(), keys);
         menu::command(ui, sh, None, "About Filespace", CommandId::About);
         menu::separator(ui);
         menu::command(ui, sh, None, "Quit", CommandId::Quit);

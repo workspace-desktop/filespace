@@ -386,10 +386,7 @@ fn only_the_file_that_was_selected_is_deleted() {
     screen.shows(&[&two, &three]);
 
     // and one that was there gets every key
-    screen.app.popup = Some(Popup::Dialog(Dialog::Message {
-        title: "Done".into(),
-        message: String::new(),
-    }));
+    screen.app.popup = Some(Popup::Dialog(Dialog::About { copied: false }));
     screen.frame(vec![]);
     screen.frame(vec![]);
     screen.take(&[&down[..], &enter].concat(), 0);
@@ -3144,4 +3141,21 @@ fn expanding_a_filtered_tree_sorts_it_at_once() {
         .rev()
         .collect();
     assert_eq!(now[..2], both);
+}
+
+/// "?" has Shift on most keyboards, but not on all.
+#[test]
+fn a_question_mark_shows_the_shortcuts() {
+    let Some(profile) = own_profile("a_question_mark_shows_the_shortcuts") else {
+        return;
+    };
+    let mut screen = Screen::new(profile);
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    for modifiers in [ctrl | Modifiers::SHIFT, ctrl] {
+        screen.frame(vec![]);
+        screen.frame(key(Key::Questionmark, modifiers));
+        let popup = screen.app.popup.take();
+        let is_shown = matches!(popup, Some(Popup::Dialog(Dialog::Shortcuts(_))));
+        assert!(is_shown, "{modifiers:?}");
+    }
 }

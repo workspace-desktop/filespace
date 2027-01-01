@@ -1570,17 +1570,8 @@ impl FilespaceApp {
                 self.user_dirty = true;
                 self.toast("Recent locations cleared");
             }
-            About => {
-                self.popup = Some(Popup::Dialog(Dialog::Message {
-                    title: format!("Filespace {}", crate::launch_args::version()),
-                    message: "A fast, keyboard- and mouse-friendly file manager for Linux.\n\n\
-                              Ctrl+L  GoTo a path · Ctrl+Shift+P  command palette · Ctrl+E  expand (search all subfolders)\n\
-                              Space  Inspector · F2  rename (batch rename for several) · Ctrl+S / Ctrl+Shift+S  split\n\
-                              Just start typing to filter the current folder.\n\n\
-                              Templates: files in ~/Templates appear under New Document."
-                        .into(),
-                }))
-            }
+            About => self.popup = Some(Popup::Dialog(Dialog::About { copied: false })),
+            KeyboardShortcuts => self.popup = Some(Popup::Dialog(Dialog::Shortcuts(Default::default()))),
             Options => self.popup = Some(Popup::Options(Box::new(ui::options::OptionsState::new(&self.cfg)))),
             ToggleTheme => {
                 let dark = self.theme.dark;

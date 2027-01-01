@@ -20,6 +20,8 @@ pub trait Tip {
     fn tip_if_cut(&self, rect: Rect, text: &Galley);
     /// What a screen reader says for a button that is only an icon, or for a field, if there is no name yet.
     fn named(self, name: &str) -> Response;
+    /// What a screen reader says instead of the text on a button, which has an icon or its keys in it.
+    fn called(self, name: &str) -> Response;
     /// What a screen reader says after the name.
     fn described(self, text: &str) -> Response;
     /// The same for a row whose icon is a check box or a radio button (`role`), and shows whether it is `on`.
@@ -140,6 +142,12 @@ impl Tip for Response {
             }
             give_name(node, name);
         });
+        self
+    }
+
+    fn called(self, name: &str) -> Response {
+        self.ctx
+            .accesskit_node_builder(self.id, |node| node.set_label(name));
         self
     }
 
