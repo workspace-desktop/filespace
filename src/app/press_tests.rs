@@ -545,12 +545,12 @@ fn a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file() {
     assert!(selected.exists());
 }
 
-/// Nor does a press right beside the row, which egui takes for one on it, lead to a click when the row is back. (With a
-/// touch screen, what is under the pointer there is the list.)
+/// Nor must a press right beside the row, which egui takes for one on it. (On a touch screen, what is under the pointer
+/// there is the list.)
 #[test]
-fn a_click_beside_the_cursor_that_gets_lost_opens_nothing() {
-    let Some(profile) = own_profile("a_click_beside_the_cursor_that_gets_lost_opens_nothing")
-    else {
+fn a_click_beside_the_cursor_that_gets_lost_does_not_delete_another_file() {
+    let name = "a_click_beside_the_cursor_that_gets_lost_does_not_delete_another_file";
+    let Some(profile) = own_profile(name) else {
         return;
     };
     let dir = profile.join("files");
@@ -560,15 +560,8 @@ fn a_click_beside_the_cursor_that_gets_lost_opens_nothing() {
     for file in &files {
         fs::write(file, "").unwrap();
     }
-    let mut screen = Screen::new(dir.clone());
-    screen.ctx.enable_accesskit();
-    screen.app.cfg.animations = false;
-    screen.app.cfg.click_mode = crate::config::ClickMode::SingleFolders;
-    // (or the button is held for too long to be a click)
-    screen.step = 0.01;
-    let ctx = screen.ctx.clone();
-    screen.app.run(&ctx, CommandId::ViewColumns);
-    screen.shows(&[cursor].into_iter().chain(&files).collect::<Vec<_>>());
+    let all: Vec<_> = [cursor].into_iter().chain(&files).collect();
+    let selected = &files[3];
     let touch = |phase| Event::Touch {
         device_id: egui::TouchDeviceId(1),
         id: egui::TouchId(1),
@@ -576,33 +569,57 @@ fn a_click_beside_the_cursor_that_gets_lost_opens_nothing() {
         pos: egui::Pos2::ZERO,
         force: None,
     };
-    screen.frame(vec![touch(egui::TouchPhase::Start)]);
-    screen.frame(vec![touch(egui::TouchPhase::End)]);
-    for is_lost in [false, true] {
-        let tab = screen.app.ws.tab_mut();
-        tab.cursor = Some(cursor.clone());
-        tab.jump = Some(Edge::Top);
-        (0..4).for_each(|_| drop(screen.frame(vec![])));
-        let row = screen.row(cursor).unwrap();
-        let [there, press, release] = click(row.center_bottom() + egui::vec2(0., 1.));
-        screen.take(&[there, press], 0);
-        if is_lost {
-            screen.app.ws.tab_mut().jump = Some(Edge::Bottom);
-            (0..4).for_each(|_| drop(screen.frame(vec![])));
-            assert!(screen.row(cursor).is_none_or(|row| !row.is_positive()));
-            screen.app.ws.tab_mut().jump = Some(Edge::Top);
-            (0..4).for_each(|_| drop(screen.frame(vec![])));
-            assert!(screen.row(cursor).is_some_and(|row| row.is_positive()));
+    for has_reader in [false, true] {
+        let mut screen = Screen::new(dir.clone());
+        if has_reader {
+            screen.ctx.enable_accesskit();
         }
+        screen.app.cfg.animations = false;
+        screen.app.cfg.click_mode = crate::config::ClickMode::SingleFolders;
+        // (or the button is held for too long to be a click)
+        screen.step = 0.01;
+        let ctx = screen.ctx.clone();
+        screen.app.run(&ctx, CommandId::ViewColumns);
+        screen.shows(&all);
+        screen.frame(vec![touch(egui::TouchPhase::Start)]);
+        screen.frame(vec![touch(egui::TouchPhase::End)]);
+        let press_beside = |screen: &mut Screen| {
+            let tab = screen.app.ws.tab_mut();
+            tab.selection = [selected.clone()].into();
+            tab.cursor = Some(cursor.clone());
+            tab.jump = Some(Edge::Top);
+            (0..4).for_each(|_| drop(screen.frame(vec![])));
+            let row = screen.row(cursor).unwrap();
+            let [there, press, release] = click(row.center_bottom() + egui::vec2(0., 1.));
+            screen.take(&[there, press], 0);
+            release
+        };
+        for (ends, is_back) in [(0, false), (1, false), (0, true), (1, true)] {
+            let release = press_beside(&mut screen);
+            screen.app.ws.tab_mut().jump = Some(Edge::Bottom);
+            for n in 0..6 {
+                screen.frame(vec![]);
+                // (it stays away for as long as the button is held)
+                assert!(n < 3 || screen.row(cursor).is_none(), "{n}");
+            }
+            if is_back {
+                screen.app.ws.tab_mut().jump = Some(Edge::Top);
+                (0..4).for_each(|_| drop(screen.frame(vec![])));
+                assert!(screen.row(cursor).is_some_and(|row| row.is_positive()));
+            }
+            screen.take(&[release, key(Key::Delete, Modifiers::NONE)], ends);
+            let tab = screen.app.ws.tab();
+            assert_eq!(tab.location, dir, "{has_reader} {ends} {is_back}");
+            assert!(tab.targets().is_empty(), "{has_reader} {ends} {is_back}");
+        }
+        // (if it stays where it is, the folder opens)
+        let release = press_beside(&mut screen);
         screen.frame(release);
         screen.frame(vec![]);
-        let location = &screen.app.ws.tab().location;
-        assert_eq!(location, if is_lost { &dir } else { cursor });
-        screen
-            .app
-            .navigate(None, dir.clone(), Destination::CurrentTab);
-        screen.shows(&[cursor].into_iter().chain(&files).collect::<Vec<_>>());
+        assert_eq!(&screen.app.ws.tab().location, cursor);
     }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(selected.exists());
 }
 
 /// The button that jumps to the bottom is still there then, but it does nothing any more.

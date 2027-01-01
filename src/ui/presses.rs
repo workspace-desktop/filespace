@@ -11,6 +11,7 @@
 
 use egui::{
     AreaState, Context, DragAndDrop, Event, FullOutput, Id, LayerId, PointerButton, RawInput,
+    WidgetRect,
 };
 use std::num::NonZeroUsize;
 
@@ -373,8 +374,7 @@ fn is_side(event: &Event) -> bool {
     matches!(event, Event::PointerButton { button, .. } if [Extra1, Extra2].contains(button))
 }
 
-/// What is under the pointer when its button is pressed or let go, or else the nearest that egui
-/// takes for it.
+/// What egui gives the button to that is pressed or let go: what is under the pointer, or else the nearest.
 fn under(ctx: &Context, event: &Event) -> Option<Id> {
     let Event::PointerButton { pos, .. } = event else {
         return None;
@@ -382,18 +382,30 @@ fn under(ctx: &Context, event: &Event) -> Option<Id> {
     let mut layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
     // (clicks go through messages)
     layers.retain(|l| AreaState::load(ctx, l.id).is_none_or(|area| area.interactable));
-    let (mut far, mut nearest) = (ctx.global_style().interaction.interact_radius, None);
+    let radius = ctx.global_style().interaction.interact_radius;
     ctx.viewport(|v| {
         let widgets = |layer: &LayerId| v.prev_pass.widgets.get_layer(*layer);
-        for widget in layers.iter().flat_map(widgets) {
-            let away = widget.interact_rect.distance_to_pos(*pos);
-            // (the last one is on top)
-            if widget.enabled && widget.sense.interactive() && away <= far {
-                (far, nearest) = (away, Some(widget.id));
-            }
+        let near = || {
+            let widgets = layers.iter().flat_map(widgets);
+            let widgets = widgets.filter(|w| w.enabled && w.sense.interactive());
+            let widgets = widgets.map(|w| (w.interact_rect.distance_to_pos(*pos), w));
+            widgets.filter(|(away, _)| *away <= radius)
+        };
+        // (the last one is on top)
+        let nearer = |a: &(f32, &WidgetRect), b: &(f32, &WidgetRect)| b.0.total_cmp(&a.0);
+        let (_, nearest) = near().max_by(nearer)?;
+        if nearest.sense.senses_click() {
+            return Some(nearest.id);
         }
-    });
-    nearest
+        // A list that is scrolled by touch is under its rows. A click between two of them is for the nearer one.
+        let clicks = near().filter(|(_, w)| w.sense.senses_click());
+        let row = clicks.max_by(nearer).filter(|(away, w)| {
+            *away > 0.
+                && w.layer_id == nearest.layer_id
+                && nearest.interact_rect.contains_rect(w.interact_rect)
+        });
+        Some(row.map_or(nearest.id, |(_, w)| w.id))
+    })
 }
 
 /// Whether all events of a frame go `together` to one pass, as egui does it: for a question or a

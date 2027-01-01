@@ -1310,13 +1310,8 @@ pub fn say_cursor(ui: &Ui, sh: &Shared, tab: &mut Tab, focused: bool) {
         return;
     }
     let row = Id::new(("row", tab.id, &e.path));
-    // (or egui would still give it the click when it is back, and nobody would notice that it was gone. egui can also give
-    // it a press right beside it.)
-    let is_held = || {
-        ctx.read_response(row)
-            .is_some_and(|row| row.is_pointer_button_down_on())
-    };
-    if !drawn && (crate::ui::presses::pressed_on(ctx) == Some(row) || is_held()) {
+    // (or egui would still give it the click when it is back, and nobody would notice that it was gone)
+    if !drawn && crate::ui::presses::pressed_on(ctx) == Some(row) {
         return;
     }
     if !drawn {
