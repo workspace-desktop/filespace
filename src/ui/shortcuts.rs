@@ -157,33 +157,6 @@ fn next_row(rows: &[(Id, Rect)], from: Rect, way: Key) -> Option<Id> {
     Some(there.min_by(|a, b| far(a).total_cmp(&far(b)))?.0)
 }
 
-/// The next press of an arrow key, if none for the button comes before it.
-fn take_arrow(ctx: &egui::Context) -> Option<Key> {
-    ctx.input_mut(|i| {
-        let pressed = |event: &Event| match event {
-            Event::Key {
-                key:
-                    key @ (Key::ArrowUp
-                    | Key::ArrowDown
-                    | Key::ArrowLeft
-                    | Key::ArrowRight
-                    | Key::Enter
-                    | Key::Space),
-                pressed: true,
-                ..
-            } => Some(*key),
-            _ => None,
-        };
-        let mut all = i.events.iter().enumerate();
-        let (at, key) = all.find_map(|(at, event)| Some((at, pressed(event)?)))?;
-        if matches!(key, Key::Enter | Key::Space) {
-            return None;
-        }
-        i.events.remove(at);
-        Some(key)
-    })
-}
-
 /// The arrow keys lead from one shortcut to the next. (egui would also go to what is behind the window, if that is nearer,
 /// and nothing there can have the keyboard.)
 fn arrow_keys(ctx: &egui::Context, rows: &[(Id, Rect)], field: Id) {
@@ -202,6 +175,28 @@ fn arrow_keys(ctx: &egui::Context, rows: &[(Id, Rect)], field: Id) {
             }
         });
     }
+}
+
+/// The next press of an arrow key. (There can be several while one is held.)
+fn take_arrow(ctx: &egui::Context) -> Option<Key> {
+    use Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+    ctx.input_mut(|i| {
+        let arrow = |event: &Event| match event {
+            Event::Key {
+                key: key @ (ArrowUp | ArrowDown | ArrowLeft | ArrowRight),
+                pressed: true,
+                ..
+            } => Some(*key),
+            _ => None,
+        };
+        let (at, key) = i
+            .events
+            .iter()
+            .enumerate()
+            .find_map(|(at, event)| Some((at, arrow(event)?)))?;
+        i.events.remove(at);
+        Some(key)
+    })
 }
 
 /// The options with the keys, those of `id` or all of them.
@@ -228,6 +223,8 @@ pub fn show(ctx: &egui::Context, state: &mut State, sh: &mut Shared) -> bool {
     // (the keyboard stays in the field, so these are free)
     let mut scroll = 0.0;
     if ctx.memory(|m| m.has_focus(field)) {
+        // (in its first frame, egui doesn't know yet that it keeps the arrow keys, and would go to what is nearest)
+        ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
         for (key, by) in [
             (Key::ArrowDown, line * 2.0),
             (Key::ArrowUp, line * -2.0),
@@ -261,6 +258,8 @@ pub fn show(ctx: &egui::Context, state: &mut State, sh: &mut Shared) -> bool {
             .min_scrolled_height(list_height)
             // (or the window would jump while something is typed)
             .auto_shrink([false, false])
+            // (or it would still scroll on when the keyboard has gone to a shortcut)
+            .animated(false)
             .show(ui, |ui| {
                 if scroll != 0.0 {
                     ui.scroll_with_delta(vec2(0.0, -scroll));
@@ -524,9 +523,6 @@ mod tests {
     fn the_arrow_keys_never_lead_out_of_view() {
         let mut env = Env::new(std::path::Path::new("/"));
         env.screen = vec2(800.0, 480.0);
-        let at_once = egui::style::ScrollAnimation::none();
-        env.ctx
-            .all_styles_mut(|style| style.scroll_animation = at_once);
         let mut state = State::default();
         let mut press = |key: Option<Key>| {
             let event = key.map(|key| Event::Key {
@@ -541,8 +537,13 @@ mod tests {
             let at = env.ctx.memory(|m| m.focused())?;
             env.ctx.read_response(at)
         };
+        let is_shown = |row: &Response| row.interact_rect.height() > row.rect.height() - 1.0;
         press(None);
+        // (right after the other key, while a list that moves slowly would still do so)
+        press(Some(Key::PageDown));
         press(Some(Key::Tab));
+        let first = (0..60).filter_map(|_| press(None)).last().unwrap();
+        assert!(is_shown(&first), "{first:?}");
         let mut rows = std::collections::HashSet::new();
         for (way, times) in [
             (Key::ArrowDown, 30),
@@ -552,8 +553,7 @@ mod tests {
             for _ in 0..times {
                 press(Some(way));
                 let row = (0..5).filter_map(|_| press(None)).last().unwrap();
-                let (shown, all) = (row.interact_rect.height(), row.rect.height());
-                assert!(shown > all - 1.0, "{row:?}");
+                assert!(is_shown(&row), "{row:?}");
                 rows.insert(row.id);
             }
         }
@@ -606,39 +606,6 @@ mod tests {
                 assert_eq!(show(Some(true)).1, id);
             }
             _ => panic!("no options"),
-        }
-    }
-
-    #[test]
-    fn keys_that_come_at_once_work_one_after_the_other() {
-        let keys = |keys: &[Key]| {
-            let event = |&key: &Key| Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            };
-            keys.iter().map(event).collect::<Vec<_>>()
-        };
-        let (up, down, enter) = (Key::ArrowUp, Key::ArrowDown, Key::Enter);
-        for (pressed, command) in [
-            (&[enter][..], CommandId::GoBack),
-            (&[down, enter], CommandId::GoForward),
-            (&[down, down, enter], CommandId::GoUp),
-            (&[down, down, up, enter], CommandId::GoForward),
-            (&[down, up, down, down, enter], CommandId::GoUp),
-            (&[down, enter, down], CommandId::GoForward),
-        ] {
-            let mut env = Env::new(std::path::Path::new("/"));
-            let mut state = State::default();
-            for events in [vec![], vec![], keys(&[Key::Tab]), vec![], keys(pressed)] {
-                env.frame(events, |ctx, sh, _| show(ctx, &mut state, sh));
-            }
-            match env.open_popup.take() {
-                Some(Popup::Options(options)) => assert_eq!(options.reveal, Some(command)),
-                _ => panic!("no options after {pressed:?}"),
-            }
         }
     }
 }

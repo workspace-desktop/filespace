@@ -2834,10 +2834,13 @@ impl FilespaceApp {
             || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
     }
 
-    /// Is "Go to" open? There, one press comes after the other as it does in a folder: what is typed changes the list that
-    /// Enter is for. (But not in the menu for a drop, which can be over it: the next one can come right after an answer.)
-    fn in_goto(&self) -> bool {
-        matches!(self.popup, Some(Popup::GoTo(_))) && self.drop_menu.is_none()
+    /// Is "Go to" or the list of shortcuts open? There, one press comes after the other as it does in a folder: what is
+    /// typed, or where the keyboard goes, changes what Enter is for. (But not in the menu for a drop, which can be over it:
+    /// the next one can come right after an answer.)
+    fn in_list(&self) -> bool {
+        let is_list =
+            |popup: &Popup| matches!(popup, Popup::GoTo(_) | Popup::Dialog(Dialog::Shortcuts(_)));
+        self.popup.as_ref().is_some_and(is_list) && self.drop_menu.is_none()
     }
 
     /// Is the keyboard for a text field, or for one that a command has just opened?
@@ -3643,7 +3646,7 @@ impl eframe::App for FilespaceApp {
             }
         }
         self.apply_config(&ctx);
-        let was_in_goto = self.in_goto();
+        let was_in_list = self.in_list();
         if ui::presses::lost(&ctx) {
             // (what is pressed next is for what this click was meant for, and not for these)
             let tab = self.ws.tab_mut();
@@ -3867,11 +3870,11 @@ impl eframe::App for FilespaceApp {
         self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
-        // (what comes after the keys for the list of file types is typed into its search; "Go to" goes on if it was open)
+        // (what comes after the keys for the list of file types is typed into its search; a list that was open goes on)
         let types = ui::panel::type_search_id(self.ws.tab().id);
-        let goes_on = was_in_goto && self.in_goto() || ctx.memory(|m| m.has_focus(types));
+        let goes_on = was_in_list && self.in_list() || ctx.memory(|m| m.has_focus(types));
         // (nothing that comes after the key that has just closed a dialog is for the files)
-        if (was_in_goto || self.dialog_open(&ctx)) && !goes_on {
+        if (was_in_list || self.dialog_open(&ctx)) && !goes_on {
             ui::presses::forget(&ctx);
         }
 
@@ -3931,7 +3934,7 @@ impl eframe::App for FilespaceApp {
         if let Some(a) = self.automation.as_mut() {
             a.inject(raw_input);
         }
-        ui::presses::together(ctx, self.dialog_open(ctx) && !self.in_goto());
+        ui::presses::together(ctx, self.dialog_open(ctx) && !self.in_list());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

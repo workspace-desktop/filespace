@@ -637,6 +637,81 @@ fn the_arrow_keys_stay_in_the_list_of_shortcuts() {
     assert_eq!(screen.ctx.memory(|m| m.focused()), Some(field));
 }
 
+/// As if each had its own frame. And nothing that comes after the window is for the files.
+#[test]
+fn quick_keys_work_one_after_the_other_in_the_list_of_shortcuts() {
+    let Some(profile) = own_profile("quick_keys_work_one_after_the_other_in_the_list_of_shortcuts")
+    else {
+        return;
+    };
+    let dir = profile.join("files");
+    let file = &dir.join("file");
+    fs::create_dir(&dir).unwrap();
+    fs::write(file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    screen.step = 0.01;
+    screen.shows(&[file]);
+    screen.app.ws.tab_mut().selection = [file.clone()].into();
+    let [tab, enter, delete, escape, up, down, page] = [
+        Key::Tab,
+        Key::Enter,
+        Key::Delete,
+        Key::Escape,
+        Key::ArrowUp,
+        Key::ArrowDown,
+        Key::PageDown,
+    ]
+    .map(|k| key(k, Modifiers::NONE));
+    let held = [&down[..1], &down].concat();
+    let typed = vec![Event::Text("copy as path".into())];
+    for (pressed, command) in [
+        (&[&tab, &enter][..], Some(CommandId::GoBack)),
+        (&[&tab, &down, &enter], Some(CommandId::GoForward)),
+        (&[&tab, &down, &down, &enter], Some(CommandId::GoUp)),
+        (
+            &[&tab, &down, &down, &up, &enter],
+            Some(CommandId::GoForward),
+        ),
+        (&[&tab, &held, &enter], Some(CommandId::GoUp)),
+        (&[&tab, &down, &enter, &down], Some(CommandId::GoForward)),
+        // (the field is above the first one, and there these scroll)
+        (&[&tab, &up, &down, &tab, &enter], Some(CommandId::GoBack)),
+        (&[&tab, &up, &up, &tab, &enter], Some(CommandId::GoBack)),
+        (&[&page, &tab, &down, &enter], Some(CommandId::GoForward)),
+        (&[&typed, &tab, &enter], Some(CommandId::CopyPath)),
+        (&[&tab, &enter, &delete], Some(CommandId::GoBack)),
+        (&[&escape, &delete], None),
+    ] {
+        for at_once in [true, false] {
+            let ctx = screen.ctx.clone();
+            screen.app.run(&ctx, CommandId::KeyboardShortcuts);
+            (0..3).for_each(|_| drop(screen.frame(vec![])));
+            let mut keys = match at_once {
+                true => vec![pressed.iter().copied().flatten().cloned().collect()],
+                false => pressed.iter().map(|k| k.to_vec()).collect::<Vec<_>>(),
+            }
+            .into_iter();
+            let is_open = |screen: &Screen| {
+                let popup = &screen.app.popup;
+                matches!(popup, Some(Popup::Dialog(Dialog::Shortcuts(_))))
+            };
+            for _ in 0..10 {
+                if is_open(&screen) {
+                    screen.frame(keys.next().unwrap_or_default());
+                }
+            }
+            let what = format!("{pressed:?} {at_once}");
+            match screen.app.popup.take() {
+                Some(Popup::Options(options)) => assert_eq!(options.reveal, command, "{what}"),
+                None => assert_eq!(command, None, "{what}"),
+                _ => panic!("still open: {what}"),
+            }
+            screen.frame(vec![]);
+            assert!(screen.app.ops.jobs().is_empty() && file.exists(), "{what}");
+        }
+    }
+}
+
 /// The button that jumps to the bottom is still there then, but it does nothing any more.
 #[test]
 fn files_stay_selected_when_a_key_does_what_the_held_button_would() {
@@ -1170,23 +1245,20 @@ fn the_question_of_a_job_is_not_answered_unseen() {
     let keys = [Key::ArrowDown, Key::ArrowUp].map(|k| key(k, Modifiers::NONE));
     let more = [Key::Tab, Key::Space, Key::Enter].map(|k| key(k, Modifiers::NONE));
     screen.app.cfg.breadcrumb_popup = true;
-    for (over_goto, by) in [
-        (false, &overwrite),
-        (false, &more),
-        (true, &overwrite),
-        (true, &more),
-    ] {
-        if over_goto {
-            screen.app.run(&screen.ctx.clone(), CommandId::GoTo);
+    let lists = [CommandId::GoTo, CommandId::KeyboardShortcuts].map(Some);
+    let over = [None].into_iter().chain(lists);
+    for (over, by) in over.flat_map(|over| [(over, &overwrite), (over, &more)]) {
+        if let Some(list) = over {
+            screen.app.run(&screen.ctx.clone(), list);
         }
         for _ in 0..3 {
             screen.frame(vec![]);
         }
-        assert_eq!(screen.app.popup.is_some(), over_goto);
+        assert_eq!(screen.app.popup.is_some(), over.is_some());
         ask(&mut screen);
         screen.take(&[&keys, &by[..]].concat(), 0);
         std::thread::sleep(Duration::from_millis(100));
-        assert!(asks_now(&screen), "answered: {over_goto}, {by:?}");
+        assert!(asks_now(&screen), "answered: {over:?}, {by:?}");
         // now it has been on the screen
         screen.frame(vec![]);
         screen.take(&overwrite, 0);
