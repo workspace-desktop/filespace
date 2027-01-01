@@ -374,9 +374,10 @@ fn is_side(event: &Event) -> bool {
     matches!(event, Event::PointerButton { button, .. } if [Extra1, Extra2].contains(button))
 }
 
-/// What egui gives the button to that is pressed or let go: what is under the pointer, or else the nearest.
+/// What egui gives the button to that is pressed or let go: what is under the pointer, or else the nearest. (Files are
+/// only dropped on what is under it, so there it isn't the same.)
 fn under(ctx: &Context, event: &Event) -> Option<Id> {
-    let Event::PointerButton { pos, .. } = event else {
+    let Event::PointerButton { pos, pressed, .. } = event else {
         return None;
     };
     let mut layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
@@ -393,8 +394,11 @@ fn under(ctx: &Context, event: &Event) -> Option<Id> {
         };
         // (the last one is on top)
         let nearer = |a: &(f32, &WidgetRect), b: &(f32, &WidgetRect)| b.0.total_cmp(&a.0);
-        let (_, nearest) = near().max_by(nearer)?;
-        if nearest.sense.senses_click() {
+        let (away, nearest) = near().max_by(nearer)?;
+        if !pressed && away > 0. {
+            return Some(nearest.id.with("beside"));
+        }
+        if !pressed || away > 0. || nearest.sense.senses_click() {
             return Some(nearest.id);
         }
         // A list that is scrolled by touch is under its rows. A click between two of them is for the nearer one.
@@ -553,6 +557,61 @@ mod tests {
             passes.push(if seen.is_empty() { "-".into() } else { seen });
         });
         passes.join(" ")
+    }
+
+    /// A list that is scrolled by touch, which can only be dragged, with two rows, and things on it and beside it.
+    #[test]
+    fn a_press_is_on_what_egui_clicks() {
+        let [list, one, two, handle, button_below] = [
+            (50., 50.0..=100., 200.),
+            (50., 52.0..=70., 200.),
+            (50., 74.0..=92., 200.),
+            // (on the first row)
+            (120., 52.0..=70., 130.),
+            (50., 104.0..=120., 200.),
+        ]
+        .map(|(left, y, right)| Rect::from_x_y_ranges(left..=right, y));
+        let things = [
+            ("list", list, Sense::drag()),
+            ("one", one, Sense::click_and_drag()),
+            ("two", two, Sense::click_and_drag()),
+            ("handle", handle, Sense::drag()),
+            ("button", button_below, Sense::click()),
+        ];
+        for (x, y) in [60., 125., 202.]
+            .into_iter()
+            .flat_map(|x| (44..126).map(move |y| (x, y as f32)))
+        {
+            let ctx = Context::default();
+            let clicked = Cell::new(None);
+            let draw = |events| {
+                frame(&ctx, events, |ui| {
+                    for (name, rect, sense) in things {
+                        if ui.interact(rect, Id::new(name), sense).clicked() {
+                            clicked.set(Some(name));
+                        }
+                    }
+                });
+            };
+            (0..3).for_each(|_| draw(vec![]));
+            let at = pos2(x, y);
+            let on = |pressed| {
+                let on = under(&ctx, &button(at, pressed));
+                things.iter().find(|(name, ..)| on == Some(Id::new(name)))
+            };
+            let (press, release) = (on(true), on(false));
+            // (files are dropped on what is right there)
+            assert!(release.is_none_or(|(_, rect, _)| rect.contains(at)), "{at}");
+            draw(vec![Event::PointerMoved(at), button(at, true)]);
+            draw(vec![button(at, false)]);
+            match clicked.get() {
+                Some(name) => assert_eq!(press.unwrap().0, name, "{at}"),
+                None => assert!(
+                    press.is_none_or(|(.., sense)| !sense.senses_click()),
+                    "{at}"
+                ),
+            }
+        }
     }
 
     #[test]

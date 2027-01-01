@@ -104,6 +104,19 @@ impl Screen {
         texts.collect()
     }
 
+    /// From now on, this is a computer with a touch screen.
+    fn touch(&mut self) {
+        for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+            self.frame(vec![Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos: Pos2::ZERO,
+                force: None,
+            }]);
+        }
+    }
+
     /// Draw frames until all of the folder and nothing else is shown.
     fn shows(&mut self, files: &[&PathBuf]) {
         let start = Instant::now();
@@ -562,13 +575,6 @@ fn a_click_beside_the_cursor_that_gets_lost_does_not_delete_another_file() {
     }
     let all: Vec<_> = [cursor].into_iter().chain(&files).collect();
     let selected = &files[3];
-    let touch = |phase| Event::Touch {
-        device_id: egui::TouchDeviceId(1),
-        id: egui::TouchId(1),
-        phase,
-        pos: egui::Pos2::ZERO,
-        force: None,
-    };
     for has_reader in [false, true] {
         let mut screen = Screen::new(dir.clone());
         if has_reader {
@@ -581,8 +587,7 @@ fn a_click_beside_the_cursor_that_gets_lost_does_not_delete_another_file() {
         let ctx = screen.ctx.clone();
         screen.app.run(&ctx, CommandId::ViewColumns);
         screen.shows(&all);
-        screen.frame(vec![touch(egui::TouchPhase::Start)]);
-        screen.frame(vec![touch(egui::TouchPhase::End)]);
+        screen.touch();
         let press_beside = |screen: &mut Screen| {
             let tab = screen.app.ws.tab_mut();
             tab.selection = [selected.clone()].into();
@@ -1167,6 +1172,74 @@ fn dropped(screen: &Screen, files: &[PathBuf; 2]) -> (Option<PathBuf>, [bool; 2]
     let menu = screen.app.drop_menu.as_ref();
     let menu = menu.map(|menu| menu.sources.paths()[0].clone());
     (menu, files.each_ref().map(|file| !file.exists()))
+}
+
+/// A key can scroll a folder to where the files are dropped, in the same moment.
+#[test]
+fn files_are_not_dropped_in_a_folder_that_was_beside_them() {
+    let Some(profile) = own_profile("files_are_not_dropped_in_a_folder_that_was_beside_them")
+    else {
+        return;
+    };
+    let dir = profile.join("files");
+    let folders: Vec<PathBuf> = (0..8).map(|n| dir.join(format!("folder {n}"))).collect();
+    let files: Vec<PathBuf> = (100..200).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for folder in &folders {
+        fs::create_dir_all(folder).unwrap();
+    }
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let (folder, file) = (&folders[6], &files[0]);
+    for by_touch in [false, true] {
+        let mut screen = Screen::new(dir.clone());
+        screen.app.cfg.animations = false;
+        let ctx = screen.ctx.clone();
+        screen.app.run(&ctx, CommandId::ViewColumns);
+        screen.shows(&folders.iter().chain(&files).collect::<Vec<_>>());
+        if by_touch {
+            screen.touch();
+        }
+        for (is_beside, scrolls) in [(false, false), (true, false), (true, true)] {
+            let tab = screen.app.ws.tab_mut();
+            tab.selection.clear();
+            tab.cursor = Some(file.clone());
+            tab.jump = Some(Edge::Top);
+            (0..4).for_each(|_| drop(screen.frame(vec![])));
+            let start = screen.row(file).unwrap().left_center() + vec2(16., 0.);
+            let scroll = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -2.),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            };
+            screen.frame(vec![Event::PointerMoved(start), scroll]);
+            (0..9).for_each(|_| drop(screen.frame(vec![])));
+            let row = screen.row(folder).unwrap();
+            let to = match is_beside {
+                true => row.center_bottom() + vec2(0., 1.),
+                false => row.center(),
+            };
+            let [_, press, _] = click(start);
+            let [_, _, release] = click(to);
+            screen.frame(press);
+            screen.frame(vec![Event::PointerMoved(start - vec2(0., 20.))]);
+            screen.frame(vec![Event::PointerMoved(to)]);
+            assert!(egui::DragAndDrop::has_any_payload(&screen.ctx));
+            let home = match scrolls {
+                true => key(Key::Home, Modifiers::NONE),
+                false => vec![],
+            };
+            screen.take(&[home, release], 0);
+            (0..4).for_each(|_| drop(screen.frame(vec![])));
+            let now = screen.row(folder).unwrap();
+            assert_eq!(now.contains(to), !is_beside || scrolls, "{now} {to}");
+            // (it asks what to do with them)
+            let asks = screen.app.drop_menu.take().is_some();
+            assert_eq!(asks, !is_beside, "{by_touch} {scrolls}");
+            assert!(!egui::DragAndDrop::has_any_payload(&screen.ctx));
+        }
+    }
 }
 
 /// If files are dropped twice, the second menu comes right after an answer to the first.
