@@ -3050,6 +3050,17 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
     let mut screen = Screen::new(dir.clone());
     let ctx = screen.ctx.clone();
     screen.app.run(&ctx, CommandId::ViewTree);
+    let all_again = |screen: &mut Screen| {
+        // (folders come first)
+        fs::create_dir_all(a).unwrap();
+        fs::create_dir_all(b).unwrap();
+        for file in [b1, b2, c, d] {
+            fs::write(file, "").unwrap();
+        }
+        screen.app.ws.tab_mut().tree_expanded = [b.clone()].into();
+        screen.app.run(&ctx, CommandId::Refresh);
+        screen.shows(&paths.each_ref());
+    };
     for (selected, cursor, next) in [
         (&[b1][..], b1, Some(b2)),
         (&[b2], b2, Some(c)),
@@ -3058,19 +3069,11 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
         // what is in a folder goes with it
         (&[b], b, Some(c)),
         (&[b, b2], b2, Some(c)),
+        (&[b], b1, Some(c)),
         (&[b, c, d], d, Some(a)),
         (&[a, b, c, d], a, None),
     ] {
-        // (folders come first)
-        fs::create_dir_all(a).unwrap();
-        fs::create_dir_all(b).unwrap();
-        for file in [b1, b2, c, d] {
-            fs::write(file, "").unwrap();
-        }
-        let tab = screen.app.ws.tab_mut();
-        tab.tree_expanded.insert(b.clone());
-        screen.app.run(&ctx, CommandId::Refresh);
-        screen.shows(&paths.each_ref());
+        all_again(&mut screen);
         let tab = screen.app.ws.tab_mut();
         tab.selection = selected.iter().map(|path| path.to_path_buf()).collect();
         tab.cursor = Some(cursor.clone());
@@ -3081,6 +3084,44 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
         screen.shows(&paths.iter().filter(left).collect::<Vec<_>>());
         let targets = screen.app.ws.tab().targets();
         assert_eq!(targets, next.cloned().into_iter().collect::<Vec<_>>());
+    }
+
+    // the cursor is in a folder that was collapsed since
+    all_again(&mut screen);
+    screen.app.ws.tab_mut().tree_expanded.clear();
+    screen.app.ws.tab_mut().visible_dirty = true;
+    screen.shows(&[a, b, c, d]);
+    let tab = screen.app.ws.tab_mut();
+    tab.selection = [b.clone(), b1.clone(), b2.clone()].into();
+    tab.cursor = Some(b2.clone());
+    screen.frame(key(Key::Delete, Modifiers::NONE));
+    let tab = screen.app.ws.tab();
+    assert_eq!(
+        (tab.cursor.as_ref(), tab.targets()),
+        (Some(c), vec![c.clone()])
+    );
+    screen.shows(&[a, c, d]);
+
+    // with a filter, the folders are only shown for what is in them, and deleting one deletes more
+    let a2 = &a.join("2");
+    for (deleted, next) in [(&[a2][..], Some(b2)), (&[b2], Some(a2)), (&[a2, b2], None)] {
+        fs::create_dir_all(b).unwrap();
+        fs::write(a2, "").unwrap();
+        fs::write(b2, "").unwrap();
+        let tab = screen.app.ws.tab_mut();
+        tab.tree_expanded = [a.clone(), b.clone()].into();
+        tab.query.text = "2".into();
+        screen.app.run(&ctx, CommandId::Refresh);
+        screen.shows(&[a, a2, b, b2]);
+        let tab = screen.app.ws.tab_mut();
+        tab.selection = deleted.iter().map(|path| path.to_path_buf()).collect();
+        tab.cursor = Some(deleted[0].clone());
+        screen.frame(key(Key::Delete, Modifiers::NONE));
+        let left = next.map(|next| [next.parent().unwrap().to_path_buf(), next.clone()]);
+        screen.shows(&left.iter().flatten().collect::<Vec<_>>());
+        let tab = screen.app.ws.tab();
+        let targets = next.cloned().into_iter().collect::<Vec<_>>();
+        assert_eq!((tab.cursor.as_ref(), tab.targets()), (next, targets));
     }
 }
 

@@ -2107,16 +2107,18 @@ impl FilespaceApp {
             return;
         }
         let order: Vec<&PathBuf> = t.visible_paths().collect();
-        let pos = order.iter().position(|p| **p == cur).unwrap_or(0);
-        let next = order[pos..]
-            .iter()
-            .chain(order[..pos].iter().rev())
-            .find(|p| !is_gone(p))
-            .map(|p| (*p).clone());
+        // (deleting one of these would also delete what the filter hides)
+        let only_around = crate::query::only_around(t);
+        // (it can be in a folder that is collapsed by now)
+        let shown = |path: &Path| order.iter().position(|p| *p == path);
+        let next = cur.ancestors().find_map(shown).and_then(|pos| {
+            let (before, after) = order.split_at(pos);
+            let mut nearest = after.iter().chain(before.iter().rev());
+            let next = nearest.find(|p| !is_gone(p) && !only_around.contains(p.as_path()));
+            next.map(|p| (*p).clone())
+        });
         t.cursor = next;
-        for r in removed {
-            t.selection.remove(r);
-        }
+        t.selection.retain(|path| !is_gone(path));
     }
 
     // ------------------------------------------------------------------ background events
