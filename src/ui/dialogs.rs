@@ -1066,13 +1066,14 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                 .spacing([16.0, 3.0])
                 .show(ui, |ui| {
                     ui.label("");
-                    for h in ["Read", "Write", "Execute"] {
+                    let rights = ["Read", "Write", "Execute"];
+                    for h in rights {
                         ui.label(RichText::new(h).small().color(theme.text_dim));
                     }
                     ui.end_row();
                     for (row, who) in ["Owner", "Group", "Others"].iter().enumerate() {
                         ui.label(RichText::new(*who).color(theme.text_dim));
-                        for (col, _) in ["r", "w", "x"].iter().enumerate() {
+                        for (col, right) in rights.iter().enumerate() {
                             let bit = 1u32 << (8 - (row * 3 + col));
                             let set = ok
                                 .iter()
@@ -1082,6 +1083,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                             let mixed = set > 0 && set < ok.len();
                             if ui
                                 .add(egui::Checkbox::without_text(&mut v).indeterminate(mixed))
+                                .named(&format!("{who}: {right}"))
                                 .changed()
                             {
                                 chmod = Some((bit, v));

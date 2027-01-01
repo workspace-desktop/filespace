@@ -18,6 +18,7 @@ use crate::ui::{
     menu::{self, Row},
 };
 use crate::workspace::{Destination, Edge, Field, Panel, Tab};
+use egui::accesskit::Role;
 use egui::text::{CCursor, CCursorRange};
 use egui::{
     Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Modifiers, Pos2, Rect, Response,
@@ -1792,7 +1793,8 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                 let reason = (*k == SortKey::Manual)
                     .then(|| crate::fs::arrangements::unavailable(tab))
                     .flatten();
-                let (glyph, color) = if sort.key == *k {
+                let is_chosen = sort.key == *k;
+                let (glyph, color) = if is_chosen {
                     (ph::RADIO_BUTTON, theme.accent)
                 } else {
                     (ph::CIRCLE, theme.text_dim)
@@ -1800,7 +1802,8 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                 let row = Row::new(glyph, *label).icon_color(color);
                 let response =
                     cols[i % 2].add_enabled(reason.is_none(), row.tip(reason.unwrap_or_default()));
-                if response.clicked() && sort.key != *k {
+                let response = response.shows(Role::RadioButton, is_chosen);
+                if response.clicked() && !is_chosen {
                     picked = Some(*k);
                 }
             }
@@ -2771,7 +2774,7 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
                         .icon_color(color)
                         .trailing(count.to_string()),
                 );
-                if resp.clicked() {
+                if resp.shows(Role::CheckBox, checked).clicked() {
                     toggle = Some(ext.clone());
                 }
             }

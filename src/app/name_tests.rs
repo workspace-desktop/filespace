@@ -62,7 +62,10 @@ impl Window {
             let is_bar = node.role() == Role::ScrollBar;
             // (what is switched off doesn't do anything)
             let does = |action| node.supports_action(action);
-            let is_used = node.is_disabled() || does(Does::Click) || does(Does::SetValue);
+            let is_heading = node.role() == Role::ColumnHeader;
+            assert!(!is_heading || !does(Does::Click), "{place}: {node:?}");
+            let is_used =
+                node.is_disabled() || does(Does::Click) || does(Does::SetValue) || is_heading;
             if is_text || is_bar || !is_used {
                 continue;
             }
@@ -81,6 +84,14 @@ impl Window {
         }
         said
     }
+
+    fn wait_for(&mut self, inside: &str) {
+        let start = Instant::now();
+        while !self.look(inside).iter().any(|said| said == inside) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{inside}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 fn view_options(tab: TabId) -> Id {
@@ -96,9 +107,9 @@ fn spoken(node: &Node) -> String {
     if let Some(more) = node.description() {
         said += &format!(", {more}");
     }
-    match node.toggled() {
-        Some(Toggled::True) if node.role() == Role::Button => said += ", pressed",
-        Some(Toggled::False) if node.role() == Role::Button => said += ", not pressed",
+    match (node.role(), node.toggled()) {
+        (Role::Button | Role::RadioButton, Some(Toggled::True)) => said += ", pressed",
+        (Role::Button | Role::RadioButton, Some(Toggled::False)) => said += ", not pressed",
         _ => {}
     }
     if node.is_disabled() {
@@ -199,6 +210,12 @@ fn everything_has_a_name() {
         &["Button: Clear the filter", "Button: Folders, Expanded"],
     );
 
+    // (nothing sorts by the folder that a file is in)
+    window.app.run(&ctx, CommandId::ToggleExpand);
+    has(&window.look("subfolders"), &["ColumnHeader: Folder"]);
+    window.app.run(&ctx, CommandId::ToggleExpand);
+    wait_for_files(&mut window.app);
+
     window.width = 600.;
     let said = window.look("narrow");
     has(&said, &["Button: More folders"]);
@@ -212,10 +229,17 @@ fn everything_has_a_name() {
     has(&said, &["CheckBox: Show hidden files", "Slider: Icon size"]);
     has(
         &said,
-        &["Button: Reset, Forget the saved view for this folder"],
+        &[
+            "RadioButton: Name, pressed",
+            "RadioButton: Size, not pressed",
+            "Button: Reset, Forget the saved view for this folder",
+        ],
     );
     egui::Popup::open_id(&ctx, types(tab));
-    has(&window.look("types"), &["TextInput: Filter types"]);
+    let said = window.look("types");
+    has(&said, &["TextInput: Filter types"]);
+    let is_type = |said: &String| said.starts_with("CheckBox: ") && said.contains(".md");
+    assert!(said.iter().any(is_type), "no types: {said:#?}");
     egui::Popup::close_all(&ctx);
 
     window.app.cfg.show_inspector = true;
@@ -230,11 +254,7 @@ fn everything_has_a_name() {
         let tab = window.app.ws.tab_mut();
         tab.cursor = Some(path.clone());
         tab.selection = [path].into();
-        let start = Instant::now();
-        while !window.look(name).iter().any(|said| said == inside) {
-            assert!(start.elapsed() < Duration::from_secs(60), "{inside}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        window.wait_for(inside);
     }
     window.app.cfg.show_inspector = false;
     window.app.ws.tab_mut().query.show_folders = false;
@@ -289,6 +309,9 @@ fn everything_has_a_name() {
         window.app.popup = None;
     }
     window.app.ws.tab_mut().rename = None;
+    window.app.run(&ctx, CommandId::Properties);
+    window.wait_for("CheckBox: Owner: Read");
+    window.app.popup = None;
     window.app.run(&ctx, CommandId::Options);
     let mut said = vec![];
     for category in crate::ui::options::Category::ALL {

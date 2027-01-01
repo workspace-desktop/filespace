@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::model::SortKey;
-use egui::{Align2, CursorIcon, WidgetInfo, WidgetType};
+use egui::{Align2, CursorIcon, WidgetInfo, WidgetType, accesskit};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,7 +251,14 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             resp
         };
         let active = c.sort().is_some_and(|(k, _)| k == tab.prefs.sort.key);
-        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, sortable, c.label()));
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, c.label()));
+        if !sortable {
+            // (a click does nothing there)
+            ui.ctx().accesskit_node_builder(resp.id, |node| {
+                node.set_role(accesskit::Role::ColumnHeader);
+                node.remove_action(accesskit::Action::Click);
+            });
+        }
         let resp = resp.described(match (active, tab.prefs.sort.ascending) {
             (false, _) => "",
             (true, true) => "Sorted, ascending",

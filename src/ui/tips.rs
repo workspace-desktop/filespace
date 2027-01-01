@@ -22,6 +22,8 @@ pub trait Tip {
     fn named(self, name: &str) -> Response;
     /// What a screen reader says after the name.
     fn described(self, text: &str) -> Response;
+    /// The same for a row whose icon is a check box or a radio button (`role`), and shows whether it is `on`.
+    fn shows(self, role: Role, on: bool) -> Response;
 }
 
 /// Whether there is a tooltip already: the pointer can be on the edge of two items, and two lines of one can overlap with
@@ -146,6 +148,14 @@ impl Tip for Response {
             let say = |node: &mut Node| node.set_description(text);
             self.ctx.accesskit_node_builder(self.id, say);
         }
+        self
+    }
+
+    fn shows(self, role: Role, on: bool) -> Response {
+        self.ctx.accesskit_node_builder(self.id, |node| {
+            node.set_role(role);
+            node.set_toggled(on.into());
+        });
         self
     }
 }
