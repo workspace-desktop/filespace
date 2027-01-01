@@ -29,10 +29,14 @@ All notable changes to this project are documented here. The format follows
   Batch Rename and in the Inspector. Most buttons are only an icon, and had none.
 - A single letter that is set as the key for a command is no longer typed into the field as well.
 - A key that is still held, such as Enter, isn't taken for the new key of a command in the options.
+- A double click on the × of a key in the options no longer removes the key after it as well.
 - After ejecting a drive, the message that it can be removed also shows while the sidebar is hidden.
 - While the best match comes first, as the filter has text, the heading "Name" shows a magnifying glass
   instead of the arrow for A to Z, and a click on it no longer turns the order around for later.
   "Sort By" in the right-click menu has no arrow then, and nothing chosen while icons are placed freely.
+  "A → Z" and "Z → A" in the view options are off meanwhile.
+- The faint arrow on the heading of another column shows the order that a click gives. It always pointed
+  up, also where the largest or the newest files come first.
 - "Sort by" works in a folder with free placement while a filter is on, and so do the headings with
   Expand. Without the filter, the icons are back where they were put. Recent, Starred, the trash and
   very large folders follow "Sort by" as well if free placement is the usual view.
@@ -40,8 +44,8 @@ All notable changes to this project are documented here. The format follows
   have no headings to open them again.
 - In the Tree view, Down or Enter in the filter no longer selects the first file if the selected one is
   in an expanded folder.
-- In the Tree view, the next file is selected after one in an expanded folder was deleted. It was the
-  first one of the whole list, which Delete would have moved to the trash next.
+- In the Tree view, the cursor goes to the next file after one in an expanded folder was deleted. It
+  went to the first one of the whole list, which Delete would have moved to the trash next.
 - The headings of the groups stay when all of them are collapsed. The folder looked empty then, and
   nothing could be opened again.
 - Large videos play smoothly in the Inspector, such as 4K with 60 pictures per second. Options →
@@ -59,7 +63,10 @@ All notable changes to this project are documented here. The format follows
   whether it is selected. They also say the chosen row in the command palette and other lists.
 - Two files of a `.tar` whose names become the same one when it is extracted, such as `A: x.txt` and
   `B: x.txt`, both come out if GNU tar is there and the drive can hold both. Otherwise Filespace says
-  that files are missing. One replaced the other without a word.
+  that files are missing. One replaced the other without a word. That can still happen in a few unusual
+  ones where the files can't be counted, such as with `..` in a name.
+- When a split archive is extracted on a drive such as sshfs, the file that its parts were joined into
+  is no longer emptied before it is deleted. That could have hit another file there.
 
 ## 1 Alpha 3 (1-alpha.3) - 2026-12-31
 
