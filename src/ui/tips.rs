@@ -3,7 +3,7 @@
 //! A label that is cut off (`egui::Label::truncate`) shows all of its text by itself. One with another tooltip needs
 //! `show_tooltip_when_elided(false)`, or both of them appear.
 
-use crate::ui::outside;
+use crate::ui::{dialogs, outside};
 use egui::accesskit::{Node, Role};
 use egui::{Galley, Rect, Response, Tooltip, Ui, WidgetText};
 
@@ -80,6 +80,7 @@ fn show(item: &Response, text: WidgetText) {
     if text.is_empty() || item.is_covered() || is_second(item) {
         return;
     }
+    let text = no_lone_word(item, text);
     outside::tooltip(item, |item| {
         let item = item.clone();
         match item.enabled() {
@@ -87,6 +88,14 @@ fn show(item: &Response, text: WidgetText) {
             false => item.on_disabled_hover_text(text),
         };
     });
+}
+
+/// See [`dialogs::no_lone_word`]. Only a tooltip that can show needs that.
+fn no_lone_word(item: &Response, text: WidgetText) -> WidgetText {
+    match text {
+        WidgetText::Text(text) if item.contains_pointer() => dialogs::no_lone_word(&text).into(),
+        text => text,
+    }
 }
 
 impl Tip for Response {
@@ -117,6 +126,7 @@ impl Tip for Response {
             self.ctx.request_repaint_after_secs(delay - rested);
             return self;
         }
+        let text = no_lone_word(&self, text);
         outside::tooltip(&self, |item| {
             let mut tooltip = Tooltip::for_widget(item);
             tooltip.popup = tooltip.popup.open(true);

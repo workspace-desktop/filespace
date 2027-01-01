@@ -3629,7 +3629,7 @@ impl FilespaceApp {
                         .show(ui, |ui| {
                             ui.colored_label(
                                 if t.error { theme.error } else { theme.text },
-                                &t.text,
+                                ui::dialogs::no_lone_word(&t.text),
                             );
                         });
                     ui.add_space(4.0);

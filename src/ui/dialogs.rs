@@ -160,6 +160,23 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
     }
 }
 
+/// The text with the last two words of each line in it kept together, so that it doesn't wrap right before the last one.
+/// Not if they are long, such as the name of a file: that could leave half of the line before empty.
+pub fn no_lone_word(text: &str) -> String {
+    let lines = text.split('\n').map(|line| {
+        let Some((before, last)) = line.rsplit_once(' ') else {
+            return line.to_owned();
+        };
+        let start = before.rfind(' ').map_or(0, |space| space + 1);
+        match line[start..].chars().count() {
+            // (a no-break space)
+            ..=32 => format!("{before}\u{a0}{last}"),
+            _ => line.to_owned(),
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// A text whose lines are about as long as each other, so that no single word is left for the last one.
 pub(super) fn even_text(
     ui: &egui::Ui,
@@ -167,11 +184,7 @@ pub(super) fn even_text(
     style: egui::TextStyle,
     color: egui::Color32,
 ) -> Arc<egui::Galley> {
-    // (a no-break space)
-    let text = match text.rsplit_once(' ') {
-        Some((before, last)) => format!("{before}\u{a0}{last}"),
-        None => text.to_owned(),
-    };
+    let text = no_lone_word(text);
     let font = style.resolve(ui.style());
     let halign = ui.layout().horizontal_placement();
     let lay_out = |width: f32| {
@@ -263,7 +276,7 @@ fn confirm(
                 (ph::INFO, theme.accent)
             };
             title_row(ui, &theme, icon, title, color);
-            ui.label(RichText::new(message).color(theme.text));
+            ui.label(RichText::new(no_lone_word(message)).color(theme.text));
             if !ready {
                 ui.label(RichText::new("Waiting for the drive to answer…").color(theme.text_dim));
             }
@@ -390,7 +403,7 @@ fn run_or_open(
         ui.scope(|ui| {
             // (a command can be long; the bar shows that there is more)
             ui.spacing_mut().scroll = theme::scroll_style(true);
-            let warning = RichText::new(run_warning(file)).color(theme.text);
+            let warning = RichText::new(no_lone_word(&run_warning(file))).color(theme.text);
             let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
             let mut area = area.max_height(260.0);
             if std::mem::take(just_opened) {
@@ -1986,6 +1999,22 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_two_words_of_a_line_stay_together() {
+        for (text, kept) in [
+            ("one two three", "one two\u{a0}three"),
+            ("one two\nthree four", "one\u{a0}two\nthree\u{a0}four"),
+            ("one", "one"),
+            ("", ""),
+            ("one two ", "one two\u{a0}"),
+        ] {
+            assert_eq!(no_lone_word(text), kept);
+        }
+        // (they would need a line of their own, or be cut in the middle)
+        let long = "Delete “the long name of a file-with-a-very-very-long-end.txt”";
+        assert_eq!(no_lone_word(long), long);
+    }
 
     #[test]
     fn prompt_validation() {

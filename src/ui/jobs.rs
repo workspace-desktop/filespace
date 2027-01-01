@@ -2,6 +2,7 @@
 
 use crate::fs::ops::{Conflict, ConflictChoice, JobId, JobState, JobStatus, OpService};
 use crate::ui::Theme;
+use crate::ui::dialogs::no_lone_word;
 use crate::ui::palette::answered;
 use crate::ui::tips::Tip;
 use egui::{Color32, Id, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
@@ -207,6 +208,7 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                     .request_repaint_after(std::time::Duration::from_millis(100));
             } else {
                 let (summary, color) = summary(j, t);
+                let summary = no_lone_word(&summary);
                 ui.add(egui::Label::new(RichText::new(summary).small().color(color)).wrap());
                 if !j.errors.is_empty() {
                     let n = j.errors.len();
@@ -441,9 +443,9 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
             if c.permanent {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
+                        RichText::new(no_lone_word(
                             "The existing item can’t go to the Trash here. Overwrite deletes it permanently.",
-                        )
+                        ))
                         .color(t.warning),
                     )
                     .wrap(),

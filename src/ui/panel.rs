@@ -2146,7 +2146,7 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
     );
     if !sub.is_empty() {
         let g = painter.layout(
-            sub,
+            super::dialogs::no_lone_word(&sub),
             env.small.clone(),
             theme.text_dim,
             (rect.width() - 40.0).max(60.0),

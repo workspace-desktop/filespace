@@ -13,6 +13,7 @@
 //! extension), `{id}` (8 hex chars derived from the original path; stable).
 
 use crate::commands::Action;
+use crate::ui::dialogs::no_lone_word;
 use crate::ui::menu;
 use crate::ui::palette;
 use crate::ui::{Shared, Theme, tips::Tip};
@@ -923,9 +924,11 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
         }
         if state.steps.is_empty() {
             ui.label(
-                RichText::new("Add steps above, or edit names directly in the list below.")
-                    .small()
-                    .color(theme.text_dim),
+                RichText::new(no_lone_word(
+                    "Add steps above, or edit names directly in the list below.",
+                ))
+                .small()
+                .color(theme.text_dim),
             );
         }
         ui.add_space(4.0);

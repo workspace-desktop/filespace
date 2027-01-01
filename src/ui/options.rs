@@ -7,6 +7,7 @@ use crate::config::{ClickMode, Config, DropChoice, InspectorDock, NewFolderView,
 use crate::fs::search::Fuzzy;
 use crate::fs::web::WebAccess;
 use crate::model::{GroupBy, SortKey};
+use crate::ui::dialogs::no_lone_word;
 use crate::ui::folder_icon::FolderIcons;
 use crate::ui::tips::{Tip, name_all};
 use crate::ui::{Shared, Theme, chrome, glass, menu, palette};
@@ -1416,7 +1417,8 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
                 |ui| {
                     ui.set_width(w - control_w - 12.0);
                     ui.label(RichText::new(d.label).color(theme.text));
-                    ui.label(RichText::new(d.description).small().color(theme.text_dim));
+                    let description = no_lone_word(d.description);
+                    ui.label(RichText::new(description).small().color(theme.text_dim));
                 },
             );
             let control = |ui: &mut Ui| {
@@ -1517,7 +1519,7 @@ fn group(ui: &mut Ui, theme: &Theme, add: impl FnOnce(&mut Ui)) {
 fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
     ui.label(RichText::new("Key Bindings").heading().color(theme.text));
     ui.label(
-        RichText::new("Click + and press a key combination to add a binding (Escape cancels). × removes a binding.")
+        RichText::new(no_lone_word("Click + and press a key combination to add a binding (Escape cancels). × removes a binding."))
             .small()
             .color(theme.text_dim),
     );
@@ -1699,6 +1701,30 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_description_ends_with_a_single_word() {
+        let ctx = egui::Context::default();
+        let mut wraps = 0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            for setting in SETTINGS.iter() {
+                let text = no_lone_word(setting.description);
+                for width in (150..600).step_by(10) {
+                    let color = egui::Color32::WHITE;
+                    let text = ui
+                        .painter()
+                        .layout(text.clone(), font.clone(), color, width as f32);
+                    let last = text.rows.last().unwrap().text();
+                    wraps += usize::from(text.rows.len() > 1);
+                    let has_two = last.split_whitespace().count() > 1;
+                    assert!(has_two || text.rows.len() == 1, "{width}: {last:?}");
+                }
+            }
+        });
+        output.textures_delta.clear();
+        assert!(wraps > 1000, "{wraps}");
+    }
 
     #[test]
     fn list_parsing() {

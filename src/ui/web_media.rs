@@ -6,7 +6,7 @@ use crate::fs::playlist::{HOST_LIMIT, Source};
 use crate::fs::web::{
     Address, Client, DOWNLOAD_LIMIT, Fetched, REDIRECT_LIMIT, Stop, WebAccess, keeps_redirecting,
 };
-use crate::ui::{Shared, Theme};
+use crate::ui::{Shared, Theme, dialogs};
 use egui::{Rect, RichText, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::HashSet;
@@ -512,8 +512,10 @@ pub fn card(
             if rect.height() > 180.0 {
                 ui.label(RichText::new(ph::GLOBE).size(34.0).color(theme.accent));
             }
+            let title = dialogs::no_lone_word(title);
             ui.label(RichText::new(title).size(16.0).color(theme.text));
-            ui.label(RichText::new(text).color(theme.text_dim));
+            let text = dialogs::even_text(ui, text, egui::TextStyle::Body, theme.text_dim);
+            ui.label(text);
             controls(ui);
         });
     });

@@ -20,7 +20,7 @@ use crate::ui::assets::{Asset, AssetCache};
 use crate::ui::audio_visual::{AudioView, ModuleView, TimeZoom, VisualKey};
 use crate::ui::tips::Tip;
 use crate::ui::{
-    Shared, Theme, chrome,
+    Shared, Theme, chrome, dialogs,
     markdown::{self, Document},
     menu::{self, Row},
     playlist_view::{ListView, Target},
@@ -2671,7 +2671,7 @@ fn message(ui: &mut egui::Ui, t: &Theme, rect: Rect, icon: &str, text: &str) {
         t.text_dim,
     );
     let g = ui.painter().layout(
-        text.to_string(),
+        dialogs::no_lone_word(text),
         FontId::proportional(13.0),
         t.text_dim,
         (rect.width() - 24.0).max(40.0),
