@@ -3720,6 +3720,10 @@ impl eframe::App for FilespaceApp {
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        // A field can get the keyboard in a frame that doesn't draw it. AccessKit panics without a node for it.
+        if let Some(field) = ctx.memory(|memory| memory.focused()) {
+            ctx.accesskit_node_builder(field, |_| ());
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
