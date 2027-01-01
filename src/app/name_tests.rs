@@ -108,12 +108,12 @@ impl Window {
             };
             // (egui names no scroll bars, and the keys scroll, too)
             let is_bar = node.role() == Role::ScrollBar;
-            // (what is switched off doesn't do anything)
+            // (what is switched off doesn't do anything. A window is, in its first frame, and the icons in it need no name.)
             let does = |action| node.supports_action(action);
             let is_heading = node.role() == Role::ColumnHeader;
             assert!(!is_heading || !does(Does::Click), "{place}: {node:?}");
-            let is_used =
-                node.is_disabled() || does(Does::Click) || does(Does::SetValue) || is_heading;
+            let is_off = node.is_disabled() && node.role() != Role::Label;
+            let is_used = is_off || does(Does::Click) || does(Does::SetValue) || is_heading;
             if is_text || is_bar || !is_used {
                 continue;
             }
