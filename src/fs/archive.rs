@@ -2925,15 +2925,16 @@ fn look_through_tar<T: ?Sized>(
                 // (the other name of a file with holes is a made up one)
                 let name = extended(&text, b"GNU.sparse.name");
                 let name = name.or_else(|| extended(&text, b"path"));
-                match kind {
-                    b'L' => long_name = Some(until_zero(&text).to_vec()),
-                    // (one name for all files: GNU tar goes by it, and others don't)
-                    b'g' => names.are_unsure |= name.is_some(),
-                    _ => {
-                        let number = |value| std::str::from_utf8(value).ok()?.parse().ok();
-                        long_size = extended(&text, b"size").and_then(number);
-                        long_name = name.map(<[u8]>::to_vec).or(long_name);
-                    }
+                let name = match kind {
+                    b'L' => Some(until_zero(&text)),
+                    _ => name,
+                };
+                // (one name for all files: GNU tar goes by it, and others don't; nor do they agree which of two counts)
+                names.are_unsure |= name.is_some() && (kind == b'g' || long_name.is_some());
+                long_name = name.map(<[u8]>::to_vec).or(long_name);
+                if kind == b'x' {
+                    let number = |value| std::str::from_utf8(value).ok()?.parse().ok();
+                    long_size = extended(&text, b"size").and_then(number);
                 }
             }
             // other extra headers: the size of a file may still be to come
@@ -4813,6 +4814,15 @@ mod tests {
             ),
             (
                 &[("g", "g", "10 path=a\n"), ("n", file, ""), ("m", file, "")],
+                0,
+            ),
+            // two names for a file
+            (
+                &[("x", "x", "10 path=a\n"), ("l", "L", "b"), ("n", file, "")],
+                0,
+            ),
+            (
+                &[("l", "L", "b"), ("x", "x", "10 path=a\n"), ("n", file, "")],
                 0,
             ),
             (
