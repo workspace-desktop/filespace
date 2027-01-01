@@ -457,7 +457,9 @@ unknown binary files (hex), and these additional formats:
 
 Embedded playback requires **libmpv** (`libmpv.so.2`, usually supplied by the mpv or
 libmpv package). It is loaded at runtime; other previews work without it. The player
-uses a bounded software-rendered video surface (up to 960 × 640) and system audio.
+uses a bounded software-rendered video surface (up to 960 × 640) and system audio. Videos
+are decoded on the graphics card if it can do that with Vulkan, otherwise on the processor.
+**Options → Layout → Decode videos on the graphics card** turns the graphics card off.
 
 To trim ordinary audio or video, click the scissors in the Inspector toolbar. Drag
 either handle, enter a time such as `1:23.4`, or seek and click **Set start** or

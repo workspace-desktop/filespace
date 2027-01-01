@@ -192,6 +192,8 @@ pub struct Config {
     pub wide_scroll_bars: bool,
     pub inspector_font_size: f32,
     pub inspector_keep_playing: bool,
+    /// Decode videos on the graphics card if it can.
+    pub inspector_graphics_card: bool,
     /// Show Markdown files formatted instead of as source text.
     pub inspector_markdown: bool,
     /// Whether the Inspector may play and show media from the web.
@@ -313,6 +315,7 @@ impl Default for Config {
             wide_scroll_bars: false,
             inspector_font_size: 13.0,
             inspector_keep_playing: false,
+            inspector_graphics_card: true,
             inspector_markdown: true,
             web_access: Default::default(),
             inspector_keep_view: true,
