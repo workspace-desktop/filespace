@@ -2100,20 +2100,18 @@ impl FilespaceApp {
     fn move_cursor_off(&mut self, removed: &[PathBuf]) {
         let t = self.ws.tab_mut();
         let Some(cur) = t.cursor.clone() else { return };
-        if !removed.contains(&cur) {
+        let gone: HashSet<&Path> = removed.iter().map(PathBuf::as_path).collect();
+        // (in the tree, what is in a folder goes with it)
+        let is_gone = |path: &Path| path.ancestors().any(|path| gone.contains(path));
+        if !is_gone(&cur) {
             return;
         }
-        let order: Vec<&PathBuf> = t
-            .visible
-            .order
-            .iter()
-            .map(|&i| &t.listing.entries[i].path)
-            .collect();
+        let order: Vec<&PathBuf> = t.visible_paths().collect();
         let pos = order.iter().position(|p| **p == cur).unwrap_or(0);
         let next = order[pos..]
             .iter()
             .chain(order[..pos].iter().rev())
-            .find(|p| !removed.contains(p))
+            .find(|p| !is_gone(p))
             .map(|p| (*p).clone());
         t.cursor = next;
         for r in removed {

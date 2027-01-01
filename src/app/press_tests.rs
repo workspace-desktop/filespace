@@ -3038,6 +3038,52 @@ fn down_in_the_filter_keeps_what_is_selected() {
     }
 }
 
+/// So the next Delete is never for a file far away.
+#[test]
+fn what_is_next_in_the_tree_is_selected_after_delete() {
+    let Some(profile) = own_profile("what_is_next_in_the_tree_is_selected_after_delete") else {
+        return;
+    };
+    let dir = profile.join("files");
+    let paths = ["a", "b", "b/1", "b/2", "c", "d"].map(|name| dir.join(name));
+    let [a, b, b1, b2, c, d] = &paths;
+    let mut screen = Screen::new(dir.clone());
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::ViewTree);
+    for (selected, cursor, next) in [
+        (&[b1][..], b1, Some(b2)),
+        (&[b2], b2, Some(c)),
+        (&[d], d, Some(c)),
+        (&[b2, c, d], c, Some(b1)),
+        // what is in a folder goes with it
+        (&[b], b, Some(c)),
+        (&[b, b2], b2, Some(c)),
+        (&[b, c, d], d, Some(a)),
+        (&[a, b, c, d], a, None),
+    ] {
+        // (folders come first)
+        fs::create_dir_all(a).unwrap();
+        fs::create_dir_all(b).unwrap();
+        for file in [b1, b2, c, d] {
+            fs::write(file, "").unwrap();
+        }
+        let tab = screen.app.ws.tab_mut();
+        tab.tree_expanded.insert(b.clone());
+        screen.app.run(&ctx, CommandId::Refresh);
+        screen.shows(&paths.each_ref());
+        let tab = screen.app.ws.tab_mut();
+        tab.selection = selected.iter().map(|path| path.to_path_buf()).collect();
+        tab.cursor = Some(cursor.clone());
+        screen.frame(key(Key::Delete, Modifiers::NONE));
+        let tab = screen.app.ws.tab();
+        assert_eq!(tab.cursor.as_ref(), next, "{selected:?}");
+        let left = |path: &&PathBuf| !selected.iter().any(|gone| path.starts_with(gone));
+        screen.shows(&paths.iter().filter(left).collect::<Vec<_>>());
+        let targets = screen.app.ws.tab().targets();
+        assert_eq!(targets, next.cloned().into_iter().collect::<Vec<_>>());
+    }
+}
+
 /// Icons that were put somewhere only flow while there is a filter, whatever is chosen meanwhile.
 #[test]
 fn a_filter_keeps_where_icons_were_put() {
