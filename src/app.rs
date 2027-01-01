@@ -124,6 +124,8 @@ pub struct FilespaceApp {
     stores: config::Stores,
     /// Templates enter inline rename. Convert and Trim select their outputs.
     result_tabs: std::collections::HashMap<JobId, (TabId, bool)>,
+    /// What a job that isn't done yet deletes. It is still shown, in any tab, but can't be next.
+    deleting: std::collections::HashMap<PathBuf, JobId>,
     /// A pinned Inspector follows its conversion even if the output extension changes.
     pinned_conversions: std::collections::HashMap<JobId, (PathBuf, PathBuf)>,
     /// Move jobs created by pasting a cut, with the clipboard generation they consumed;
@@ -294,6 +296,7 @@ impl FilespaceApp {
             last_save: Instant::now(),
             stores,
             result_tabs: Default::default(),
+            deleting: Default::default(),
             pinned_conversions: Default::default(),
             cut_jobs: Default::default(),
             watched: HashSet::new(),
@@ -2100,18 +2103,24 @@ impl FilespaceApp {
     ) {
         let paths = removed.paths().to_vec();
         let job = self.ops.submit_selected(removed, request);
+        self.deleting
+            .extend(paths.into_iter().map(|path| (path, job)));
+        let deleting = &self.deleting;
         let t = self.ws.tab_mut();
-        t.going
-            .extend(paths.into_iter().map(|path| (path, Some(job))));
         // (in the tree, what is in a folder goes with it)
-        let is_gone = |path: &Path| path.ancestors().any(|path| t.going.contains_key(path));
+        let is_gone = |path: &Path| {
+            path.ancestors()
+                .any(|path| deleting.contains_key(path) || t.deleted.contains(path))
+        };
         t.selection.retain(|path| !is_gone(path));
-        let Some(cur) = t.cursor.clone().filter(|cur| is_gone(cur)) else {
+        // (deleting one of these would also delete what the filter hides)
+        let only_around = crate::query::only_around(t);
+        // (without a selection, the next Delete is for the cursor)
+        let is_next = |cur: &Path| t.selection.is_empty() && only_around.contains(cur);
+        let Some(cur) = t.cursor.clone().filter(|cur| is_gone(cur) || is_next(cur)) else {
             return;
         };
         let order: Vec<&PathBuf> = t.visible_paths().collect();
-        // (deleting one of these would also delete what the filter hides)
-        let only_around = crate::query::only_around(t);
         // (it can be in a folder that is collapsed by now)
         let shown = |path: &Path| order.iter().position(|p| *p == path);
         let next = cur.ancestors().find_map(shown).and_then(|pos| {
@@ -2177,16 +2186,13 @@ impl FilespaceApp {
                         );
                     }
                     ui::trim_heap();
-                    let is_here = |p: &Path| t.query.flatten || p.parent() == Some(&path);
-                    t.going
-                        .retain(|p, job| job.is_some() || p.starts_with(&path) && !is_here(p));
                     let present: HashSet<&Path> =
                         t.listing.entries.iter().map(|e| e.path.as_path()).collect();
                     // items inside expanded Tree folders are reconciled when their children arrive
                     let expanded = &t.tree_expanded;
-                    let keep = |p: &Path| {
-                        present.contains(p) || p.parent().is_some_and(|d| expanded.contains(d))
-                    };
+                    let in_expanded = |p: &Path| p.parent().is_some_and(|d| expanded.contains(d));
+                    let keep = |p: &Path| present.contains(p) || in_expanded(p);
+                    t.deleted.retain(|p| !t.query.flatten && in_expanded(p));
                     t.selection.retain(|p| keep(p));
                     if let Some(pc) = t.pending_cursor.take()
                         && present.contains(pc.as_path())
@@ -2278,8 +2284,7 @@ impl FilespaceApp {
                                 t.new_files.replacing(&dir, old, &listing);
                             }
                             t.arrangement_scan = true;
-                            t.going
-                                .retain(|p, job| job.is_some() || p.parent() != Some(&dir));
+                            t.deleted.retain(|p| p.parent() != Some(&dir));
                             t.tree_children.insert(dir.clone(), listing);
                             t.visible_dirty = true;
                             self.rewatch_if_lost(done, &dir);
@@ -2404,14 +2409,19 @@ impl FilespaceApp {
             for d in &touched_dirs {
                 self.dirs.invalidate_stats(d);
             }
-            // (canceled before it started, it deleted nothing, and no folder is read again)
-            let is_touched = |p: &Path| touched_dirs.iter().any(|d| p.parent() == Some(d));
+            let done = self.deleting.extract_if(|_, job| *job == id);
+            let done: Vec<PathBuf> = done.map(|(path, _)| path).collect();
+            let touched: HashSet<&Path> = touched_dirs.iter().map(PathBuf::as_path).collect();
             for t in self.ws.all_tabs_mut() {
-                t.going
-                    .retain(|p, job| match job.take_if(|job| *job == id) {
-                        Some(_) => is_touched(p),
-                        None => true,
-                    });
+                // (what is collapsed isn't read again below, but when it is expanded)
+                let expanded = &t.tree_expanded;
+                t.tree_children
+                    .retain(|dir, _| expanded.contains(dir) || !touched.contains(dir.as_path()));
+                let is_virtual = crate::fs::starred::is_virtual(&t.location);
+                let mut shown = touched.clone();
+                shown.retain(|dir| is_virtual || t.affected_by(dir));
+                let is_shown = |path: &&PathBuf| path.parent().is_some_and(|d| shown.contains(d));
+                t.deleted.extend(done.iter().filter(is_shown).cloned());
             }
             // Reload affected tabs right away (inotify would catch it too, but this is immediate).
             let ids: Vec<TabId> = self
@@ -3870,6 +3880,7 @@ fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
     t.last_click = None;
     t.tree_expanded.clear();
     t.tree_children.clear();
+    t.deleted.clear();
     t.collapsed_groups.clear();
     t.visible_dirty = true;
 }

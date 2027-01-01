@@ -106,17 +106,47 @@ impl Screen {
 
     /// Draw frames until all of the folder and nothing else is shown.
     fn shows(&mut self, files: &[&PathBuf]) {
+        self.wait(&|app| app.ops.jobs().iter().all(|j| j.state.is_finished()));
+        self.shows_while_asking(files);
+    }
+
+    /// As [`shows`](Self::shows), while jobs wait for an answer.
+    fn shows_while_asking(&mut self, files: &[&PathBuf]) {
+        self.wait(&|app| app.ws.tab().visible_paths().eq(files.iter().copied()));
+    }
+
+    fn wait(&mut self, until: &dyn Fn(&FilespaceApp) -> bool) {
         let start = Instant::now();
         loop {
             self.frame(vec![]);
-            let tab = self.app.ws.tab();
-            let shown: Vec<_> = tab.visible_paths().collect();
-            if shown == files && self.app.ops.jobs().iter().all(|j| j.state.is_finished()) {
+            if until(&self.app) {
                 return;
             }
+            let shown: Vec<_> = self.app.ws.tab().visible_paths().collect();
             assert!(start.elapsed() < Duration::from_secs(60), "{shown:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A job that has to ask first, so that the ones after it wait.
+    fn ask_something(&mut self, profile: &Path) -> crate::fs::ops::JobId {
+        let [file, folder] = ["file", "elsewhere"].map(|name| profile.join(name));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&file, "").unwrap();
+        fs::write(folder.join("file"), "another one").unwrap();
+        self.app.ops.submit(OpRequest::Copy {
+            sources: vec![file],
+            dest_dir: folder,
+        })
+    }
+
+    /// Delete `files` with the cursor at the first. Returns where it is then.
+    fn delete(&mut self, files: &[&PathBuf]) -> Option<PathBuf> {
+        self.app.ws.tab_mut().cursor = Some(files[0].clone());
+        let files = files.iter().map(|file| file.to_path_buf()).collect();
+        let delete = Action::DeletePaths(SelectedSources::capture(files));
+        self.app.execute(&self.ctx.clone(), delete);
+        self.app.ws.tab().cursor.clone()
     }
 
     /// Take `steps`, with the end of a frame after the first for the lowest bit of `ends`, and so
@@ -3099,52 +3129,30 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
 
     // nor is what waits behind another job, also if the folders were read again meanwhile
     all_again(&mut screen);
-    let [other, elsewhere] = ["c", "elsewhere"].map(|name| profile.join(name));
-    fs::create_dir(&elsewhere).unwrap();
-    fs::write(&other, "").unwrap();
-    fs::write(elsewhere.join("c"), "another one").unwrap();
-    // (this one has to ask first)
-    let copy = screen.app.ops.submit(OpRequest::Copy {
-        sources: vec![other],
-        dest_dir: elsewhere,
-    });
-    let delete = |screen: &mut Screen, files: &[&PathBuf]| {
-        screen.app.ws.tab_mut().cursor = Some(files[0].clone());
-        let files = files.iter().map(|file| file.to_path_buf()).collect();
-        let delete = Action::DeletePaths(SelectedSources::capture(files));
-        screen.app.execute(&ctx, delete);
-        screen.app.ws.tab().cursor.clone()
-    };
-    assert_eq!(delete(&mut screen, &[c]).as_ref(), Some(d));
-    assert_eq!(delete(&mut screen, &[b1]).as_ref(), Some(b2));
-    let start = Instant::now();
-    let wait = |screen: &mut Screen, until: &dyn Fn(&crate::workspace::Tab) -> bool| {
-        while !until(screen.app.ws.tab()) {
-            assert!(start.elapsed() < Duration::from_secs(60));
-            screen.frame(vec![]);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
+    let question = screen.ask_something(&profile);
+    assert_eq!(screen.delete(&[c]).as_ref(), Some(d));
+    assert_eq!(screen.delete(&[b1]).as_ref(), Some(b2));
     let new = [b.join("3"), dir.join("e")];
     new.iter().for_each(|file| fs::write(file, "").unwrap());
     screen.app.run(&ctx, CommandId::Refresh);
-    wait(&mut screen, &|tab| {
-        new.iter().all(|new| tab.visible_paths().any(|p| p == new))
+    screen.wait(&|app| {
+        let is_shown = |new: &PathBuf| app.ws.tab().visible_paths().any(|p| p == new);
+        new.iter().all(is_shown)
     });
     let all_others = [b2, d, &new[0], &new[1]];
-    assert_eq!(delete(&mut screen, &all_others).as_ref(), Some(b));
+    assert_eq!(screen.delete(&all_others).as_ref(), Some(b));
 
     // but it can be once that is canceled before it began
-    let jobs = screen.app.ws.tab().going.values().flatten().copied();
-    for job in jobs.collect::<Vec<_>>().into_iter().chain([copy]) {
+    let jobs = screen.app.deleting.values().copied();
+    for job in jobs.collect::<Vec<_>>().into_iter().chain([question]) {
         screen.app.ops.cancel(job);
     }
-    wait(&mut screen, &|tab| {
+    screen.wait(&|app| {
         // (as nothing was deleted, no folder has to be read again first)
-        assert!(tab.going.values().all(Option::is_some));
-        tab.going.is_empty()
+        assert!(app.ws.tab().deleted.is_empty());
+        app.deleting.is_empty()
     });
-    assert_eq!(delete(&mut screen, &[&new[1]]).as_ref(), Some(d));
+    assert_eq!(screen.delete(&[&new[1]]).as_ref(), Some(d));
     assert!([b1, b2, c, d, &new[0]].iter().all(|file| file.exists()));
     fs::remove_file(&new[0]).unwrap();
 
@@ -3166,7 +3174,15 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
 
     // with a filter, the folders are only shown for what is in them, and deleting one deletes more
     let a2 = &a.join("2");
-    for (deleted, next) in [(&[a2][..], Some(b2)), (&[b2], Some(a2)), (&[a2, b2], None)] {
+    for (deleted, cursor, next) in [
+        (&[a2][..], a2, Some(b2)),
+        (&[b2], b2, Some(a2)),
+        (&[a2, b2], a2, None),
+        // (the keyboard can be at one without selecting it)
+        (&[a2], a, Some(b2)),
+        (&[b2], a, Some(a2)),
+        (&[a2, b2], b, None),
+    ] {
         fs::create_dir_all(b).unwrap();
         fs::write(a2, "").unwrap();
         fs::write(b2, "").unwrap();
@@ -3177,7 +3193,7 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
         screen.shows(&[a, a2, b, b2]);
         let tab = screen.app.ws.tab_mut();
         tab.selection = deleted.iter().map(|path| path.to_path_buf()).collect();
-        tab.cursor = Some(deleted[0].clone());
+        tab.cursor = Some(cursor.clone());
         screen.frame(key(Key::Delete, Modifiers::NONE));
         let left = next.map(|next| [next.parent().unwrap().to_path_buf(), next.clone()]);
         screen.shows(&left.iter().flatten().collect::<Vec<_>>());
@@ -3185,6 +3201,92 @@ fn what_is_next_in_the_tree_is_selected_after_delete() {
         let targets = next.cloned().into_iter().collect::<Vec<_>>();
         assert_eq!((tab.cursor.as_ref(), tab.targets()), (next, targets));
     }
+}
+
+/// Whatever happens before the folders are read again.
+#[test]
+fn only_what_is_left_is_next_in_the_tree() {
+    let Some(profile) = own_profile("only_what_is_left_is_next_in_the_tree") else {
+        return;
+    };
+    let dir = profile.join("files");
+    let paths = ["a", "b", "b/1", "b/2", "c"].map(|name| dir.join(name));
+    let [a, b, b1, b2, c] = &paths;
+    let all_again = |screen: &mut Screen| {
+        fs::create_dir_all(a).unwrap();
+        fs::create_dir_all(b).unwrap();
+        for file in [b1, b2, c] {
+            fs::write(file, "").unwrap();
+        }
+        let tab = screen.app.ws.tab_mut();
+        tab.prefs.mode = ViewMode::Tree;
+        tab.tree_expanded = [b.clone()].into();
+        screen.app.run(&screen.ctx.clone(), CommandId::Refresh);
+        screen.shows(&paths.each_ref());
+    };
+    fs::create_dir(&dir).unwrap();
+    let mut screen = Screen::new(dir.clone());
+    let ctx = screen.ctx.clone();
+
+    // another tab deletes it
+    all_again(&mut screen);
+    let first = screen.app.ws.tab().id;
+    screen.app.run(&ctx, CommandId::NewTab);
+    assert_ne!(screen.app.ws.tab().id, first);
+    all_again(&mut screen);
+    let question = screen.ask_something(&profile);
+    assert_eq!(screen.delete(&[b]).as_ref(), Some(c));
+    screen.app.run(&ctx, CommandId::NextTab);
+    assert_eq!(screen.app.ws.tab().id, first);
+    assert_eq!(screen.delete(&[c]).as_ref(), Some(a));
+    screen.app.ops.cancel(question);
+    screen.shows(&[a]);
+
+    // the folder is opened before it is deleted, and is there again later
+    all_again(&mut screen);
+    let question = screen.ask_something(&profile);
+    assert_eq!(screen.delete(&[b]).as_ref(), Some(c));
+    let here = Destination::CurrentTab;
+    screen.app.navigate(None, b.clone(), here);
+    screen.shows_while_asking(&[b1, b2]);
+    screen.app.ops.cancel(question);
+    screen.wait(&|app| app.deleting.is_empty());
+    assert!(!b.exists());
+    fs::create_dir(b).unwrap();
+    for file in [b1, b2] {
+        fs::write(file, "").unwrap();
+    }
+    screen.app.navigate(None, b.clone(), here);
+    screen.app.run(&ctx, CommandId::Refresh);
+    screen.shows(&[b1, b2]);
+    assert_eq!(screen.delete(&[b1]).as_ref(), Some(b2));
+    screen.shows(&[b2]);
+
+    // the folder is collapsed before something in it is deleted, and that is undone
+    screen.app.navigate(None, dir.clone(), here);
+    all_again(&mut screen);
+    let question = screen.ask_something(&profile);
+    let trash = Action::TrashPaths(SelectedSources::capture(vec![b1.clone()]));
+    screen.app.execute(&ctx, trash);
+    let at_b = |screen: &mut Screen, arrow: Key| {
+        let tab = screen.app.ws.tab_mut();
+        tab.selection.clear();
+        tab.cursor = Some(b.clone());
+        screen.frame(key(arrow, Modifiers::NONE));
+    };
+    at_b(&mut screen, Key::ArrowLeft);
+    screen.shows_while_asking(&[a, b, c]);
+    screen.app.ops.cancel(question);
+    screen.shows(&[a, b, c]);
+    assert!(!b1.exists());
+    at_b(&mut screen, Key::ArrowRight);
+    screen.shows(&[a, b, b2, c]);
+    at_b(&mut screen, Key::ArrowLeft);
+    screen.app.run(&ctx, CommandId::Undo);
+    screen.shows(&[a, b, c]);
+    at_b(&mut screen, Key::ArrowRight);
+    screen.shows(&paths.each_ref());
+    assert_eq!(screen.delete(&[b2, c]).as_ref(), Some(b1));
 }
 
 /// Icons that were put somewhere only flow while there is a filter, whatever is chosen meanwhile.
