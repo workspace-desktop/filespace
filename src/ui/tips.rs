@@ -61,6 +61,22 @@ fn give_name(node: &mut Node, name: &str) {
 
 /// Everything in `add` that has no name for screen readers gets this one: the fields of a setting.
 pub fn name_all<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    for_all(ui, add, |node| give_name(node, name))
+}
+
+/// The names of everything in `add` say at the end which of several alike it belongs to.
+pub fn tell_apart<R>(ui: &mut Ui, which: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    for_all(ui, add, |node| {
+        let name = node.label().filter(|name| says_something(name));
+        // (an item can be there twice)
+        if let Some(name) = name.filter(|name| !name.ends_with(which)) {
+            node.set_label(format!("{name}, {which}"));
+        }
+    })
+}
+
+/// `change` is for what a screen reader knows of each item in `add` that can be used.
+fn for_all<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R, change: impl Fn(&mut Node)) -> R {
     let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     let drawn = |from| {
         ctx.viewport(|now| {
@@ -74,7 +90,7 @@ pub fn name_all<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R
     let result = add(ui);
     for (id, sense) in drawn(before) {
         if sense.interactive() {
-            ctx.accesskit_node_builder(id, |node| give_name(node, name));
+            ctx.accesskit_node_builder(id, &change);
         }
     }
     result

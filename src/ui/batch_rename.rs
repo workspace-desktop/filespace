@@ -16,7 +16,7 @@ use crate::commands::Action;
 use crate::ui::dialogs::no_lone_word_in;
 use crate::ui::menu;
 use crate::ui::palette;
-use crate::ui::tips::{Tip, name_all};
+use crate::ui::tips::{Tip, name_all, tell_apart};
 use crate::ui::{Shared, Theme};
 use egui::{Id, Key, RichText, vec2};
 use egui_phosphor::regular as ph;
@@ -899,7 +899,12 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(format!("{}.", i + 1)).color(theme.text_dim));
-                            step_ui(ui, i, step, &theme, &mut edit);
+                            let mut fields =
+                                |ui: &mut egui::Ui| step_ui(ui, i, step, &theme, &mut edit);
+                            match n_steps {
+                                1 => fields(ui),
+                                _ => tell_apart(ui, &format!("step {}", i + 1), fields),
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::fs::web::{Address, Fetched};
 use crate::model::{GroupBy, ViewMode};
-use crate::ui::batch_rename::{DateSource, InsertAt, Step};
+use crate::ui::batch_rename::{CaseMode, DateSource, InsertAt, Step};
 use crate::ui::web_media;
 use crate::workspace::TabId;
 use egui::accesskit::{Action as Does, Node, NodeId, Role, Toggled, TreeUpdate};
@@ -797,6 +797,8 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
             at: InsertAt::End,
             template: text(),
         },
+        Step::Case(CaseMode::Upper),
+        Step::Trim { collapse: true },
     ];
     batch.manual[0] = Some("a/b".into());
     let said = window.look("Batch Rename");
@@ -805,7 +807,8 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
         &[
             "Button: Undo, off",
             "Button: Add step: Find & Replace",
-            "Button: Case sensitive, not pressed",
+            "TextInput: Find, step 1",
+            "Button: Case sensitive, step 1, not pressed",
             "Button: Move step 1 down",
             "TextInput: New name for plain.txt",
         ],
@@ -813,14 +816,20 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
     has(
         &said,
         &[
-            "SpinButton: First characters to remove",
-            "SpinButton: Position",
-            "ComboBox: Which date",
+            "SpinButton: First characters to remove, step 2",
+            "SpinButton: Position, step 3",
+            "ComboBox: Which date, step 5",
             "Button: Discard the new name for notes.md",
         ],
     );
     let is_wrong = |said: &String| said.starts_with("TextInput: New name for notes.md, ");
     assert!(said.iter().any(is_wrong), "nothing says why: {said:#?}");
+    // (a single step needs no number)
+    let Some(Popup::BatchRename(batch)) = &mut window.app.popup else {
+        panic!("no batch rename");
+    };
+    batch.steps.truncate(1);
+    has(&window.look("Batch Rename"), &["TextInput: Find"]);
     let convert = crate::ui::convert::Dialog::of_video(
         dir.join("video.mp4"),
         window.app.cfg.media_convert,
