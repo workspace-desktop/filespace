@@ -3016,11 +3016,16 @@ impl TarNames {
         });
         let parts = name.split(|b| *b == b'/').map(<[u8]>::to_vec);
         let parts: Vec<_> = parts.filter(|p| !matches!(&p[..], b"" | b".")).collect();
-        let is_folder = is_folder || name.ends_with(b"/");
+        // (In old tars, only the slash makes a folder of a file. Of a sparse one, GNU tar makes a file, and bsdtar a
+        // folder.)
+        let has_slash = name.ends_with(b"/");
+        let is_folder = is_folder || has_slash && matches!(header[156], b'\0' | b'0' | b'7');
         // (A file that comes again replaces the first one. But if a link or a file gets the place of a folder, what was in
         // there is gone, or somewhere else.)
         let fits = self.paths.add(&parts, is_folder, Some(b""));
-        let is_odd = parts.is_empty() && !is_folder || parts.iter().any(|part| part == b"..");
+        let is_odd = parts.is_empty() && !is_folder
+            || parts.iter().any(|part| part == b"..")
+            || has_slash && header[156] == b'S';
         self.are_unsure |= !fits || is_odd || self.paths.paths.len() > MOST_PATHS;
         if self.are_unsure {
             self.paths = ZipNames::default();
@@ -4790,6 +4795,20 @@ mod tests {
                 ],
                 1,
             ),
+            // only files are folders with such a name
+            (
+                &[
+                    ("a", file, ""),
+                    ("b/", link, ""),
+                    ("c/", "1", ""),
+                    ("d/", "6", ""),
+                    ("e/", "7", ""),
+                    ("f/", "\0", ""),
+                ],
+                4,
+            ),
+            (&[("a", file, ""), ("b/", "S", "")], 0),
+            (&[("a", file, ""), ("b", "S", "")], 2),
             // what was in there is gone, or comes out somewhere else
             (&[("a/b", file, ""), ("a", link, ""), ("c", file, "")], 0),
             (&[("a", link, ""), ("a/b", file, ""), ("c", file, "")], 0),
