@@ -223,7 +223,8 @@ fn everything_has_a_name() {
         prefs.mode = ViewMode::Grid;
         prefs.free_placement = true;
     });
-    has(&window.look("free placement"), &["Button: Name"]);
+    let said = window.look("free placement");
+    has(&said, &["Button: Name, Sorted, best match first"]);
     window.app.set_view(|prefs| {
         prefs.mode = ViewMode::Details;
         prefs.free_placement = false;

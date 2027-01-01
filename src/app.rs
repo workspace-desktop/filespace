@@ -858,15 +858,10 @@ impl FilespaceApp {
     }
 
     fn toggle_sort(&mut self, key: SortKey) {
+        let sort = crate::query::sorted_by(self.ws.tab(), key);
         self.set_view(|p| {
             p.free_placement = false;
-            if p.sort.key == key {
-                p.sort.ascending = !p.sort.ascending;
-            } else {
-                p.sort.key = key;
-                // sizes and dates are most useful largest/newest first
-                p.sort.ascending = matches!(key, SortKey::Name | SortKey::Type);
-            }
+            p.sort = sort;
         });
     }
 

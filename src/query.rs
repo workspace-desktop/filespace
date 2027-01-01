@@ -21,6 +21,22 @@ pub fn best_match_first(tab: &Tab) -> bool {
     tab.prefs.sort.key == SortKey::Name && !tab.query.text.trim().is_empty()
 }
 
+/// The order after a click on the heading of `key`. That turns it around if the files are in this order already.
+pub fn sorted_by(tab: &Tab, key: SortKey) -> SortSpec {
+    let now = tab.prefs.sort;
+    let ascending = if now.key != key {
+        key.starts_ascending()
+    } else if tab.free_active() || best_match_first(tab) {
+        now.ascending
+    } else {
+        !now.ascending
+    };
+    SortSpec { key, ascending }
+}
+
+/// What people are told while the best match comes first.
+pub const BEST_MATCH_FIRST: &str = "The best match comes first while the filter has text";
+
 /// Recompute `VisibleItems` for a tab.
 /// - hidden entries are dropped unless `cfg.show_hidden` (also applies to flattened descendants)
 /// - `query.show_files` / `show_folders`, then fuzzy `query.text` against the name
@@ -109,7 +125,8 @@ pub fn compute_visible(
     let n_files = matched.len() - n_dirs;
 
     // 4. group assignment
-    let manual = tab.prefs.sort.key == SortKey::Manual || tab.free_requested();
+    // (where icons can't be placed, such as with a filter, they flow in the order that is chosen for that)
+    let manual = tab.prefs.sort.key == SortKey::Manual || tab.free_active();
     let grouper = Grouper::new(if manual {
         GroupBy::None
     } else {
@@ -217,8 +234,7 @@ pub fn compute_visible(
 }
 
 fn manual_sort(items: &mut [Item], entries: &[Entry], dir: &Path, tab: &Tab, store: &Arrangements) {
-    if tab.free_requested()
-        && tab.free_active()
+    if tab.free_active()
         && let Some(canvas) = &tab.canvas
     {
         items.sort_by_cached_key(|i| {
@@ -945,6 +961,48 @@ mod tests {
         t.prefs.sort.ascending = true;
         let v = compute_visible(&t, &cfg, &stats, &Default::default());
         assert_eq!(names(&t, &v), vec!["d1", "d3", "d2", "a", "c", "b"]);
+    }
+
+    #[test]
+    fn a_click_turns_only_an_order_around_that_is_there() {
+        let mut t = tab_with(vec![file("a", 0)]);
+        let ascending = |t: &Tab, key| {
+            let sort = sorted_by(t, key);
+            assert_eq!(sort.key, key);
+            sort.ascending
+        };
+        assert!(!ascending(&t, SortKey::Name));
+        assert!(!ascending(&t, SortKey::Size));
+        assert!(ascending(&t, SortKey::Type));
+        t.query.text = "a".into();
+        assert!(ascending(&t, SortKey::Name));
+        t.prefs.sort.ascending = false;
+        assert!(!ascending(&t, SortKey::Name));
+        t.query.text.clear();
+        assert!(ascending(&t, SortKey::Name));
+        t.prefs.mode = ViewMode::Grid;
+        t.prefs.free_placement = true;
+        assert!(!ascending(&t, SortKey::Name));
+    }
+
+    /// Without a filter, the icons are where they were put.
+    #[test]
+    fn free_icons_are_sorted_while_they_flow() {
+        let mut t = tab_with(vec![file("ab", 1), file("b", 3), file("b2", 2)]);
+        t.prefs.mode = ViewMode::Grid;
+        t.prefs.free_placement = true;
+        t.prefs.sort.key = SortKey::Size;
+        t.prefs.sort.ascending = false;
+        let shown = |t: &Tab| {
+            let (cfg, store) = (Config::default(), Arrangements::default());
+            names(t, &compute_visible(t, &cfg, &no_stats, &store))
+        };
+        assert!(t.free_active());
+        assert_eq!(shown(&t), ["ab", "b", "b2"]);
+        t.query.text = "b".into();
+        assert_eq!(shown(&t), ["b", "b2", "ab"]);
+        t.prefs.sort.key = SortKey::Name;
+        assert_eq!(shown(&t)[2], "ab");
     }
 
     #[test]

@@ -250,7 +250,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         } else {
             resp
         };
-        let active = c.sort().is_some_and(|(k, _)| k == tab.prefs.sort.key);
+        let sort = tab.prefs.sort;
+        let active = c.sort().is_some_and(|(key, _)| key == sort.key);
+        let best_first = active && crate::query::best_match_first(tab);
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, c.label()));
         if !sortable {
             // (a click does nothing there)
@@ -259,11 +261,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 node.remove_action(accesskit::Action::Click);
             });
         }
-        // (free placement has an order of its own, also for the files in subfolders)
-        let sorted = active && !tab.free_requested();
-        let resp = resp.described(match (sorted, tab.prefs.sort.ascending) {
+        let resp = resp.described(match (active, sort.ascending) {
             (false, _) => "",
-            _ if crate::query::best_match_first(tab) => "Sorted, best match first",
+            _ if best_first => "Sorted, best match first",
             (true, true) => "Sorted, ascending",
             (true, false) => "Sorted, descending",
         });
@@ -298,16 +298,21 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         }
         let label = painter.layout_job(plain_job(c.label(), color, &env.small, room));
         let tr = align.anchor_size(pos, label.size());
-        resp.tip_if_cut(r, &label);
+        if best_first {
+            resp.clone().tip(crate::query::BEST_MATCH_FIRST);
+        } else {
+            resp.tip_if_cut(r, &label);
+        }
         painter.galley(tr.min, label, color);
         if active || (resp.hovered() && sortable && tr.width() + arrow_w <= room) {
             // sort arrow: the current direction, or a faint hint of what a click would do
-            let asc = if active {
-                tab.prefs.sort.ascending
-            } else {
-                true
+            let asc = match c.sort() {
+                Some((key, _)) if !active => crate::query::sorted_by(tab, key).ascending,
+                _ => sort.ascending,
             };
-            let caret = if asc {
+            let caret = if best_first {
+                egui_phosphor::regular::MAGNIFYING_GLASS
+            } else if asc {
                 egui_phosphor::regular::ARROW_UP
             } else {
                 egui_phosphor::regular::ARROW_DOWN
