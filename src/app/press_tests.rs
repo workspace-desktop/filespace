@@ -576,8 +576,24 @@ fn a_letter_that_is_a_key_is_not_typed() {
     assert!(screen.app.popup.is_none());
     screen.frame(letter(Key::Questionmark, "?"));
     screen.frame(vec![]);
-    assert!(screen.app.popup.is_some());
+    assert!(screen.app.popup.take().is_some());
     assert_eq!(screen.app.ws.tab().query.text, "a");
+
+    // nor is anything pasted with one that has another meaning
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let [press, release] = <[Event; 2]>::try_from(key(Key::V, ctrl)).unwrap();
+    let paste = vec![press, Event::Paste("b".into()), release];
+    for (key, text) in [("?", "ab"), ("Ctrl+V", "ab")] {
+        let keys = &mut screen.app.cfg.keymap.overrides;
+        keys.insert(CommandId::KeyboardShortcuts, vec![key.into()]);
+        screen.app.bindings = screen.app.cfg.keymap.bindings();
+        screen.app.run(&ctx, CommandId::Filter);
+        (0..3).for_each(|_| drop(screen.frame(vec![])));
+        screen.frame(paste.clone());
+        screen.frame(vec![]);
+        assert_eq!(screen.app.ws.tab().query.text, text, "{key}");
+        assert_eq!(screen.app.popup.is_some(), key == "Ctrl+V");
+    }
 }
 
 /// What is behind the window can be nearer than the next shortcut, and can't have the keyboard.

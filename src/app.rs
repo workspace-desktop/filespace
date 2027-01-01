@@ -2896,7 +2896,9 @@ impl FilespaceApp {
             for ev in i.events.drain(..) {
                 let mut consumed = false;
                 match &ev {
-                    egui::Event::Copy | egui::Event::Cut => consumed = !text_too,
+                    egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
+                        consumed = !text_too;
+                    }
                     egui::Event::Key {
                         key,
                         pressed: true,
