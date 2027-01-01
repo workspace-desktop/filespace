@@ -472,7 +472,7 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 } else {
                     "Move the existing item to the Trash and put the incoming one in its place"
                 };
-                let overwrite = ui.button("Overwrite").on_hover_text(tip);
+                let overwrite = ui.button("Overwrite").on_hover_text(no_lone_word(tip));
                 offer(overwrite, ConflictChoice::Overwrite);
                 let both = ui.button("Keep Both");
                 let tip = "Give the incoming item a new name";

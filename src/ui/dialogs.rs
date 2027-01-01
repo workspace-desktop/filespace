@@ -161,16 +161,18 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
 }
 
 /// The text with the last two words of each line in it kept together, so that it doesn't wrap right before the last one.
-/// Not if they are long, such as the name of a file: that could leave half of the line before empty.
+/// Not if they are long, such as the name of a file: that could leave half of the line before empty, and in a narrow
+/// place they would be cut in the middle.
 pub fn no_lone_word(text: &str) -> String {
     let lines = text.split('\n').map(|line| {
         let Some((before, last)) = line.rsplit_once(' ') else {
             return line.to_owned();
         };
-        let start = before.rfind(' ').map_or(0, |space| space + 1);
+        // (a line can also end after these)
+        let start = before.rfind([' ', '/', '-']).map_or(0, |end| end + 1);
         match line[start..].chars().count() {
             // (a no-break space)
-            ..=32 => format!("{before}\u{a0}{last}"),
+            ..=24 => format!("{before}\u{a0}{last}"),
             _ => line.to_owned(),
         }
     });
@@ -2008,6 +2010,10 @@ mod tests {
             ("one", "one"),
             ("", ""),
             ("one two ", "one two\u{a0}"),
+            (
+                "Show bookmarks/places/drives first",
+                "Show bookmarks/places/drives\u{a0}first",
+            ),
         ] {
             assert_eq!(no_lone_word(text), kept);
         }

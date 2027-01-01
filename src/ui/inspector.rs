@@ -3085,7 +3085,7 @@ fn player_view(
         let ui = &mut controls;
         let mut keep = sh.cfg.inspector_keep_playing;
         let follow = ui.checkbox(&mut keep, "Keep playing when switching files")
-                .on_hover_text("While playing, start the next selected media file automatically. Pause to stop. Other files stop sound but preserve this play state.");
+                .on_hover_text(dialogs::no_lone_word("While playing, start the next selected media file automatically. Pause to stop. Other files stop sound but preserve this play state."));
         if follow.changed() {
             if follow.contains_pointer() {
                 follow.surrender_focus();
@@ -3214,7 +3214,7 @@ fn player_view(
                         .color(t.text_dim),
                 );
                 if let Some(warning) = warning {
-                    line.on_hover_text(warning);
+                    line.on_hover_text(dialogs::no_lone_word(warning));
                 }
             });
             let rect = ui.available_rect_before_wrap();
@@ -3494,9 +3494,9 @@ fn player_view(
                                     sh.cfg.inspector_module_fit,
                                     RichText::new("Fit").font(font.clone()),
                                 )
-                                .on_hover_text(
+                                .on_hover_text(dialogs::no_lone_word(
                                     "Squeeze all channels into the panel, dropping detail when they do not fit",
-                                );
+                                ));
                             if fit.clicked() {
                                 fit.surrender_focus();
                                 sh.run(CommandId::ToggleModuleFit);

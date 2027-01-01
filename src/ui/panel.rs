@@ -2595,9 +2595,9 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         );
         if sh.cfg.show_tooltips {
             ui.interact(r, Id::new(("f_errs", tid)), Sense::hover())
-                .on_hover_text(
+                .on_hover_text(super::dialogs::no_lone_word(
                     "Some items could not be read (permission denied or vanished during the scan)",
-                );
+                ));
         }
     }
     let _ = focused;

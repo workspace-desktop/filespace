@@ -3856,7 +3856,7 @@ impl eframe::App for FilespaceApp {
                             }
                         })
                         .response
-                        .on_hover_text(ui::diagnostics::EXPLANATION);
+                        .on_hover_text(ui::dialogs::no_lone_word(ui::diagnostics::EXPLANATION));
                 });
             ctx.request_repaint_after(Duration::from_secs(1));
         }

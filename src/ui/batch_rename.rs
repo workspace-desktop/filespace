@@ -995,7 +995,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                 [col_status, row_h],
                                 egui::Label::new(RichText::new(glyph).color(color)),
                             )
-                            .on_hover_text(tip);
+                            .on_hover_text(no_lone_word(&tip));
                             let oc = if unchanged {
                                 theme.text_dim
                             } else {

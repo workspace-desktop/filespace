@@ -372,9 +372,9 @@ impl WebState {
             }
             if gate == Gate::Ask {
                 ui.checkbox(&mut self.never_ask, "Never ask again")
-                    .on_hover_text(
+                    .on_hover_text(dialogs::no_lone_word(
                         "Web addresses you open connect at once from now on. Files that lead to the web still wait for you to press Play. You can change this in Options.",
-                    );
+                    ));
                 ui.add_space(4.0);
             }
             if !off {
@@ -460,7 +460,9 @@ pub fn pictures_bar(ui: &mut egui::Ui, t: &Theme, count: usize, hosts: &[String]
             ui.allocate_ui_with_layout(row, right, |ui| {
                 clicked = ui
                     .button("Load")
-                    .on_hover_text("Get them from the web. The servers will see your IP address.")
+                    .on_hover_text(dialogs::no_lone_word(
+                        "Get them from the web. The servers will see your IP address.",
+                    ))
                     .clicked();
                 let left = egui::Layout::left_to_right(egui::Align::Center);
                 ui.with_layout(left, |ui| {

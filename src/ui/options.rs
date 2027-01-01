@@ -1534,12 +1534,12 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                 let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
                 ui.colored_label(
                     theme.warning,
-                    format!(
+                    no_lone_word(&format!(
                         "{} {chord} is already used by {}. Assign it to {} too?",
                         ph::WARNING,
                         names.join(", "),
                         id.label()
-                    ),
+                    )),
                 );
                 ui.horizontal(|ui| {
                     if ui.button("Assign anyway").clicked() {
@@ -1602,9 +1602,9 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                     |ui| {
                         ui.set_width(w * 0.45);
                         ui.label(RichText::new(id.label()).color(theme.text))
-                            .on_hover_text(id.description());
+                            .on_hover_text(no_lone_word(id.description()));
                         ui.label(
-                            RichText::new(id.description())
+                            RichText::new(no_lone_word(id.description()))
                                 .small()
                                 .color(theme.text_dim),
                         );
@@ -1702,28 +1702,45 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
 mod tests {
     use super::*;
 
+    /// As they are drawn, in windows of several widths.
     #[test]
     fn no_description_ends_with_a_single_word() {
         let ctx = egui::Context::default();
+        let theme = crate::ui::theme::apply(&ctx, &Config::default(), &Default::default());
+        let mut cfg = Config::default();
         let mut wraps = 0;
-        let mut output = ctx.run_ui(Default::default(), |ui| {
-            let font = egui::TextStyle::Small.resolve(ui.style());
-            for setting in SETTINGS.iter() {
-                let text = no_lone_word(setting.description);
-                for width in (150..600).step_by(10) {
-                    let color = egui::Color32::WHITE;
-                    let text = ui
-                        .painter()
-                        .layout(text.clone(), font.clone(), color, width as f32);
-                    let last = text.rows.last().unwrap().text();
-                    wraps += usize::from(text.rows.len() > 1);
-                    let has_two = last.split_whitespace().count() > 1;
-                    assert!(has_two || text.rows.len() == 1, "{width}: {last:?}");
+        for width in (300..900).step_by(60) {
+            let input = egui::RawInput {
+                // (high enough for all of them)
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width as f32, 9000.),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                for setting in SETTINGS.iter() {
+                    setting_row(ui, setting, &mut cfg, &theme);
                 }
+            });
+            output.textures_delta.clear();
+            let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(&text.galley),
+                _ => None,
+            });
+            let texts: Vec<_> = texts.collect();
+            for setting in SETTINGS.iter() {
+                let is_it = |text: &&&std::sync::Arc<egui::Galley>| {
+                    text.text().replace('\u{a0}', " ") == setting.description
+                };
+                let text = texts.iter().find(is_it).expect(setting.label);
+                let last = text.rows.last().unwrap().text();
+                wraps += usize::from(text.rows.len() > 1);
+                let has_two = last.split_whitespace().count() > 1;
+                assert!(has_two || text.rows.len() == 1, "{width}: {last:?}");
             }
-        });
-        output.textures_delta.clear();
-        assert!(wraps > 1000, "{wraps}");
+        }
+        assert!(wraps > 100, "{wraps}");
     }
 
     #[test]

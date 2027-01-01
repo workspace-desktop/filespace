@@ -616,7 +616,7 @@ pub(super) fn segmented_row(
                 egui::Button::selectable(selected == i, *text),
             );
             if let Some(reason) = reason {
-                response.on_disabled_hover_text(reason);
+                response.on_disabled_hover_text(dialogs::no_lone_word(reason));
             } else if response.clicked() {
                 if response.clicked_by(egui::PointerButton::Primary) {
                     response.surrender_focus();

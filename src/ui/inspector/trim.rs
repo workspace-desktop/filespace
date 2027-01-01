@@ -15,6 +15,7 @@ use crate::{
         Shared,
         audio_visual::{DetailVisual, MAX_SECONDS, TimeZoom, VisualKey, fraction},
         convert,
+        dialogs::no_lone_word,
         media::{Player, Status},
         menu::{self, Row},
         theme::Theme,
@@ -880,16 +881,18 @@ impl Edit {
         }
         if let Err(reason) = &self.fast {
             ui.label(
-                RichText::new(fast_unavailable_note(source_has_video))
+                RichText::new(no_lone_word(fast_unavailable_note(source_has_video)))
                     .small()
                     .color(theme.text_dim),
             )
-            .on_hover_text(reason);
+            .on_hover_text(no_lone_word(reason));
         } else if !self.exact && source_has_video {
             ui.label(
-                RichText::new("Video may start earlier, at the preceding keyframe.")
-                    .small()
-                    .color(theme.text_dim),
+                RichText::new(no_lone_word(
+                    "Video may start earlier, at the preceding keyframe.",
+                ))
+                .small()
+                .color(theme.text_dim),
             );
         }
     }
@@ -2997,7 +3000,7 @@ fn draw_footer(
     );
     go.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can_save, "Save"));
     if let Some(reason) = disabled_reason {
-        go = go.on_disabled_hover_text(reason);
+        go = go.on_disabled_hover_text(no_lone_word(reason));
     }
     if can_save {
         let (replace_tip, copy_tip) = match &content {
