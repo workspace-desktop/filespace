@@ -25,6 +25,9 @@ All notable changes to this project are documented here. The format follows
 - If the player crashes, the Inspector says so instead of showing a still picture.
 - Screen readers notice Filespace on current systems (with at-spi2-core 2.61 or newer, since autumn
   2026). They said nothing at all there.
+- Two files of a `.tar` whose names become the same one when it is extracted, such as `A: x.txt` and
+  `B: x.txt`, both come out if GNU tar is there. Otherwise Filespace says that files are missing. One
+  replaced the other without a word.
 
 ## 1 Alpha 3 (1-alpha.3) - 2026-12-31
 
