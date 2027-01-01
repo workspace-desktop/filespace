@@ -542,6 +542,31 @@ fn a_click_on_the_cursor_that_gets_lost_does_not_delete_another_file() {
     assert!(selected.exists());
 }
 
+/// Someone can choose a letter as a key, also for what can be done while a field has the keyboard.
+#[test]
+fn a_letter_that_is_a_key_is_not_typed() {
+    let Some(profile) = own_profile("a_letter_that_is_a_key_is_not_typed") else {
+        return;
+    };
+    let mut screen = Screen::new(profile.join("files"));
+    let keys = &mut screen.app.cfg.keymap.overrides;
+    keys.insert(CommandId::KeyboardShortcuts, vec!["?".into()]);
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::Filter);
+    screen.frame(vec![]);
+    screen.frame(vec![]);
+    let letter = |k, text: &str| {
+        let [press, release] = <[Event; 2]>::try_from(key(k, Modifiers::NONE)).unwrap();
+        vec![press, Event::Text(text.into()), release]
+    };
+    screen.frame(letter(Key::A, "a"));
+    assert!(screen.app.popup.is_none());
+    screen.frame(letter(Key::Questionmark, "?"));
+    screen.frame(vec![]);
+    assert!(screen.app.popup.is_some());
+    assert_eq!(screen.app.ws.tab().query.text, "a");
+}
+
 /// The button that jumps to the bottom is still there then, but it does nothing any more.
 #[test]
 fn files_stay_selected_when_a_key_does_what_the_held_button_would() {

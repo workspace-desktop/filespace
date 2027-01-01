@@ -2962,6 +2962,8 @@ impl FilespaceApp {
                             consumed = true;
                         }
                     }
+                    // (a letter can be a key as well)
+                    egui::Event::Text(_) => consumed = !text_too,
                     _ => {}
                 }
                 if !consumed {
