@@ -30,7 +30,10 @@ impl Window {
         let draw = |ui: &mut egui::Ui| eframe::App::ui(&mut self.app, ui, &mut frame);
         let mut output = self.ctx.run_ui(input, draw);
         output.textures_delta.clear();
-        output.platform_output.accesskit_update.unwrap()
+        let tree = output.platform_output.accesskit_update.unwrap();
+        // (AccessKit panics without it)
+        assert!(tree.nodes.iter().any(|(id, _)| *id == tree.focus));
+        tree
     }
 
     /// What a screen reader says after `key`: what has the keyboard, or what the keys are at in there.
@@ -414,6 +417,28 @@ fn the_keys_say_where_they_are() {
     assert_eq!(window.app.ws.tab().id, tab, "the click did nothing");
     assert_eq!(said_at_keys(&tree), title);
     assert_eq!(window.now_at(), "ListItem: 99.txt, selected, 100 of 100");
+}
+
+/// The list of types takes the keyboard back in a frame that doesn't draw it.
+#[test]
+fn what_has_the_keyboard_is_in_the_tree() {
+    let Some(profile) = own_profile("what_has_the_keyboard_is_in_the_tree") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("notes.md"), "").unwrap();
+    let mut window = open(&dir, 1);
+    let ctx = window.ctx.clone();
+    window.app.run(&ctx, CommandId::TypeFilter);
+    window.now_at();
+    window.app.run(&ctx, CommandId::CommandPalette);
+    window.now_at();
+    window.frame_with(vec![Event::Text("Go To".into())]);
+    window.frame_with(vec![key(Key::Enter, true)]);
+    assert_eq!(window.now_at(), "TextInput: Open or expand a folder");
+    window.frame_with(vec![key(Key::Escape, true)]);
+    assert!(window.now_at().starts_with("Window: "));
 }
 
 /// Screen readers don't get to know the tooltips, and most buttons are only an icon.
