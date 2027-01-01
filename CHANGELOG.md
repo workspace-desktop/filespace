@@ -64,7 +64,7 @@ All notable changes to this project are documented here. The format follows
 - Two files of a `.tar` whose names become the same one when it is extracted, such as `A: x.txt` and
   `B: x.txt`, both come out if GNU tar is there and the drive can hold both. Otherwise Filespace says
   that files are missing. One replaced the other without a word. That can still happen in a few unusual
-  ones where the files can't be counted, such as with `..` in a name.
+  ones where the files can't be counted.
 - When a split archive is extracted on a drive such as sshfs, the file that its parts were joined into
   is no longer emptied before it is deleted. That could have hit another file there.
 
