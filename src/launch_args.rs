@@ -15,24 +15,37 @@ pub struct Start {
 }
 
 impl Start {
-    /// `filespace FOLDER`, or `filespace --select FILE…`, which another program can use to show where a file is.
+    /// `filespace FOLDER`, or `filespace --select FILE…`, which another program can use to show where a file is. That
+    /// is also what `filespace FILE` does.
     pub fn new(mut args: impl Iterator<Item = OsString>) -> Start {
         let path = |arg| {
             let path = std::env::current_dir().unwrap_or_default();
             path.join(arg_to_path(arg))
         };
-        let first = args.next();
-        if first.as_ref().is_some_and(|arg| arg == "--select") {
-            let select = without_dots(args.map(path).collect());
-            let first = select.iter().find(|file| !has_parent_dir(file));
-            let folder = first.map(|file| file.parent().unwrap_or(file).to_path_buf());
-            return Start { folder, select };
-        }
-        Start {
-            folder: first.map(|arg| normalize(&path(arg))),
-            select: Vec::new(),
-        }
+        let select = match args.next() {
+            None => return Start::default(),
+            Some(arg) if arg == "--select" => args.map(path).collect(),
+            Some(arg) => {
+                let path = path(arg);
+                if look_each(std::slice::from_ref(&path), is_no_folder) != [Some(true)] {
+                    return Start {
+                        folder: Some(normalize(&path)),
+                        select: Vec::new(),
+                    };
+                }
+                vec![path]
+            }
+        };
+        let select = without_dots(select);
+        let first = select.iter().find(|file| !has_parent_dir(file));
+        let folder = first.map(|file| file.parent().unwrap_or(file).to_path_buf());
+        Start { folder, select }
     }
+}
+
+/// Whether something is there, and not a folder.
+fn is_no_folder(path: &Path) -> bool {
+    path.symlink_metadata().is_ok() && !path.is_dir()
 }
 
 /// Whether there is a ".." in the path.
@@ -97,13 +110,14 @@ pub fn answer(arg: &OsStr) -> Option<String> {
 const HELP: &str = "\
 A fast, keyboard- and mouse-friendly file manager for Linux
 
-Usage: filespace [FOLDER | ADDRESS]
+Usage: filespace [FOLDER | FILE | ADDRESS]
        filespace --select FILE...
 
   FOLDER         Open this folder instead of the last session
+  FILE           Open the folder that this file is in, and select it there
   ADDRESS        Show a picture, video, stream or text from the web in the Inspector
 
-  --select       Open the folder that a file is in, and select it there
+  --select       The same for several files, and for a folder
   -h, --help     Print this help
   -V, --version  Print the version";
 
@@ -169,6 +183,43 @@ mod tests {
         let here = std::env::current_dir().unwrap();
         assert_eq!(start(&["x"]).folder, Some(here.join("x")));
         assert_eq!(start(&["--select", "x"]).folder, Some(here));
+    }
+
+    #[test]
+    fn a_file_is_selected_in_its_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let d = d.path().canonicalize().unwrap();
+        std::fs::create_dir(d.join("folder")).unwrap();
+        std::fs::write(d.join("a b.txt"), "").unwrap();
+        for (link, to) in [
+            ("to-folder", "folder"),
+            ("to-file", "a b.txt"),
+            ("broken", "x"),
+        ] {
+            std::os::unix::fs::symlink(d.join(to), d.join(link)).unwrap();
+        }
+        let start = |arg: String| Start::new(std::iter::once(arg.into()));
+        let at = d.to_str().unwrap();
+        for (arg, file) in [
+            (format!("{at}/a b.txt"), "a b.txt"),
+            (format!("file://{at}/a%20b.txt"), "a b.txt"),
+            (format!("{at}/folder/../a b.txt"), "a b.txt"),
+            (format!("{at}/to-file"), "to-file"),
+            (format!("{at}/broken"), "broken"),
+        ] {
+            let expected = Start {
+                folder: Some(d.clone()),
+                select: vec![d.join(file)],
+            };
+            assert_eq!(start(arg), expected);
+        }
+        for folder in ["folder", "to-folder", "gone"] {
+            let expected = Start {
+                folder: Some(d.join(folder)),
+                select: vec![],
+            };
+            assert_eq!(start(format!("{at}/{folder}")), expected);
+        }
     }
 
     /// `link/..` is the folder above the one that the link leads to.
