@@ -353,6 +353,39 @@ impl Dialog {
         }
     }
 
+    /// One that knows its video already, which isn't there.
+    #[cfg(test)]
+    pub fn of_video(path: PathBuf, settings: Settings, ctx: egui::Context) -> Self {
+        let stream = |kind, codec: &str| media::Stream {
+            index: 0,
+            kind,
+            codec: codec.into(),
+            width: 1920,
+            height: 1080,
+            pixel_format: "yuv420p".into(),
+            frame_rate: None,
+            channels: None,
+            sample_rate: None,
+            bit_rate: None,
+        };
+        let info = MediaInfo {
+            duration: 1.0,
+            format: "mp4".into(),
+            size: 1,
+            streams: vec![
+                stream(media::Kind::Video, "h264"),
+                stream(media::Kind::Audio, "aac"),
+            ],
+        };
+        let dialog = Self::new(vec![path], settings, ctx);
+        // (that there is no such file)
+        let _ = dialog.inputs.probes.recv();
+        Self {
+            result: Some(Ok(vec![info])),
+            ..dialog
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, sh: &mut Shared) -> bool {
         if !palette::take_key(ctx, Key::Escape).is_empty() {
             return false;
