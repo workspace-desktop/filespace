@@ -21,7 +21,7 @@ TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 # How to recognize a text. Of several licenses that a crate offers, the first one here is taken.
 KNOWN = {
-    "Apache-2.0": "apache license version 2.0",  # as Filespace itself
+    "Apache-2.0": "apache license version 2.0",
     "MIT": "permission is hereby granted, free of charge, to any person obtaining a copy of this software",
     "BSD-2-Clause": "redistributions in binary form must reproduce",
     "BSD-3-Clause": "neither the name",
@@ -255,10 +255,10 @@ def of_crate(crate):
 
 
 def main():
-    apache = (REPO / "LICENSE").read_text().strip("\n")
+    apache = (REPO / "vendor/xattr/LICENSE-APACHE").read_text().strip("\n")
     assert kinds(apache) == {"Apache-2.0"}
     end = "END OF TERMS AND CONDITIONS"
-    apache = apache[: apache.index(end)] + end  # (after that, ours says that it is for Filespace)
+    apache = apache[: apache.index(end)] + end  # (after that, it says how to use it)
     users, shown = {}, {}
 
     def add(user, text):
@@ -281,8 +281,8 @@ def main():
 
     print(
         textwrap.fill(
-            "Filespace is available under the Apache License 2.0. It contains the following software of"
-            " others, each under the license below its name. NAME VERSION is a Rust crate, and its source"
+            "Filespace is available under the GNU General Public License, version 3. It contains the"
+            " following software of others, each under the license below its name. NAME VERSION is a Rust crate, and its source"
             " code is available at https://crates.io/crates/NAME/VERSION. The ones with our changes are in"
             " the folder vendor of https://github.com/workspace-desktop/filespace.",
             100,

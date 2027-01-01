@@ -66,6 +66,5 @@ weekly so new advisories are reported between code changes.
 
 ## License
 
-Filespace is licensed under the [Apache License 2.0](LICENSE). Unless you state
-otherwise, any contribution you submit is licensed under the same terms, without
-additional conditions (Apache-2.0 §5).
+Filespace is licensed under the [GNU General Public License, version 3](LICENSE).
+By contributing, you agree to license your contribution under GPL-3.0-only.

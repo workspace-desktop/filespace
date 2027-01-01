@@ -5,6 +5,11 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- Filespace is under the GNU General Public License, version 3, from this version on, as the Workspace
+  desktop is. The versions up to 1 Alpha 3 stay under the Apache License 2.0.
+
 ### Fixed
 
 - `filespace FILE` opens the folder that the file is in and selects it. It said that the folder can't

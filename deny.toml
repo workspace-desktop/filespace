@@ -29,6 +29,8 @@ allow = [
     "0BSD",
     "Unlicense",
 ]
+# Filespace itself
+exceptions = [{ allow = ["GPL-3.0-only"], crate = "filespace" }]
 confidence-threshold = 0.9
 
 [bans]

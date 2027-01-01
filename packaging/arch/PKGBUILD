@@ -7,7 +7,7 @@ pkgrel=1
 pkgdesc='File manager with split panels, tabs and an Inspector for every file'
 arch=(x86_64 aarch64)
 url='https://github.com/workspace-desktop/filespace'
-license=(Apache-2.0)
+license=(GPL-3.0-only)
 depends=(
     gcc-libs glibc hicolor-icon-theme libglvnd libx11 libxcursor libxi libxkbcommon
     libxkbcommon-x11 wayland

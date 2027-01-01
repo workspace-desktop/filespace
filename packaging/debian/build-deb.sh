@@ -17,7 +17,10 @@ PKG="$WORK/pkg"; ARCH="$(dpkg --print-architecture)"
 mkdir -p "$PKG/usr/share/doc"
 mv "$PKG/usr/share/licenses/filespace" "$PKG/usr/share/doc/"
 rmdir "$PKG/usr/share/licenses"
-mv "$PKG/usr/share/doc/filespace/LICENSE" "$PKG/usr/share/doc/filespace/copyright"
+# (the text of the GPL doesn't say whose program it is for)
+{ printf 'Filespace, https://github.com/workspace-desktop/filespace\nCopyright 2026 Silas Vogt\nLicense: GPL-3.0-only\n\n'
+  cat "$PKG/usr/share/doc/filespace/LICENSE"; } > "$PKG/usr/share/doc/filespace/copyright"
+rm "$PKG/usr/share/doc/filespace/LICENSE"
 
 mkdir -p "$WORK/debian" "$PKG/DEBIAN"
 printf 'Source: filespace\n\nPackage: filespace\nArchitecture: any\n' > "$WORK/debian/control"

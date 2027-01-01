@@ -622,8 +622,11 @@ This does not delete folders or change bookmarks.
 
 ## License
 
-Filespace is released under the [Apache License 2.0](LICENSE). `vendor/xattr` and
-`vendor/accesskit_unix` keep their upstream MIT/Apache-2.0 licenses, and
+Copyright 2026 Silas Vogt. Filespace uses GPL-3.0-only, as the Workspace desktop does, and comes
+without any warranty. See [LICENSE](LICENSE). The versions up to 1 Alpha 3 are available under the
+Apache License 2.0.
+
+`vendor/xattr` and `vendor/accesskit_unix` keep their upstream MIT/Apache-2.0 licenses, and
 `vendor/pulldown-cmark` its MIT license.
 
 ## Questions, bugs and ideas

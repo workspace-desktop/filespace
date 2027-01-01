@@ -95,7 +95,7 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "File manager with split panels, tabs and an Inspector for every file";
     homepage = "https://github.com/workspace-desktop/filespace";
-    license = lib.licenses.asl20;
+    license = lib.licenses.gpl3Only;
     mainProgram = "filespace";
     platforms = [
       "x86_64-linux"
