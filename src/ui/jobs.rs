@@ -208,7 +208,6 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                     .request_repaint_after(std::time::Duration::from_millis(100));
             } else {
                 let (summary, color) = summary(j, t);
-                let summary = no_lone_word(&summary);
                 ui.add(egui::Label::new(RichText::new(summary).small().color(color)).wrap());
                 if !j.errors.is_empty() {
                     let n = j.errors.len();
@@ -329,6 +328,7 @@ fn summary(j: &JobStatus, t: &Theme) -> (String, Color32) {
             }
             (parts.join(", "), t.warning)
         }
+        // (not `no_lone_word`: people copy this, and it can have a path in it)
         JobState::Failed(msg) => (format!("Failed: {msg}"), t.error),
         JobState::Canceled => (
             format!(
@@ -553,6 +553,26 @@ mod tests {
             skipped: vec![],
             no_trash: Default::default(),
         }
+    }
+
+    /// People can copy it, and it can end in a path.
+    #[test]
+    fn what_went_wrong_is_shown_as_it_is() {
+        let msg = "Can't read /home/me/my notes";
+        let failed = JobStatus {
+            state: JobState::Failed(msg.into()),
+            ..status(0, 0, 0, 1)
+        };
+        let (ctx, theme) = (egui::Context::default(), Theme::filespace_dark());
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            card(ui, &failed, &theme, 0.0, &mut vec![]);
+        });
+        output.textures_delta.clear();
+        let is_it = |shape: &egui::Shape| match shape {
+            egui::Shape::Text(text) => text.galley.text() == format!("Failed: {msg}"),
+            _ => false,
+        };
+        assert!(output.shapes.iter().any(|drawn| is_it(&drawn.shape)));
     }
 
     #[test]
