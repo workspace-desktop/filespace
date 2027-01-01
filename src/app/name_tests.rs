@@ -824,12 +824,23 @@ fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
     );
     let is_wrong = |said: &String| said.starts_with("TextInput: New name for notes.md, ");
     assert!(said.iter().any(is_wrong), "nothing says why: {said:#?}");
+    let Some(Popup::BatchRename(batch)) = &mut window.app.popup else {
+        panic!("no batch rename");
+    };
+    let insert = batch.steps[2].clone();
+    batch.steps = vec![insert.clone(), insert];
+    let mut said = window.look("two steps of the same kind");
+    said.retain(|said| said.contains("step "));
+    said.sort();
+    let count = said.len();
+    said.dedup();
+    assert!(said.len() == count && count > 6, "{said:#?}");
     // (a single step needs no number)
     let Some(Popup::BatchRename(batch)) = &mut window.app.popup else {
         panic!("no batch rename");
     };
     batch.steps.truncate(1);
-    has(&window.look("Batch Rename"), &["TextInput: Find"]);
+    has(&window.look("Batch Rename"), &["TextInput: Text to insert"]);
     let convert = crate::ui::convert::Dialog::of_video(
         dir.join("video.mp4"),
         window.app.cfg.media_convert,
