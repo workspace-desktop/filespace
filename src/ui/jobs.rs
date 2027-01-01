@@ -2,6 +2,7 @@
 
 use crate::fs::ops::{Conflict, ConflictChoice, JobId, JobState, JobStatus, OpService};
 use crate::ui::Theme;
+use crate::ui::dialogs::{check_box, no_lone_word_in};
 use crate::ui::palette::answered;
 use crate::ui::tips::Tip;
 use egui::{Color32, Id, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
@@ -195,7 +196,8 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                     _ => {}
                 }
                 if !parts.is_empty() {
-                    ui.label(RichText::new(parts.join("  ·  ")).small().color(t.text_dim));
+                    let text = no_lone_word_in(ui, &parts.join("  ·  "), egui::TextStyle::Small);
+                    ui.label(RichText::new(text).small().color(t.text_dim));
                 }
                 if !j.current.is_empty() {
                     ui.add(
@@ -206,7 +208,11 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
             } else {
-                let (summary, color) = summary(j, t);
+                let (mut summary, color) = summary(j, t);
+                // (people copy what went wrong, and there can be a path in it)
+                if !matches!(j.state, JobState::Failed(_)) {
+                    summary = no_lone_word_in(ui, &summary, egui::TextStyle::Small);
+                }
                 ui.add(egui::Label::new(RichText::new(summary).small().color(color)).wrap());
                 if !j.errors.is_empty() {
                     let n = j.errors.len();
@@ -234,7 +240,7 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                                         )
                                         .wrap(),
                                     )
-                                    .on_hover_text(p.display().to_string());
+                                    .hover_text(&p.display().to_string());
                                 }
                             });
                     });
@@ -399,7 +405,9 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
         .show(ctx, |ui| {
             ui.set_width(440.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(ph::WARNING).size(20.0).color(t.warning));
+                let icon = RichText::new(ph::WARNING).size(20.0).color(t.warning);
+                // (or a screen reader says that there is something to click)
+                ui.add(egui::Label::new(icon).selectable(false));
                 ui.label(
                     RichText::new(if c.dest_is_dir {
                         "Folder already exists"
@@ -421,11 +429,13 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 .parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+            let text = format!("“{name}” already exists in {dir}.");
+            let text = no_lone_word_in(ui, &text, egui::TextStyle::Body);
             ui.add(
-                egui::Label::new(
-                    RichText::new(format!("“{name}” already exists in {dir}.")).color(t.text_dim),
-                )
-                .wrap(),
+                egui::Label::new(RichText::new(text).color(t.text_dim))
+                    .wrap()
+                    // (the whole paths are below)
+                    .selectable(false),
             );
             ui.add_space(8.0);
 
@@ -441,16 +451,19 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
             if c.permanent {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
+                        RichText::new(no_lone_word_in(
+                            ui,
                             "The existing item can’t go to the Trash here. Overwrite deletes it permanently.",
-                        )
+                            egui::TextStyle::Body,
+                        ))
                         .color(t.warning),
                     )
                     .wrap(),
                 );
                 ui.add_space(8.0);
             }
-            ui.checkbox(&mut apply_all, "Apply to all remaining conflicts");
+            const ALL: &str = "Apply to all remaining conflicts";
+            check_box(ui, &mut apply_all, ALL);
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
@@ -463,23 +476,23 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 if both_dirs {
                     let merge = ui.button(format!("{}  Merge", ph::FOLDER_OPEN));
                     let tip = "Combine the folders' contents";
-                    offer(merge.on_hover_text(tip), ConflictChoice::Merge);
+                    offer(merge.hover_text(tip), ConflictChoice::Merge);
                 }
                 let tip = if c.permanent {
                     "Delete the existing item permanently and put the incoming one in its place"
                 } else {
                     "Move the existing item to the Trash and put the incoming one in its place"
                 };
-                let overwrite = ui.button("Overwrite").on_hover_text(tip);
+                let overwrite = ui.button("Overwrite").hover_text(tip);
                 offer(overwrite, ConflictChoice::Overwrite);
                 let both = ui.button("Keep Both");
                 let tip = "Give the incoming item a new name";
-                offer(both.on_hover_text(tip), ConflictChoice::KeepBoth);
+                offer(both.hover_text(tip), ConflictChoice::KeepBoth);
                 offer(ui.button("Skip"), ConflictChoice::Skip);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let cancel = ui.button(RichText::new("Cancel").color(t.error));
                     let tip = "Stop the whole operation";
-                    offer(cancel.on_hover_text(tip), ConflictChoice::Cancel);
+                    offer(cancel.hover_text(tip), ConflictChoice::Cancel);
                 });
             });
         });
@@ -550,6 +563,66 @@ mod tests {
             errors: vec![],
             skipped: vec![],
             no_trash: Default::default(),
+        }
+    }
+
+    /// People can copy it, and it can end in a path.
+    #[test]
+    fn what_went_wrong_is_shown_as_it_is() {
+        let msg = "Can't read /home/me/my notes";
+        let failed = JobStatus {
+            state: JobState::Failed(msg.into()),
+            ..status(0, 0, 0, 1)
+        };
+        let (ctx, theme) = (egui::Context::default(), Theme::filespace_dark());
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            card(ui, &failed, &theme, 0.0, &mut vec![]);
+        });
+        output.textures_delta.clear();
+        let is_it = |shape: &egui::Shape| match shape {
+            egui::Shape::Text(text) => text.galley.text() == format!("Failed: {msg}"),
+            _ => false,
+        };
+        assert!(output.shapes.iter().any(|drawn| is_it(&drawn.shape)));
+    }
+
+    #[test]
+    fn no_card_ends_with_a_single_word() {
+        const MB: u64 = 1_000_000;
+        let (ctx, theme) = (egui::Context::default(), Theme::filespace_dark());
+        let states = [
+            JobState::Running,
+            JobState::Partial,
+            JobState::Completed,
+            JobState::Canceled,
+        ];
+        for state in states {
+            let job = JobStatus {
+                state,
+                skipped: vec!["/one".into()],
+                ..status(20 * MB, 50 * MB, 1, 5)
+            };
+            let mut lines = 0;
+            for size in 16..120 {
+                let size = size as f32 / 2.0;
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    // (for the speed and the time that is left)
+                    ui.data_mut(|d| d.insert_temp(Id::new(("job-start", job.id)), 0.0));
+                    let small = egui::FontId::proportional(size);
+                    let styles = &mut ui.style_mut().text_styles;
+                    styles.insert(egui::TextStyle::Small, small);
+                    card(ui, &job, &theme, 10.0, &mut vec![]);
+                });
+                output.textures_delta.clear();
+                let lone = crate::ui::dialogs::bad_last_lines(&output.shapes);
+                assert!(lone.is_empty(), "{size}: {lone:?}");
+                for drawn in &output.shapes {
+                    if let egui::Shape::Text(text) = &drawn.shape {
+                        lines = lines.max(text.galley.rows.len());
+                    }
+                }
+            }
+            assert!(lines > 1, "{:?} never wraps", job.state);
         }
     }
 

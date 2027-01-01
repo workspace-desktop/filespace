@@ -360,6 +360,7 @@ pub fn select_value<T: PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::dialogs::no_lone_word;
     use egui::{Context, Event, Key, Layout, Pos2, RawInput, Rect, Shape, pos2};
 
     #[test]
@@ -559,12 +560,12 @@ mod tests {
         frame(0.5, None);
         for _ in 0..3 {
             let (tips, inner) = frame(0.5, None);
-            assert_eq!(tips, [LONG]);
+            assert_eq!(tips, [no_lone_word(&ctx, LONG)]);
             assert!(inner.is_some());
         }
         // it stays while the pointer moves there, but not in the menu beside it
         let (tips, inner) = frame(0.05, Some(row + vec2(5., 0.)));
-        assert_eq!(tips, [LONG]);
+        assert_eq!(tips, [no_lone_word(&ctx, LONG)]);
         frame(0.05, Some(inner.unwrap().center()));
         for _ in 0..3 {
             let (tips, inner) = frame(0.5, None);

@@ -13,6 +13,7 @@
 //! extension), `{id}` (8 hex chars derived from the original path; stable).
 
 use crate::commands::Action;
+use crate::ui::dialogs::no_lone_word_in;
 use crate::ui::menu;
 use crate::ui::palette;
 use crate::ui::{Shared, Theme, tips::Tip};
@@ -860,7 +861,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
             ui.separator();
             if ui
                 .checkbox(&mut state.protect_ext, "Protect extensions")
-                .on_hover_text("Transforms do not touch file extensions")
+                .hover_text("Transforms do not touch file extensions")
                 .changed()
             {
                 edit = Some("protect".into());
@@ -923,9 +924,13 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
         }
         if state.steps.is_empty() {
             ui.label(
-                RichText::new("Add steps above, or edit names directly in the list below.")
-                    .small()
-                    .color(theme.text_dim),
+                RichText::new(no_lone_word_in(
+                    ui,
+                    "Add steps above, or edit names directly in the list below.",
+                    egui::TextStyle::Small,
+                ))
+                .small()
+                .color(theme.text_dim),
             );
         }
         ui.add_space(4.0);
@@ -992,7 +997,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                 [col_status, row_h],
                                 egui::Label::new(RichText::new(glyph).color(color)),
                             )
-                            .on_hover_text(tip);
+                            .hover_text(&tip);
                             let oc = if unchanged {
                                 theme.text_dim
                             } else {
@@ -1004,7 +1009,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                     .truncate()
                                     .show_tooltip_when_elided(false),
                             )
-                            .on_hover_text(state.items[i].0.display().to_string());
+                            .hover_text(&state.items[i].0.display().to_string());
                             ui.label(RichText::new(ph::ARROW_RIGHT).color(theme.text_dim));
                             let tc = if unchanged {
                                 theme.text_dim
@@ -1023,7 +1028,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                             if state.manual[i].is_some()
                                 && ui
                                     .small_button(ph::ARROW_COUNTER_CLOCKWISE)
-                                    .on_hover_text("Discard manual edit (use the steps)")
+                                    .hover_text("Discard manual edit (use the steps)")
                                     .clicked()
                             {
                                 state.manual[i] = None;

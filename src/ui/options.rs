@@ -7,6 +7,7 @@ use crate::config::{ClickMode, Config, DropChoice, InspectorDock, NewFolderView,
 use crate::fs::search::Fuzzy;
 use crate::fs::web::WebAccess;
 use crate::model::{GroupBy, SortKey};
+use crate::ui::dialogs::{no_lone_word_in, on_button};
 use crate::ui::folder_icon::FolderIcons;
 use crate::ui::tips::{Tip, name_all};
 use crate::ui::{Shared, Theme, chrome, glass, menu, palette};
@@ -868,13 +869,10 @@ pub fn date_example(fmt: &str) -> Result<String, ()> {
 }
 
 fn places_control(ui: &mut Ui, c: &mut Config, _theme: &Theme) {
-    if ui
-        .add_enabled(
-            !c.hidden_places.is_empty(),
-            egui::Button::new("Restore default Places"),
-        )
-        .clicked()
-    {
+    const RESTORE: &str = "Restore default Places";
+    let button = egui::Button::new(on_button(ui, RESTORE));
+    let button = ui.add_enabled(!c.hidden_places.is_empty(), button);
+    if button.called(RESTORE).clicked() {
         c.hidden_places.clear();
     }
 }
@@ -900,9 +898,9 @@ fn content_ram_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
         });
         let (audio_slots, neighbors) = c.audio_preload_limits();
         ui.label(
-            RichText::new(format!(
+            RichText::new(no_lone_word_in(ui, &format!(
                 "Up to {neighbors} nearby audio files ({audio_slots} cached visuals) in filespace-cache"
-            ))
+            ), egui::TextStyle::Small))
             .small()
             .color(theme.text_dim),
         );
@@ -918,9 +916,13 @@ fn date_format_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
         );
         match date_example(&c.date_format) {
             Ok(ex) => ui.label(
-                RichText::new(format!("e.g. {ex}"))
-                    .small()
-                    .color(theme.text_dim),
+                RichText::new(no_lone_word_in(
+                    ui,
+                    &format!("e.g. {ex}"),
+                    egui::TextStyle::Small,
+                ))
+                .small()
+                .color(theme.text_dim),
             ),
             Err(()) => ui.label(RichText::new("Invalid format").small().color(theme.error)),
         };
@@ -1267,12 +1269,13 @@ pub fn show(
                         }
                         let selected = q.is_empty() && state.category == cat;
                         let dim = count == Some(0);
-                        let rt = RichText::new(text).color(if dim {
+                        let rt = RichText::new(on_button(ui, &text)).color(if dim {
                             theme.text_dim
                         } else {
                             theme.text
                         });
-                        if ui.add(egui::Button::selectable(selected, rt)).clicked() {
+                        let button = ui.add(egui::Button::selectable(selected, rt));
+                        if button.called(&text).clicked() {
                             state.category = cat;
                             state.search.clear();
                             state.reveal = None;
@@ -1293,9 +1296,13 @@ pub fn show(
                                 key_bindings(ui, state, &theme, "");
                             } else {
                                 ui.label(
-                                    RichText::new(state.category.label())
-                                        .heading()
-                                        .color(theme.text),
+                                    RichText::new(no_lone_word_in(
+                                        ui,
+                                        state.category.label(),
+                                        egui::TextStyle::Heading,
+                                    ))
+                                    .heading()
+                                    .color(theme.text),
                                 );
                                 ui.add_space(4.0);
                                 let defs = SETTINGS.iter().filter(|d| d.category == state.category);
@@ -1336,7 +1343,10 @@ pub fn show(
                                     continue;
                                 }
                                 any = true;
-                                ui.label(RichText::new(cat.label()).strong().color(theme.text_dim));
+                                let heading =
+                                    no_lone_word_in(ui, cat.label(), egui::TextStyle::Body);
+                                let heading = RichText::new(heading).strong();
+                                ui.label(heading.color(theme.text_dim));
                                 group(ui, &theme, |ui| {
                                     for d in defs {
                                         setting_row(ui, d, &mut state.draft, &theme);
@@ -1345,9 +1355,12 @@ pub fn show(
                                 ui.add_space(8.0);
                             }
                             if !any {
-                                ui.label(
-                                    RichText::new("No matching options").color(theme.text_dim),
+                                let text = no_lone_word_in(
+                                    ui,
+                                    "No matching options",
+                                    egui::TextStyle::Body,
                                 );
+                                ui.label(RichText::new(text).color(theme.text_dim));
                             }
                         }
                     });
@@ -1415,8 +1428,10 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(w - control_w - 12.0);
-                    ui.label(RichText::new(d.label).color(theme.text));
-                    ui.label(RichText::new(d.description).small().color(theme.text_dim));
+                    let label = no_lone_word_in(ui, d.label, egui::TextStyle::Body);
+                    ui.label(RichText::new(label).color(theme.text));
+                    let description = no_lone_word_in(ui, d.description, egui::TextStyle::Small);
+                    ui.label(RichText::new(description).small().color(theme.text_dim));
                 },
             );
             let control = |ui: &mut Ui| {
@@ -1517,7 +1532,7 @@ fn group(ui: &mut Ui, theme: &Theme, add: impl FnOnce(&mut Ui)) {
 fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
     ui.label(RichText::new("Key Bindings").heading().color(theme.text));
     ui.label(
-        RichText::new("Click + and press a key combination to add a binding (Escape cancels). × removes a binding.")
+        RichText::new(no_lone_word_in(ui, "Click + and press a key combination to add a binding (Escape cancels). × removes a binding.", egui::TextStyle::Small))
             .small()
             .color(theme.text_dim),
     );
@@ -1532,11 +1547,15 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                 let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
                 ui.colored_label(
                     theme.warning,
-                    format!(
-                        "{} {chord} is already used by {}. Assign it to {} too?",
-                        ph::WARNING,
-                        names.join(", "),
-                        id.label()
+                    no_lone_word_in(
+                        ui,
+                        &format!(
+                            "{} {chord} is already used by {}. Assign it to {} too?",
+                            ph::WARNING,
+                            names.join(", "),
+                            id.label()
+                        ),
+                        egui::TextStyle::Body,
                     ),
                 );
                 ui.horizontal(|ui| {
@@ -1546,7 +1565,7 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                     }
                     if ui
                         .button(format!("Move to {}", id.label()))
-                        .on_hover_text("Remove it from the other commands")
+                        .hover_text("Remove it from the other commands")
                         .clicked()
                     {
                         let want = Chord::parse(&chord).map(|c| c.display());
@@ -1599,12 +1618,17 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(w * 0.45);
-                        ui.label(RichText::new(id.label()).color(theme.text))
-                            .on_hover_text(id.description());
+                        let label = no_lone_word_in(ui, id.label(), egui::TextStyle::Body);
+                        ui.label(RichText::new(label).color(theme.text))
+                            .hover_text(id.description());
                         ui.label(
-                            RichText::new(id.description())
-                                .small()
-                                .color(theme.text_dim),
+                            RichText::new(no_lone_word_in(
+                                ui,
+                                id.description(),
+                                egui::TextStyle::Small,
+                            ))
+                            .small()
+                            .color(theme.text_dim),
                         );
                     },
                 );
@@ -1651,7 +1675,7 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                         if !others.is_empty() && !r.inner {
                             let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
                             r.response
-                                .on_hover_text(format!("Also bound to: {}", names.join(", ")));
+                                .hover_text(&format!("Also bound to: {}", names.join(", ")));
                         }
                     }
                     if let Some(i) = remove {
@@ -1661,10 +1685,14 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                     }
                     if state.capturing == Some(id) {
                         ui.label(
-                            RichText::new("Press keys… (Escape cancels)")
-                                .small()
-                                .italics()
-                                .color(theme.accent),
+                            RichText::new(no_lone_word_in(
+                                ui,
+                                "Press keys… (Escape cancels)",
+                                egui::TextStyle::Small,
+                            ))
+                            .small()
+                            .italics()
+                            .color(theme.accent),
                         );
                     } else {
                         let add = ui.small_button(ph::PLUS);
@@ -1699,6 +1727,46 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As they are drawn, in windows of several widths.
+    #[test]
+    fn no_setting_ends_with_a_single_word() {
+        let ctx = egui::Context::default();
+        let theme = crate::ui::theme::apply(&ctx, &Config::default(), &Default::default());
+        let mut cfg = Config::default();
+        let mut wraps = 0;
+        for width in (300..900).step_by(60) {
+            let input = egui::RawInput {
+                // (high enough for all of them)
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width as f32, 9000.),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                for setting in SETTINGS.iter() {
+                    setting_row(ui, setting, &mut cfg, &theme);
+                }
+            });
+            output.textures_delta.clear();
+            let lone = crate::ui::dialogs::bad_last_lines(&output.shapes);
+            assert!(lone.is_empty(), "{width}: {lone:?}");
+            let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(&text.galley),
+                _ => None,
+            });
+            let texts: Vec<_> = texts.collect();
+            for setting in SETTINGS.iter() {
+                let is_it = |text: &&&std::sync::Arc<egui::Galley>| {
+                    text.text().replace('\u{a0}', " ") == setting.description
+                };
+                let text = texts.iter().find(is_it).expect(setting.label);
+                wraps += usize::from(text.rows.len() > 1);
+            }
+        }
+        assert!(wraps > 100, "{wraps}");
+    }
 
     #[test]
     fn list_parsing() {

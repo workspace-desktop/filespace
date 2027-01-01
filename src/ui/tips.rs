@@ -3,7 +3,7 @@
 //! A label that is cut off (`egui::Label::truncate`) shows all of its text by itself. One with another tooltip needs
 //! `show_tooltip_when_elided(false)`, or both of them appear.
 
-use crate::ui::outside;
+use crate::ui::{dialogs, outside};
 use egui::accesskit::{Node, Role};
 use egui::{Galley, Rect, Response, Tooltip, Ui, WidgetText};
 
@@ -18,6 +18,10 @@ pub trait Tip {
     fn tip_beside_menu(self, text: impl Into<WidgetText>) -> Response;
     /// All of the text that is painted at `rect` in this item if it is cut off, while the pointer is there.
     fn tip_if_cut(&self, rect: Rect, text: &Galley);
+    /// Like `on_hover_text`, with the last two words kept together. The item gets no name from it.
+    fn hover_text(self, text: &str) -> Response;
+    /// The same while the item is switched off.
+    fn disabled_hover_text(self, text: &str) -> Response;
     /// What a screen reader says for a button that is only an icon, or for a field, if there is no name yet.
     fn named(self, name: &str) -> Response;
     /// What a screen reader says instead of the text on a button, which has an icon or its keys in it.
@@ -80,6 +84,7 @@ fn show(item: &Response, text: WidgetText) {
     if text.is_empty() || item.is_covered() || is_second(item) {
         return;
     }
+    let text = no_lone_word(item, text);
     outside::tooltip(item, |item| {
         let item = item.clone();
         match item.enabled() {
@@ -87,6 +92,16 @@ fn show(item: &Response, text: WidgetText) {
             false => item.on_disabled_hover_text(text),
         };
     });
+}
+
+/// See [`dialogs::no_lone_word`]. Only a tooltip that can show needs that.
+fn no_lone_word(item: &Response, text: WidgetText) -> WidgetText {
+    match text {
+        WidgetText::Text(text) if item.contains_pointer() => {
+            dialogs::no_lone_word(&item.ctx, &text).into()
+        }
+        text => text,
+    }
 }
 
 impl Tip for Response {
@@ -117,6 +132,7 @@ impl Tip for Response {
             self.ctx.request_repaint_after_secs(delay - rested);
             return self;
         }
+        let text = no_lone_word(&self, text);
         outside::tooltip(&self, |item| {
             let mut tooltip = Tooltip::for_widget(item);
             tooltip.popup = tooltip.popup.open(true);
@@ -133,6 +149,16 @@ impl Tip for Response {
         if text.elided && self.ctx.rect_contains_pointer(self.layer_id, rect) {
             show(self, text.text().into());
         }
+    }
+
+    fn hover_text(self, text: &str) -> Response {
+        let text = no_lone_word(&self, text.into());
+        self.on_hover_text(text)
+    }
+
+    fn disabled_hover_text(self, text: &str) -> Response {
+        let text = no_lone_word(&self, text.into());
+        self.on_disabled_hover_text(text)
     }
 
     fn named(self, name: &str) -> Response {

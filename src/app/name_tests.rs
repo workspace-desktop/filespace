@@ -1,5 +1,7 @@
 use super::*;
+use crate::fs::web::{Address, Fetched};
 use crate::model::{GroupBy, ViewMode};
+use crate::ui::web_media::Step;
 use crate::workspace::TabId;
 use egui::accesskit::{Action as Does, Node, NodeId, Role, Toggled, TreeUpdate};
 use egui::{Event, Id, Key, Modifiers, Rect, pos2, vec2};
@@ -11,6 +13,8 @@ struct Window {
     width: f32,
     time: f64,
     nameless: Vec<String>,
+    /// Texts with a single word on the last line.
+    lone: std::collections::BTreeSet<String>,
 }
 
 impl Window {
@@ -30,6 +34,8 @@ impl Window {
         let draw = |ui: &mut egui::Ui| eframe::App::ui(&mut self.app, ui, &mut frame);
         let mut output = self.ctx.run_ui(input, draw);
         output.textures_delta.clear();
+        let lone = crate::ui::dialogs::bad_last_lines(&output.shapes);
+        self.lone.extend(lone);
         let tree = output.platform_output.accesskit_update.unwrap();
         // (AccessKit panics without it)
         assert!(tree.nodes.iter().any(|(id, _)| *id == tree.focus));
@@ -102,12 +108,12 @@ impl Window {
             };
             // (egui names no scroll bars, and the keys scroll, too)
             let is_bar = node.role() == Role::ScrollBar;
-            // (what is switched off doesn't do anything)
+            // (what is switched off doesn't do anything. A window is, in its first frame, and the icons in it need no name.)
             let does = |action| node.supports_action(action);
             let is_heading = node.role() == Role::ColumnHeader;
             assert!(!is_heading || !does(Does::Click), "{place}: {node:?}");
-            let is_used =
-                node.is_disabled() || does(Does::Click) || does(Does::SetValue) || is_heading;
+            let is_off = node.is_disabled() && node.role() != Role::Label;
+            let is_used = is_off || does(Does::Click) || does(Does::SetValue) || is_heading;
             if is_text || is_bar || !is_used {
                 continue;
             }
@@ -133,6 +139,17 @@ impl Window {
             assert!(start.elapsed() < Duration::from_secs(60), "{inside}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Waits for a text that is only there to be read.
+    fn wait_for_text(&mut self, part: &str) {
+        let start = Instant::now();
+        let is_it = |node: &Node| node.value().is_some_and(|text| text.contains(part));
+        while !self.frame().nodes.iter().any(|(_, node)| is_it(node)) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{part}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.look(part);
     }
 }
 
@@ -243,6 +260,7 @@ fn open(dir: &Path, count: usize) -> Window {
         width: 1300.,
         time: 0.,
         nameless: vec![],
+        lone: Default::default(),
     }
 }
 
@@ -447,6 +465,63 @@ fn everything_has_a_name() {
     let Some(profile) = own_profile("everything_has_a_name") else {
         return;
     };
+    let nameless = everywhere(&profile, None).nameless;
+    assert!(nameless.is_empty(), "without a name: {nameless:#?}");
+}
+
+/// With large letters, as more texts have several lines then.
+#[test]
+fn no_text_ends_with_a_single_word() {
+    let Some(profile) = own_profile("no_text_ends_with_a_single_word") else {
+        return;
+    };
+    // (an Inspector on the right is never narrower than 240)
+    for size in [
+        (13., 300.),
+        (16., 270.),
+        (20., 340.),
+        (24., 240.),
+        (32., 240.),
+    ] {
+        let mut lone = everywhere(&profile, Some(size)).lone;
+        // (people copy what went wrong, so it is shown as it is)
+        lone.retain(|text| !text.starts_with("Failed: "));
+        assert!(lone.is_empty(), "{size:?}: {lone:#?}");
+    }
+}
+
+/// The bar beside a long one takes some of the width.
+#[test]
+fn the_last_words_of_a_long_command_are_not_cut() {
+    let Some(profile) = own_profile("the_last_words_of_a_long_command_are_not_cut") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let script = dir.join("script.sh");
+    fs::write(&script, "#!/bin/sh\n").unwrap();
+    let mut window = open(&dir, 1);
+    window.app.cfg.ui_font_follow_system = false;
+    window.app.cfg.ui_font_size = 24.;
+    window.app.apply_config(&window.ctx.clone());
+    window.app.cfg.ask_scripts = true;
+    window.app.open_file(&script, true);
+    window.app.next_prompt();
+    // (one of these pairs fits without the bar only)
+    for (wide, thin) in (17..=19).flat_map(|wide| (1..=6).map(move |thin| (wide, thin))) {
+        let Some(Popup::Dialog(Dialog::Run { file, .. })) = &mut window.app.popup else {
+            panic!("no question");
+        };
+        let long = "word ".repeat(200);
+        let command = format!("{long}{} {}", "m".repeat(wide), "i".repeat(thin));
+        file.kind = launch::Kind::Launcher(command);
+        window.frame();
+    }
+    assert!(window.lone.is_empty(), "{:#?}", window.lone);
+}
+
+/// Opens one thing after the other. `size`: how large the letters are, and how wide the Inspector is.
+fn everywhere(profile: &Path, size: Option<(f32, f32)>) -> Window {
     let dir = profile.join("one/two with a long name/three with a long name/folder");
     fs::create_dir_all(dir.join("inside")).unwrap();
     fs::write(dir.join("inside/more.txt"), "x").unwrap();
@@ -455,10 +530,22 @@ fn everything_has_a_name() {
     // (there is a field to search in it from twelve on)
     let songs = (1..=12).map(|song| format!("{song}.mp3\n"));
     fs::write(dir.join("songs.m3u"), songs.collect::<String>()).unwrap();
+    fs::write(dir.join("song.mid"), "damaged").unwrap();
+    fs::write(dir.join("program.bin"), [0, 1, 255]).unwrap();
+    fs::write(dir.join("scan.pdf"), "damaged").unwrap();
+    let cube = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    fs::write(dir.join("cube.obj"), cube).unwrap();
     let picture = dir.join("picture.png");
     image::RgbaImage::new(8, 8).save(picture).unwrap();
-    let mut window = open(&dir, 5);
+    let mut window = open(&dir, 9);
     let ctx = window.ctx.clone();
+    if let Some((letters, inspector)) = size {
+        let cfg = &mut window.app.cfg;
+        cfg.ui_font_follow_system = false;
+        cfg.ui_font_size = letters;
+        cfg.inspector_size = inspector;
+        window.app.apply_config(&ctx);
+    }
     let has = |said: &[String], what: &[&str]| {
         for what in what {
             assert!(said.iter().any(|said| said == what), "{what}: {said:#?}");
@@ -510,7 +597,7 @@ fn everything_has_a_name() {
         prefs.free_placement = false;
     });
     window.app.run(&ctx, CommandId::ToggleExpand);
-    wait_for_files(&mut window.app, 5);
+    wait_for_files(&mut window.app, 9);
 
     window.width = 600.;
     let said = window.look("narrow");
@@ -551,6 +638,9 @@ fn everything_has_a_name() {
         ("plain.txt", "Document: Text"),
         ("picture.png", "Image: Preview"),
         ("songs.m3u", "TextInput: Search entries"),
+        ("song.mid", "Button: \u{e5de}  Open externally"),
+        ("program.bin", "Button: \u{e5de}  Open"),
+        ("cube.obj", "CheckBox: Wireframe, not ticked"),
         ("inside", "Button: more.txt"),
     ] {
         let path = dir.join(name);
@@ -559,6 +649,26 @@ fn everything_has_a_name() {
         tab.selection = [path].into();
         window.wait_for(inside);
     }
+    let path = dir.join("scan.pdf");
+    let tab = window.app.ws.tab_mut();
+    tab.cursor = Some(path.clone());
+    tab.selection = [path].into();
+    // (below it is why there is nothing to read)
+    window.wait_for_text("PDF · text from the first");
+    let page = Address::parse("https://example.test/page").unwrap();
+    window.app.inspector.web.open(page);
+    has(
+        &window.look("a web address"),
+        &["CheckBox: Never ask again, not ticked", "Button: Connect"],
+    );
+    for (answer, button) in [
+        (Ok(Fetched::Page), "Button: Open in browser"),
+        (Err("It did not answer".to_owned()), "Button: Try again"),
+    ] {
+        window.app.inspector.web.item.as_mut().unwrap().step = Step::Ready(answer);
+        has(&window.look("no media"), &[button]);
+    }
+    window.app.inspector.web.close();
     window.app.cfg.show_inspector = false;
     window.app.ws.tab_mut().query.show_folders = false;
     // (one that fails is shown until it is dismissed)
@@ -580,7 +690,7 @@ fn everything_has_a_name() {
     window.app.ws.tab_mut().query.show_folders = true;
 
     window.app.run(&ctx, CommandId::NewTab);
-    wait_for_files(&mut window.app, 5);
+    wait_for_files(&mut window.app, 9);
     has(&window.look("tabs"), &["Button: Close tab, folder"]);
     let path = dir.display().to_string();
     window.app.ws.tab_mut().location_edit = Some((path, true));
@@ -627,6 +737,33 @@ fn everything_has_a_name() {
         window.app.popup = None;
     }
     window.app.ws.tab_mut().rename = None;
+    window.app.run(&ctx, CommandId::NewFolder);
+    window.frame();
+    window.frame_with(vec![Event::Text("inside".into())]);
+    window.look("a folder that is there already");
+    window.app.popup = None;
+    window.app.run(&ctx, CommandId::DeletePermanently);
+    has(&window.look("Delete"), &["Button: Delete Permanently"]);
+    window.app.popup = None;
+    let script = dir.join("inside/script.sh");
+    fs::write(&script, "#!/bin/sh\n").unwrap();
+    window.app.cfg.ask_scripts = true;
+    window.app.open_file(&script, true);
+    window.app.next_prompt();
+    let Some(Popup::Dialog(Dialog::Run { terminal, .. })) = &mut window.app.popup else {
+        panic!("no question");
+    };
+    // (also where there is no terminal)
+    *terminal = Some(false);
+    has(&window.look("Run or Open?"), &["Button: Run"]);
+    window.app.popup = None;
+    fs::write(dir.join("inside/notes.md"), "").unwrap();
+    let copy = window.app.ops.submit(crate::fs::ops::OpRequest::Copy {
+        sources: vec![dir.join("notes.md")],
+        dest_dir: dir.join("inside"),
+    });
+    window.wait_for("CheckBox: Apply to all remaining conflicts, not ticked");
+    window.app.ops.cancel(copy);
     window.app.run(&ctx, CommandId::Properties);
     window.wait_for("CheckBox: Owner: Read, ticked");
     window.app.popup = None;
@@ -658,6 +795,5 @@ fn everything_has_a_name() {
         ],
     );
 
-    let nameless = window.nameless;
-    assert!(nameless.is_empty(), "without a name: {nameless:#?}");
+    window
 }

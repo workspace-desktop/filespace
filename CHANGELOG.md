@@ -19,6 +19,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A sentence in a window, a tooltip or the options no longer leaves its last word alone on a line.
 - `filespace FILE` opens the folder that the file is in and selects it. It said that the folder can't
   be read.
 - In the Workspace desktop, the app icon has the accent color of the desktop. It was always red.

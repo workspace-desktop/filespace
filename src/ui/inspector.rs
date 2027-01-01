@@ -20,7 +20,7 @@ use crate::ui::assets::{Asset, AssetCache};
 use crate::ui::audio_visual::{AudioView, ModuleView, TimeZoom, VisualKey};
 use crate::ui::tips::Tip;
 use crate::ui::{
-    Shared, Theme, chrome,
+    Shared, Theme, chrome, dialogs,
     markdown::{self, Document},
     menu::{self, Row},
     playlist_view::{ListView, Target},
@@ -493,6 +493,8 @@ pub(crate) enum Content {
     Preview {
         title: &'static str,
         text: String,
+        /// The text says why there is nothing, and isn't out of the file.
+        is_message: bool,
         thumbnail: bool,
     },
     Text(TextDoc),
@@ -906,15 +908,17 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
         return Some(Content::Preview {
             title: "Document preview",
             text: String::new(),
+            is_message: false,
             thumbnail: true,
         });
     } else {
         return None;
     };
-    let text = match result {
+    let (text, is_message) = match result {
         Ok(result) => {
             let mut text = result.text;
-            if text.trim().is_empty() {
+            let is_empty = text.trim().is_empty();
+            if is_empty {
                 text = if mime == "application/pdf" || ext == "pdf" {
                     "No extractable text (this PDF may contain scanned pages)"
                 } else {
@@ -923,15 +927,17 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
                 .into();
             }
             if result.truncated {
-                text.push_str("\n… Preview truncated at 512 KB");
+                // (a no-break space, so that the unit isn't alone on the last line)
+                text.push_str("\n… Preview truncated at 512\u{a0}KB");
             }
-            text
+            (text, is_empty)
         }
-        Err(error) => error,
+        Err(error) => (error, true),
     };
     Some(Content::Preview {
         title,
         text,
+        is_message,
         thumbnail,
     })
 }
@@ -1719,7 +1725,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui2, |ui| {
                 ui.set_width(ui.available_width());
-                ui.checkbox(&mut show_model, "Show 3D model");
+                dialogs::check_box(ui, &mut show_model, "Show 3D model");
             });
         state.model_source = !show_model;
     }
@@ -1773,8 +1779,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                 Content::Preview {
                     title,
                     text,
+                    is_message,
                     thumbnail,
-                } => preview_view(ui2, sh, &path, entry.as_ref(), title, text, *thumbnail),
+                } => {
+                    let text = (text.as_str(), *is_message);
+                    preview_view(ui2, sh, &path, entry.as_ref(), title, text, *thumbnail);
+                }
                 Content::Text(doc) if markdown && sh.cfg.inspector_markdown => {
                     markdown_view(ui2, state, sh, &key, &doc.text);
                 }
@@ -1798,10 +1808,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     });
                     egui::Frame::NONE.inner_margin(12.).show(ui2, |ui| {
                         ui.heading(&font.family);
-                        ui.label(
-                            egui::RichText::new(format!("{} · {} glyphs", font.style, font.glyphs))
-                                .color(sh.theme.text_dim),
-                        );
+                        let about = format!("{} · {} glyphs", font.style, font.glyphs);
+                        let about = dialogs::no_lone_word_in(ui, &about, egui::TextStyle::Body);
+                        let about = egui::RichText::new(about);
+                        ui.label(about.color(sh.theme.text_dim));
                         ui.add_space(12.);
                         // (with and without the bar: a lower picture could need none, and it would come and go)
                         let bar = ui.spacing().scroll.allocated_width();
@@ -1929,10 +1939,9 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
                 .add(egui::Button::new("Try again").min_size(size))
                 .clicked();
         }
-        if ui
-            .add(egui::Button::new("Open in browser").min_size(size))
-            .clicked()
-        {
+        const OPEN: &str = "Open in browser";
+        let open = egui::Button::new(dialogs::on_button(ui, OPEN)).min_size(size);
+        if ui.add(open).called(OPEN).clicked() {
             sh.act(Action::OpenInBrowser(address.clone()));
         }
     });
@@ -2590,7 +2599,7 @@ fn toolbar(
         let globe = RichText::new(ph::GLOBE).size(17.0).color(t.accent);
         let globe = ui.add(egui::Label::new(globe).sense(Sense::hover()));
         globe.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, tip));
-        globe.on_hover_text(tip);
+        globe.hover_text(tip);
     }
     // file name, right-aligned
     let name = if collection {
@@ -2625,7 +2634,7 @@ fn toolbar(
                     .show_tooltip_when_elided(false),
             );
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
-            resp.on_hover_text(match &web {
+            resp.hover_text(&match &web {
                 Some(address) => address.as_str().to_owned(),
                 None => path.display().to_string(),
             });
@@ -2670,12 +2679,9 @@ fn message(ui: &mut egui::Ui, t: &Theme, rect: Rect, icon: &str, text: &str) {
         FontId::proportional(28.0),
         t.text_dim,
     );
-    let g = ui.painter().layout(
-        text.to_string(),
-        FontId::proportional(13.0),
-        t.text_dim,
-        (rect.width() - 24.0).max(40.0),
-    );
+    let (font, width) = (FontId::proportional(13.0), (rect.width() - 24.0).max(40.0));
+    let text = dialogs::no_lone_word_within(ui, text, &font, width);
+    let g = ui.painter().layout(text, font, t.text_dim, width);
     ui.painter()
         .galley(pos2(c.x - g.size().x / 2.0, c.y + 8.0), g, t.text_dim);
 }
@@ -2707,6 +2713,7 @@ fn note(ui: &mut egui::Ui, t: &Theme, parts: &[String]) {
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let text = dialogs::no_lone_word_in(ui, &text, egui::TextStyle::Small);
             ui.label(RichText::new(text).small().color(t.text_dim));
         });
 }
@@ -2836,7 +2843,7 @@ fn hex_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, lines: &[String], t
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button(format!("{}  Open", ph::ARROW_SQUARE_OUT))
-                .on_hover_text("Open with the default application")
+                .hover_text("Open with the default application")
                 .clicked()
             {
                 sh.act(Action::Open {
@@ -3084,8 +3091,9 @@ fn player_view(
     {
         let ui = &mut controls;
         let mut keep = sh.cfg.inspector_keep_playing;
-        let follow = ui.checkbox(&mut keep, "Keep playing when switching files")
-                .on_hover_text("While playing, start the next selected media file automatically. Pause to stop. Other files stop sound but preserve this play state.");
+        const KEEP: &str = "Keep playing when switching files";
+        let follow = dialogs::check_box(ui, &mut keep, KEEP)
+                .hover_text("While playing, start the next selected media file automatically. Pause to stop. Other files stop sound but preserve this play state.");
         if follow.changed() {
             if follow.contains_pointer() {
                 follow.surrender_focus();
@@ -3208,13 +3216,11 @@ fn player_view(
                 bottom: 2,
             };
             egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-                let line = ui.label(
-                    RichText::new(format!("Instruments: {label}"))
-                        .small()
-                        .color(t.text_dim),
-                );
+                // (as it is: people can copy it, and it is the name of a file)
+                let text = format!("Instruments: {label}");
+                let line = ui.label(RichText::new(text).small().color(t.text_dim));
                 if let Some(warning) = warning {
-                    line.on_hover_text(warning);
+                    line.hover_text(warning);
                 }
             });
             let rect = ui.available_rect_before_wrap();
@@ -3494,9 +3500,7 @@ fn player_view(
                                     sh.cfg.inspector_module_fit,
                                     RichText::new("Fit").font(font.clone()),
                                 )
-                                .on_hover_text(
-                                    "Squeeze all channels into the panel, dropping detail when they do not fit",
-                                );
+                                .hover_text("Squeeze all channels into the panel, dropping detail when they do not fit");
                             if fit.clicked() {
                                 fit.surrender_focus();
                                 sh.run(CommandId::ToggleModuleFit);
@@ -3506,9 +3510,7 @@ fn player_view(
                                     sh.cfg.inspector_module_compact,
                                     RichText::new("Compact").font(font.clone()),
                                 )
-                                .on_hover_text(
-                                    "Show only notes and instruments, to fit more channels",
-                                );
+                                .hover_text("Show only notes and instruments, to fit more channels");
                             if compact.clicked() {
                                 compact.surrender_focus();
                                 sh.run(CommandId::ToggleModuleCompact);
@@ -3558,6 +3560,7 @@ fn player_view(
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(10, 2))
                 .show(ui, |ui| {
+                    let note = dialogs::no_lone_word_in(ui, note, egui::TextStyle::Small);
                     ui.label(RichText::new(note).small().color(t.text_dim));
                 });
         }
@@ -3971,7 +3974,7 @@ fn preview_view(
     path: &Path,
     entry: Option<&Entry>,
     title: &str,
-    text: &str,
+    (text, is_message): (&str, bool),
     thumbnail: bool,
 ) {
     note(ui, sh.theme, &[title.into()]);
@@ -4014,15 +4017,13 @@ fn preview_view(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(text)
-                                .monospace()
-                                .size(sh.cfg.inspector_font_size)
-                                .color(sh.theme.text),
-                        )
-                        .selectable(true),
-                    );
+                    let font = FontId::monospace(sh.cfg.inspector_font_size);
+                    let text = match is_message {
+                        true => dialogs::no_lone_word_within(ui, text, &font, ui.available_width()),
+                        false => text.to_owned(),
+                    };
+                    let text = RichText::new(text).font(font).color(sh.theme.text);
+                    ui.add(egui::Label::new(text).selectable(true));
                 });
             });
     }
@@ -4073,12 +4074,10 @@ fn unsupported(
         if text.is_empty() {
             continue;
         }
-        let g = ui.painter().layout(
-            text,
-            FontId::proportional(sh.cfg.ui_font_size),
-            col,
-            (rect.width() - 24.0).max(40.0),
-        );
+        let font = FontId::proportional(sh.cfg.ui_font_size);
+        let width = (rect.width() - 24.0).max(40.0);
+        let text = dialogs::no_lone_word_within(ui, &text, &font, width);
+        let g = ui.painter().layout(text, font, col, width);
         ui.painter()
             .galley(pos2(c.x - g.size().x / 2.0, y), g.clone(), col);
         y += g.size().y + 4.0;
@@ -4100,7 +4099,7 @@ fn unsupported(
                 b,
                 egui::Button::new(label).wrap_mode(egui::TextWrapMode::Truncate),
             )
-            .on_hover_text("Open in the default application for this file type");
+            .hover_text("Open in the default application for this file type");
         if resp.clicked() {
             sh.act(Action::Open {
                 path: path.to_path_buf(),
@@ -4543,7 +4542,9 @@ mod tests {
             out.textures_delta.clear();
             let text = |shape: &egui::Shape| match shape {
                 egui::Shape::Text(t) => {
-                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                    // (without the no-break spaces of `dialogs::no_lone_word`)
+                    let text = t.galley.text().replace('\u{a0}', " ");
+                    Some((text, t.visual_bounding_rect()))
                 }
                 _ => None,
             };
@@ -4834,6 +4835,50 @@ mod tests {
         assert_eq!(picture.spinner_delay(&key, 2.), Duration::from_millis(150));
     }
 
+    /// People can copy it, and it is the name of a file.
+    #[test]
+    fn the_name_of_a_sound_font_is_shown_as_it_is() {
+        use crate::ui::media::{Player, Status};
+        let ctx = egui::Context::default();
+        let theme = Theme::filespace_dark();
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = AssetCache::with_cache(ctx.clone(), 16, None);
+        let status = Status {
+            loaded: true,
+            duration: 90.,
+            instruments: Some(("My Piano.sf2".into(), None)),
+            ..Default::default()
+        };
+        let mut playback = Playback {
+            player: Some(Player::with_test_status(status.clone())),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let mut sh = Shared {
+                cfg: &Default::default(),
+                user: &Default::default(),
+                theme: &theme,
+                dirs: &dirs,
+                clipboard: &Default::default(),
+                templates: &[],
+                mounts: &[],
+                places: &[],
+                assets: &mut assets,
+                actions: &mut Vec::new(),
+                open_popup: &mut None,
+                focused_panel: crate::workspace::PanelId(1),
+            };
+            let kind = MediaKind::Midi;
+            player_view(ui, &mut playback, &mut sh, &status, kind, None, None, None);
+        });
+        output.textures_delta.clear();
+        let is_it = |shape: &egui::Shape| match shape {
+            egui::Shape::Text(text) => text.galley.text() == "Instruments: My Piano.sf2",
+            _ => false,
+        };
+        assert!(output.shapes.iter().any(|drawn| is_it(&drawn.shape)));
+    }
+
     #[test]
     fn audio_switch_frames_preserve_toolbar_plot_and_time_label_geometry() {
         use crate::ui::media::{Player, Status};
@@ -4907,11 +4952,12 @@ mod tests {
                 let mut label_y = Vec::new();
                 let mut plot = None;
                 let mut message = false;
+                let expected_text = expected.err().map(|text| dialogs::no_lone_word(&ctx, text));
                 for shape in &out.shapes {
                     match &shape.shape {
                         egui::Shape::Text(t) => {
                             let text = t.galley.text();
-                            message |= expected.err() == Some(text);
+                            message |= expected_text.as_deref() == Some(text);
                             if [
                                 "None",
                                 "Waveform",

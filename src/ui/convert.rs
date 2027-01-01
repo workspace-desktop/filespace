@@ -1,6 +1,6 @@
 //! Convert / Compress dialog. The probe worker also resolves name collisions for the
 //! live preview, so even a slow source directory never stalls dialog rendering.
-use super::{Shared, Theme, dialogs, palette};
+use super::{Shared, Theme, dialogs, palette, tips::Tip};
 use crate::commands::Action;
 use crate::fs::media_edit::{
     self as media, Audio, AudioCodec, Container, Encoders, Job, MediaInfo, Mode, Save, Video,
@@ -389,6 +389,7 @@ impl Dialog {
                         let infos = match &self.result {
                             Some(Ok(v)) => v,
                             Some(Err(e)) => {
+                                let e = dialogs::no_lone_word_in(ui, e, egui::TextStyle::Body);
                                 ui.colored_label(theme.error, e);
                                 return;
                             }
@@ -460,6 +461,7 @@ impl Dialog {
                             "Moves the original to the Trash. Undo brings it back.",
                         );
                         if let Some((_, Some(e))) = &self.validation {
+                            let e = dialogs::no_lone_word_in(ui, e, egui::TextStyle::Body);
                             ui.colored_label(theme.error, e);
                         } else {
                             valid = true;
@@ -556,11 +558,12 @@ fn header(ui: &mut Ui, theme: &Theme, paths: &[PathBuf], infos: &[MediaInfo]) {
             }
             details.push(fields.join(" · "));
         }
-        r.on_hover_text(details.join("\n"));
+        r.hover_text(&details.join("\n"));
     }
 }
 fn radio(ui: &mut Ui, value: &mut bool, choice: bool, label: &str) {
-    let r = ui.radio_value(value, choice, label);
+    let shown = dialogs::beside_icon(ui, label);
+    let r = ui.radio_value(value, choice, shown).called(label);
     if r.clicked() {
         r.surrender_focus();
     }
@@ -611,12 +614,10 @@ pub(super) fn segmented_row(
         let mut clicked = None;
         for (i, (_, text)) in items.iter().enumerate() {
             let reason = disabled.get(i).and_then(Option::as_ref);
-            let response = ui.add_enabled(
-                reason.is_none(),
-                egui::Button::selectable(selected == i, *text),
-            );
+            let button = egui::Button::selectable(selected == i, dialogs::on_button(ui, text));
+            let response = ui.add_enabled(reason.is_none(), button).called(text);
             if let Some(reason) = reason {
-                response.on_disabled_hover_text(reason);
+                response.disabled_hover_text(reason);
             } else if response.clicked() {
                 if response.clicked_by(egui::PointerButton::Primary) {
                     response.surrender_focus();
@@ -673,13 +674,20 @@ pub(super) fn quality_control(ui: &mut Ui, t: &Theme, s: &mut Settings, all_vide
     let video = s.video(all_video);
     section(ui, t, "Quality");
     if video.is_none() && matches!(s.audio, AudioFormat::Flac | AudioFormat::Wav) {
-        let label = RichText::new(if s.audio == AudioFormat::Flac {
+        let label = if s.audio == AudioFormat::Flac {
             "Lossless compression"
         } else {
             "Uncompressed · 16-bit PCM"
-        });
-        ui.label(if super::panel::compact_media_controls(ui) {
-            label.small().color(t.text_dim)
+        };
+        let is_compact = super::panel::compact_media_controls(ui);
+        let style = match is_compact {
+            true => egui::TextStyle::Small,
+            false => egui::TextStyle::Body,
+        };
+        let label = RichText::new(dialogs::no_lone_word_in(ui, label, style.clone()));
+        let label = label.text_style(style);
+        ui.label(if is_compact {
+            label.color(t.text_dim)
         } else {
             label
         });

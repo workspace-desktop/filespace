@@ -819,7 +819,8 @@ fn only_a_click_runs_a_file() {
         let texts = output.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => {
                 let center = t.visual_bounding_rect().center();
-                Some((t.galley.text().to_owned(), center))
+                // (without the no-break spaces of `dialogs::no_lone_word`)
+                Some((t.galley.text().replace('\u{a0}', " "), center))
             }
             _ => None,
         });
