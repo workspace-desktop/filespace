@@ -88,7 +88,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-cursor = "0.31"
 # the same as winit's: it knows the window that a menu belongs to
-smithay-client-toolkit = { version = "0.19", default-features = false }
+smithay-client-toolkit = { version = "0.20", default-features = false }
 x11rb = { version = "0.13", default-features = false, features = ["randr", "shape", "xinput"] }
 
 # Anonymous, sparse rewind storage for rendered MIDI.
